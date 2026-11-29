@@ -59,6 +59,7 @@ import {
 } from './utils/signalParser';
 import QuotexRobotAdminPage, { QuotexRobotSettings } from './components/QuotexRobotAdminPage';
 import FloatingRobotVisitorBanner from './components/FloatingRobotVisitorBanner';
+import RobotBrowserCheckView from './components/RobotBrowserCheckView';
 import ErrorBoundary from './components/ErrorBoundary';
 import { ZadtooNavbar } from './components/ZadtooNavbar';
 import { ZadtooHomePage } from './components/ZadtooHomePage';
@@ -369,6 +370,15 @@ export default function App() {
   const lastFirestoreMirrorRef = React.useRef<number>(0);
   const lastRobotFeedMirrorRef = React.useRef<{ sigKey: string; ts: number }>({ sigKey: '', ts: 0 });
   const [activeView, setActiveView] = useState<'visitor' | 'admin' | 'stats' | 'robot'>('visitor');
+  const [robotCheckKey, setRobotCheckKey] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.has('robotCheck')) return sp.get('robotCheck') || '';
+      if (sp.has('checkKey')) return sp.get('checkKey') || '';
+    } catch (_e) {}
+    return null;
+  });
   const [zadtooTab, setZadtooTab] = useState<'home' | 'signals' | 'news' | 'autotrade' | 'memberships' | 'admin' | 'telegram_bot'>('home');
   const [aboutContactType, setAboutContactType] = useState<'about' | 'contact' | null>(null);
   const [showLegacyAdminStudio, setShowLegacyAdminStudio] = useState<boolean>(false);
@@ -3544,6 +3554,25 @@ export default function App() {
       setIsSavingDailyStat(false);
     }
   };
+
+  if (robotCheckKey !== null) {
+    return (
+      <RobotBrowserCheckView
+        initialKey={robotCheckKey}
+        onExitCheck={() => {
+          setRobotCheckKey(null);
+          if (typeof window !== 'undefined') {
+            try {
+              const u = new URL(window.location.href);
+              u.searchParams.delete('robotCheck');
+              u.searchParams.delete('checkKey');
+              window.history.replaceState({}, '', u.toString());
+            } catch (_e) {}
+          }
+        }}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen w-full overflow-x-hidden bg-[#F8FAFC] text-slate-800 flex flex-col">

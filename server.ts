@@ -9941,12 +9941,12 @@ async function startServer() {
       await loadStateFromCloudAndDisk();
     }
     const apiKey = String(req.query.apiKey || '').trim();
-    const cleanKeyUpper = apiKey.toUpperCase();
+    const cleanKeyUpper = apiKey.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase();
     const member = cleanKeyUpper
       ? subscribersStore.find(
           s =>
-            (s.robotApiKey || '').trim().toUpperCase() === cleanKeyUpper ||
-            (s.brokerAccountId && s.brokerAccountId.trim().toUpperCase() === cleanKeyUpper)
+            (s.robotApiKey || '').replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase() === cleanKeyUpper ||
+            (s.brokerAccountId && s.brokerAccountId.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase() === cleanKeyUpper)
         )
       : undefined;
 

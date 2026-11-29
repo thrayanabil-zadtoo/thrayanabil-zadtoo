@@ -811,17 +811,17 @@
 
     let statusLineHtml = '';
     if (!apiKey) {
-      statusLineHtml = '<span style="color:#fbbf24;">🟡 أدخل مفتاح العضو لتفعيل الربط</span>';
+      statusLineHtml = '<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;">🟡 غير متصل — أدخل مفتاح العضو</span>';
     } else if (isCheckingKey && !feed) {
-      statusLineHtml = '<span style="color:#38bdf8;">🔍 جاري التحقق من المفتاح في قاعدة البيانات...</span>';
+      statusLineHtml = '<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);color:#38bdf8;">🟡 جاري الفحص والتحقق الآن...</span>';
     } else if (lastConnError && !isAuth) {
-      statusLineHtml = `<span style="color:#f87171;">🔴 ${esc(lastConnError)}</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);color:#f87171;">🔴 غير متصل — ${esc(lastConnError)}</span>`;
     } else if (!feed) {
-      statusLineHtml = `<span style="color:#fbbf24;">📡 جاري الاتصال بالسيرفر...</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;">🟡 جاري الاتصال بالسيرفر...</span>`;
     } else if (!isAuth) {
-      statusLineHtml = `<span style="color:#f87171;">🔴 ${esc(feed.error || 'غير مصرح له')}</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);color:#f87171;">🔴 غير متصل — ${esc(feed.error || 'غير مصرح له')}</span>`;
     } else {
-      statusLineHtml = `<span style="color:#34d399;">🟢 متصل بقاعدة البيانات (${esc(shortOriginHost.slice(0, 22))})</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.5);color:#34d399;">🟢 متصل — تم التحقق (${esc(shortOriginHost.slice(0, 20))})</span>`;
     }
 
     let signalHtml = '';
@@ -1090,6 +1090,8 @@
         }
         apiKey = nextKey;
         keyPanelError = '';
+        pollGeneration += 1;
+        isPollingInFlight = false;
         isCheckingKey = true;
         writeStore('apiKey', apiKey);
         try {
@@ -1099,7 +1101,7 @@
         lastFeed = null;
         lastConnError = '';
         renderHud();
-        pollFeed();
+        pollFeed(true);
       };
     }
     const bAuto = root.querySelector('#zad-mode-auto');
@@ -1143,12 +1145,22 @@
     }
   }
 
-  async function pollFeed() {
+  let isPollingInFlight = false;
+  let pollGeneration = 0;
+
+  async function pollFeed(force) {
     if (!apiKey) {
       isCheckingKey = false;
+      isPollingInFlight = false;
       renderHud();
       return;
     }
+    if (isPollingInFlight && !force) {
+      return;
+    }
+    const myGen = pollGeneration;
+    const keySnapshot = apiKey;
+    isPollingInFlight = true;
 
     let resolvedData = null;
     let resolvedOrigin = activeServerOrigin;
@@ -1228,6 +1240,10 @@
         if (fsRejectData) resolvedOrigin = 'fx.zadtoo.com (Cloud)';
       }
 
+      if (myGen !== pollGeneration || keySnapshot !== apiKey) {
+        return;
+      }
+
       if (resolvedData) {
         applyFeedPayload(resolvedData, resolvedOrigin);
       } else {
@@ -1235,7 +1251,10 @@
         lastConnError = lastErrorSeen || 'تعذر الاتصال بالسيرفر أو السحابة للتحقق من الصلاحية';
       }
     } finally {
-      isCheckingKey = false;
+      isPollingInFlight = false;
+      if (myGen === pollGeneration) {
+        isCheckingKey = false;
+      }
     }
 
     const activeEl = document.activeElement;

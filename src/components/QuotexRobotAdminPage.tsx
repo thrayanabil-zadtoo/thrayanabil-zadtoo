@@ -2436,13 +2436,13 @@ export default function QuotexRobotAdminPage({
                     ⚠️ <strong>تنبيه الترخيص:</strong> يعمل الروبوت العائم حصرياً لمشترك مسجل وحالته <code className="font-mono-num text-emerald-300">ACTIVE</code> وصلاحيته سارية من قسم <strong>"إدارة مفاتيح الأعضاء"</strong> أدناه.
                   </div>
                 )}
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <input
                     type="text"
                     readOnly
                     dir="ltr"
                     value={selectedTestApiKey || 'اختر مفتاح عضو من الجدول'}
-                    className="flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-[10.5px] font-mono-num text-amber-300"
+                    className="flex-1 min-w-[160px] px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-[10.5px] font-mono-num text-amber-300"
                   />
                   <button
                     type="button"
@@ -2452,15 +2452,55 @@ export default function QuotexRobotAdminPage({
                     فحص المفتاح الآن ⚡
                   </button>
                   {selectedTestApiKey && (
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(selectedTestApiKey, 'api-url')}
-                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-[10.5px] font-bold cursor-pointer shrink-0"
-                    >
-                      {copiedId === 'api-url' ? '✓ تم' : 'نسخ'}
-                    </button>
+                    <>
+                      <a
+                        href={`/?robotCheck=${encodeURIComponent(selectedTestApiKey)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded-lg text-[10.5px] font-extrabold shrink-0"
+                        title="فتح رابط الفحص المباشر في المتصفح"
+                      >
+                        🔗 فحص بالمتصفح
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(selectedTestApiKey, 'api-url')}
+                        className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-[10.5px] font-bold cursor-pointer shrink-0"
+                      >
+                        {copiedId === 'api-url' ? '✓ تم' : 'نسخ'}
+                      </button>
+                    </>
                   )}
                 </div>
+                {selectedTestApiKey && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-800/80 text-[10px]">
+                    <span className="text-slate-400">رابط الفحص بالمتصفح:</span>
+                    <input
+                      type="text"
+                      readOnly
+                      dir="ltr"
+                      value={`${appOrigin}/?robotCheck=${selectedTestApiKey}`}
+                      className="flex-1 min-w-[180px] px-2 py-1 bg-slate-950 border border-slate-800 rounded text-[10px] font-mono-num text-emerald-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(`${appOrigin}/?robotCheck=${selectedTestApiKey}`, 'check-url-copy')}
+                      className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded font-bold cursor-pointer"
+                    >
+                      {copiedId === 'check-url-copy' ? '✓ تم نسخ الرابط' : 'نسخ رابط الفحص'}
+                    </button>
+                    {serverConnectionMode === 'express_live' && (
+                      <a
+                        href={`/api/robot-status?apiKey=${encodeURIComponent(selectedTestApiKey)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2 py-1 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 rounded font-bold"
+                      >
+                        فحص الخادم Direct ↗
+                      </a>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2590,16 +2630,48 @@ export default function QuotexRobotAdminPage({
                       <button
                         type="button"
                         onClick={() => {
+                          setScriptServerOrigin(PUBLISHED_CLOUD_ORIGIN);
+                          fetchAdminFloatingScript(scriptApiKey, PUBLISHED_CLOUD_ORIGIN);
+                        }}
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
+                          scriptServerOrigin === PUBLISHED_CLOUD_ORIGIN
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
+                            : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                        }`}
+                      >
+                        🚀 السيرفر المنشور (النهائي)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const devOrigin =
+                            publicRobotOrigin !== PUBLISHED_CLOUD_ORIGIN && publicRobotOrigin !== STATIC_SITE_ORIGIN
+                              ? publicRobotOrigin
+                              : WORKSPACE_DEV_ORIGIN;
+                          setScriptServerOrigin(devOrigin);
+                          fetchAdminFloatingScript(scriptApiKey, devOrigin);
+                        }}
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
+                          scriptServerOrigin !== PUBLISHED_CLOUD_ORIGIN && scriptServerOrigin !== STATIC_SITE_ORIGIN
+                            ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
+                            : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                        }`}
+                      >
+                        🛠️ رابط بيئة العمل الحالية
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
                           setScriptServerOrigin(STATIC_SITE_ORIGIN);
                           fetchAdminFloatingScript(scriptApiKey, STATIC_SITE_ORIGIN);
                         }}
-                        className={`px-2.5 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
+                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
                           scriptServerOrigin === STATIC_SITE_ORIGIN
                             ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
                             : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
                         }`}
                       >
-                        🌐 الدومين الرسمي fx.zadtoo.com (موصى به)
+                        🌐 الدومين الرسمي fx.zadtoo.com
                       </button>
                     </div>
                   </div>
@@ -3056,17 +3128,28 @@ export default function QuotexRobotAdminPage({
                           )}
 
                           {keyStr && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTestApiKey(keyStr)}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
-                                selectedTestApiKey === keyStr
-                                  ? 'bg-amber-400 text-slate-950'
-                                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-                              }`}
-                            >
-                              {selectedTestApiKey === keyStr ? 'يتم اختباره ✓' : 'اختبار بالروبوت'}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedTestApiKey(keyStr)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                                  selectedTestApiKey === keyStr
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                                }`}
+                              >
+                                {selectedTestApiKey === keyStr ? 'يتم اختباره ✓' : 'اختبار بالروبوت'}
+                              </button>
+                              <a
+                                href={`/?robotCheck=${encodeURIComponent(keyStr)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2.5 py-1 bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 rounded-lg text-[11px] font-bold whitespace-nowrap"
+                                title="فتح صفحة فحص اتصال هذا العضو في المتصفح"
+                              >
+                                🔗 فحص بالمتصفح
+                              </a>
+                            </>
                           )}
 
                           <button
