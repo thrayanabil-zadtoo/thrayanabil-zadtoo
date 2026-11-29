@@ -1,9 +1,14 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  getAdditionalUserInfo,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
+  setPersistence,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User
 } from 'firebase/auth';
@@ -25,6 +30,7 @@ export const db = initializeFirestore(
 );
 
 export const auth = getAuth(app);
+setPersistence(auth, browserLocalPersistence).catch(() => {});
 
 export const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId || '(default)'}/documents`;
 export const FIREBASE_REST_API_KEY = firebaseConfig.apiKey;
@@ -34,9 +40,108 @@ const ADMIN_EMAILS = new Set([
   'thrayanabil2026@gmail.com',
 ]);
 
+const verifiedAdminUidCache = new Map<string, { email: string; verified: boolean; tokenHasEmailClaim: boolean }>();
+
+function resolveUserAdminIdentity(
+  user: User | null,
+  additionalProfile?: Record<string, any> | null,
+  claims?: Record<string, any> | null
+): {
+  ok: boolean;
+  matchedAdminEmail: string;
+  primaryEmail: string;
+  isEmailVerified: boolean;
+  tokenHasEmailClaim: boolean;
+} {
+  if (!user) {
+    return { ok: false, matchedAdminEmail: '', primaryEmail: '', isEmailVerified: false, tokenHasEmailClaim: false };
+  }
+
+  const cached = verifiedAdminUidCache.get(user.uid);
+  const identityEmails = Array.isArray(claims?.firebase?.identities?.email)
+    ? claims?.firebase?.identities?.email
+    : [];
+  const googleProviderEmail =
+    user.providerData?.find((p) => p?.providerId === 'google.com' && p?.email)?.email || '';
+  const anyProviderEmail = user.providerData?.find((p) => p?.email)?.email || '';
+
+  const rawCandidates = [
+    user.email,
+    typeof claims?.email === 'string' ? claims.email : '',
+    typeof identityEmails[0] === 'string' ? identityEmails[0] : '',
+    typeof additionalProfile?.email === 'string' ? additionalProfile.email : '',
+    googleProviderEmail,
+    anyProviderEmail,
+    cached?.email || ''
+  ];
+
+  const candidates = Array.from(
+    new Set(
+      rawCandidates
+        .map((e) => String(e || '').trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+
+  const hasGoogleProvider = Boolean(
+    user.providerData?.some((p) => p?.providerId === 'google.com') ||
+      claims?.firebase?.sign_in_provider === 'google.com'
+  );
+  const isEmailVerified = Boolean(
+    user.emailVerified ||
+      claims?.email_verified === true ||
+      additionalProfile?.email_verified === true ||
+      (hasGoogleProvider && Boolean(googleProviderEmail || additionalProfile?.email || claims?.email)) ||
+      cached?.verified
+  );
+
+  const matchedAdminEmail = candidates.find((e) => ADMIN_EMAILS.has(e)) || '';
+  const primaryEmail = candidates[0] || '';
+  const tokenEmail = typeof claims?.email === 'string' ? claims.email.trim().toLowerCase() : '';
+  const tokenHasEmailClaim = Boolean(
+    (tokenEmail && ADMIN_EMAILS.has(tokenEmail) && claims?.email_verified === true) ||
+      cached?.tokenHasEmailClaim
+  );
+
+  const ok = Boolean(matchedAdminEmail && isEmailVerified);
+  if (ok) {
+    verifiedAdminUidCache.set(user.uid, {
+      email: matchedAdminEmail,
+      verified: true,
+      tokenHasEmailClaim
+    });
+  }
+
+  return {
+    ok,
+    matchedAdminEmail,
+    primaryEmail,
+    isEmailVerified,
+    tokenHasEmailClaim
+  };
+}
+
+async function resolveUserAdminIdentityAsync(
+  user: User | null,
+  additionalProfile?: Record<string, any> | null,
+  forceTokenRefresh = false
+) {
+  if (!user) {
+    return { ok: false, matchedAdminEmail: '', primaryEmail: '', isEmailVerified: false, tokenHasEmailClaim: false };
+  }
+  if (!user.email) {
+    await user.reload().catch(() => {});
+  }
+  const tokenResult = await user.getIdTokenResult(forceTokenRefresh).catch(() => null);
+  return resolveUserAdminIdentity(
+    user,
+    additionalProfile,
+    (tokenResult?.claims as Record<string, any>) || null
+  );
+}
+
 function isVerifiedAdminUser(user: User | null): boolean {
-  if (!user || !user.email || !user.emailVerified) return false;
-  return ADMIN_EMAILS.has(user.email.trim().toLowerCase());
+  return resolveUserAdminIdentity(user).ok;
 }
 
 export function isFirebaseAdminSignedIn(): boolean {
@@ -48,7 +153,11 @@ export function canWriteFirestoreAsAdmin(): boolean {
 }
 
 export async function getCurrentFirebaseIdToken(): Promise<string | null> {
-  if (!auth.currentUser || !isVerifiedAdminUser(auth.currentUser)) return null;
+  if (!auth.currentUser) return null;
+  if (!isVerifiedAdminUser(auth.currentUser)) {
+    const resolved = await resolveUserAdminIdentityAsync(auth.currentUser, null, false);
+    if (!resolved.ok) return null;
+  }
   try {
     return await auth.currentUser.getIdToken();
   } catch (_e) {
@@ -57,33 +166,148 @@ export async function getCurrentFirebaseIdToken(): Promise<string | null> {
 }
 
 export function subscribeFirebaseAdminAuth(callback: (isFbAdmin: boolean) => void): () => void {
-  return onAuthStateChanged(auth, (user) => {
-    callback(isVerifiedAdminUser(user));
+  getRedirectResult(auth)
+    .then(async (res) => {
+      if (res?.user) {
+        const additionalInfo = getAdditionalUserInfo(res);
+        const resolved = await resolveUserAdminIdentityAsync(
+          res.user,
+          (additionalInfo?.profile as Record<string, any>) || null,
+          true
+        );
+        if (resolved.ok) {
+          callback(true);
+        } else {
+          verifiedAdminUidCache.delete(res.user.uid);
+          await signOut(auth).catch(() => {});
+          callback(false);
+        }
+      }
+    })
+    .catch(() => {});
+
+  return onAuthStateChanged(auth, async (user) => {
+    if (!user) {
+      verifiedAdminUidCache.clear();
+      callback(false);
+      return;
+    }
+    if (isVerifiedAdminUser(user)) {
+      callback(true);
+      return;
+    }
+    const resolved = await resolveUserAdminIdentityAsync(user, null, false);
+    callback(resolved.ok);
   });
 }
 
-export async function signInAdminWithGoogle(): Promise<{ ok: boolean; error?: string }> {
+function formatGoogleAuthError(err: any): { error: string; code: string } {
+  const code = String(err?.code || '');
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+  const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+
+  if (code === 'auth/unauthorized-domain') {
+    return {
+      code,
+      error: `النطاق (${host}) غير مضاف في قائمة النطاقات المصرح بها في Firebase Auth — قم بالربط من الدومين الرسمي fx.zadtoo.com بعد النشر.`
+    };
+  }
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      error: inIframe
+        ? 'المتصفح داخل إطار المعاينة منع نافذة Google المنبثقة — افتح الصفحة مباشرة في متصفح Chrome خارج الإطار ثم اضغط الزر.'
+        : 'قام المتصفح بحظر نافذة Google المنبثقة — يرجى السماح بالنوافذ المنبثقة أو إعادة المحاولة.'
+    };
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return {
+      code,
+      error: inIframe
+        ? 'أغلق متصفح الهاتف/إطار المعاينة جلسة Google قبل إكمال الربط داخل الإطار — افتح الصفحة في نافذة Chrome مستقلة خارج إطار المعاينة لإتمام الربط فوراً.'
+        : 'تم إغلاق نافذة تسجيل الدخول قبل إتمام الربط — يرجى المحاولة مرة أخرى واختيار حساب المشرف.'
+    };
+  }
+  if (code === 'auth/network-request-failed') {
+    return { code, error: 'تعذر الاتصال بخوادم Google — تحقق من اتصال الإنترنت وأعد المحاولة.' };
+  }
+  return {
+    code,
+    error: `${err?.message || 'تعذر تسجيل الدخول عبر Google.'}${code ? ` (${code})` : ''}`
+  };
+}
+
+export async function signInAdminWithGoogle(): Promise<{
+  ok: boolean;
+  error?: string;
+  code?: string;
+  email?: string;
+  tokenHasEmailClaim?: boolean;
+}> {
+  const provider = new GoogleAuthProvider();
+  provider.addScope('email');
+  provider.addScope('profile');
+  provider.setCustomParameters({ prompt: 'select_account' });
   try {
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
+    await setPersistence(auth, browserLocalPersistence).catch(() => {});
     const cred = await signInWithPopup(auth, provider);
-    if (!isVerifiedAdminUser(cred.user)) {
+    const additionalInfo = getAdditionalUserInfo(cred);
+    const resolved = await resolveUserAdminIdentityAsync(
+      cred.user,
+      (additionalInfo?.profile as Record<string, any>) || null,
+      true
+    );
+
+    if (!resolved.ok) {
+      const pickedEmail = resolved.primaryEmail;
+      if (cred.user?.uid) {
+        verifiedAdminUidCache.delete(cred.user.uid);
+      }
       await signOut(auth).catch(() => {});
       return {
         ok: false,
-        error: 'هذا الحساب غير مصرح له بصلاحيات المشرف.'
+        code: 'auth/unauthorized-email',
+        error: pickedEmail
+          ? (!resolved.isEmailVerified && ADMIN_EMAILS.has(pickedEmail)
+              ? `الحساب (${pickedEmail}) غير موثّق بالبريد داخل Firebase Auth — تأكد من توثيق الحساب أو فعّل خيار حساب واحد لكل بريد.`
+              : `تم اختيار حساب (${pickedEmail}) وهو غير مصرح له بصلاحيات المشرف — يرجى اختيار بريد المشرف المعتمد (thrayanabil@gmail.com أو thrayanabil2026@gmail.com).`)
+          : 'لم يرسل مزود Google البريد الإلكتروني لهذا الحساب — تأكد من تفعيل صلاحية البريد أو جرّب اختيار حساب المشرف المعتمد.'
       };
     }
-    return { ok: true };
-  } catch (err: any) {
+
     return {
-      ok: false,
-      error: err?.message || 'تعذر تسجيل الدخول عبر Google.'
+      ok: true,
+      email: resolved.matchedAdminEmail,
+      tokenHasEmailClaim: resolved.tokenHasEmailClaim
     };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const isPublishedHosting = /(?:zadtoo\.com|\.web\.app|\.firebaseapp\.com)$/i.test(host);
+
+    // On standalone Firebase Hosting (e.g. fx.zadtoo.com on mobile Chrome), redirect fallback works reliably if popup fails
+    if (
+      !inIframe &&
+      isPublishedHosting &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      try {
+        await signInWithRedirect(auth, provider);
+        return { ok: false, code: 'auth/redirecting', error: 'جاري التحويل لإتمام تسجيل الدخول عبر Google...' };
+      } catch (redirErr: any) {
+        const formattedRedir = formatGoogleAuthError(redirErr);
+        return { ok: false, ...formattedRedir };
+      }
+    }
+
+    const formatted = formatGoogleAuthError(err);
+    return { ok: false, ...formatted };
   }
 }
 
 export async function signOutFirebaseAdmin(): Promise<void> {
+  verifiedAdminUidCache.clear();
   await signOut(auth).catch(() => {});
 }
 

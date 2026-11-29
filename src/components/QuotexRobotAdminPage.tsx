@@ -71,7 +71,8 @@ interface QuotexRobotAdminPageProps {
   isAdmin?: boolean;
   isFirebaseAdmin?: boolean;
   onDeleteSubscriber?: (subId: string) => Promise<void> | void;
-  onGoogleAdminLogin?: () => void;
+  onGoogleAdminLogin?: () => Promise<{ ok: boolean; error?: string; email?: string } | void> | void;
+  isGoogleLoggingIn?: boolean;
   onOpenLoginModal?: () => void;
 }
 
@@ -91,6 +92,7 @@ export default function QuotexRobotAdminPage({
   isFirebaseAdmin = false,
   onDeleteSubscriber,
   onGoogleAdminLogin,
+  isGoogleLoggingIn = false,
   onOpenLoginModal
 }: QuotexRobotAdminPageProps) {
   const safeSubscribers = subscribers || [];
@@ -234,6 +236,51 @@ export default function QuotexRobotAdminPage({
   const [searchMemberQuery, setSearchMemberQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [isSyncingCloudManual, setIsSyncingCloudManual] = useState(false);
+  const [googleLinkFeedback, setGoogleLinkFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+    showStandaloneLink?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (isFirebaseAdmin) {
+      setGoogleLinkFeedback(prev =>
+        prev?.type === 'error'
+          ? { type: 'success', message: '✅ تم ربط السحابة بحساب Google ومزامنة جميع المفاتيح بنجاح!' }
+          : prev
+      );
+    }
+  }, [isFirebaseAdmin]);
+
+  const handleClickGoogleLink = async () => {
+    if (!onGoogleAdminLogin) return;
+    setGoogleLinkFeedback(null);
+    const res = await onGoogleAdminLogin();
+    const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+    if (res && typeof res === 'object') {
+      if (res.ok) {
+        setGoogleLinkFeedback({
+          type: 'success',
+          message: '✅ تم ربط حساب Google بنجاح وتمت مزامنة جميع المفاتيح والأعضاء في السحابة الدائمة!'
+        });
+        fetchLiveRobotApiFeed(selectedTestApiKey, false);
+      } else {
+        setGoogleLinkFeedback({
+          type: 'error',
+          message: res.error || 'تعذر ربط حساب Google — أعد المحاولة أو افتح الصفحة خارج إطار المعاينة.',
+          showStandaloneLink: isInIframe
+        });
+      }
+    } else if (!isFirebaseAdmin) {
+      setGoogleLinkFeedback({
+        type: 'error',
+        message: isInIframe
+          ? 'لم تكتمل جلسة Google داخل إطار المعاينة — افتح الصفحة في نافذة متصفح مستقلة لإتمام الربط.'
+          : 'لم يكتمل الربط بحساب Google — يرجى إعادة المحاولة واختيار حساب المشرف.',
+        showStandaloneLink: isInIframe
+      });
+    }
+  };
 
   // Momentum Pause Breakout Strategy & Radar State
   const [isTriggeringMomentumPause, setIsTriggeringMomentumPause] = useState(false);
@@ -2847,28 +2894,67 @@ export default function QuotexRobotAdminPage({
         </div>
 
         {/* Dual Storage Status Strip (Express Live DB + Permanent Cloud Firestore) */}
-        <div className={`flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-[11px] ${!isFirebaseAdmin ? 'bg-rose-950/35 border-rose-500/50' : 'bg-[#0B0F17] border-slate-800'}`}>
-          <div className="flex flex-wrap items-center gap-3">
-            <span className={`font-bold ${serverConnectionMode === 'express_live' ? 'text-emerald-300' : 'text-sky-300'}`}>
-              {serverConnectionMode === 'express_live'
-                ? '🟢 السيرفر الحي: متصل'
-                : '🟢 الاتصال السحابي: متصل مباشر (fx.zadtoo.com)'}
-            </span>
-            <span className="text-slate-600">|</span>
-            <span className={`font-bold ${isFirebaseAdmin ? 'text-emerald-300' : 'text-rose-200'}`}>
-              {isFirebaseAdmin
-                ? '🟢 السحابة الدائمة (Firestore): محفوظ تلقائياً ويعمل على كيوتكس فوراً'
-                : '🔴 تنبيه مهم: السحابة غير مرتبطة بحساب Google — لن يتعرف الروبوت على أي مفتاح جديد على كيوتكس قبل ربط Google!'}
-            </span>
+        <div className={`space-y-2.5 px-3.5 py-2.5 rounded-xl border text-[11px] ${!isFirebaseAdmin ? 'bg-rose-950/35 border-rose-500/50' : 'bg-[#0B0F17] border-slate-800'}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className={`font-bold ${serverConnectionMode === 'express_live' ? 'text-emerald-300' : 'text-sky-300'}`}>
+                {serverConnectionMode === 'express_live'
+                  ? '🟢 السيرفر الحي: متصل'
+                  : '🟢 الاتصال السحابي: متصل مباشر (fx.zadtoo.com)'}
+              </span>
+              <span className="text-slate-600">|</span>
+              <span className={`font-bold ${isFirebaseAdmin ? 'text-emerald-300' : 'text-rose-200'}`}>
+                {isFirebaseAdmin
+                  ? '🟢 السحابة الدائمة (Firestore): محفوظ تلقائياً ويعمل على كيوتكس فوراً'
+                  : '🔴 تنبيه مهم: السحابة غير مرتبطة بحساب Google — لن يتعرف الروبوت على أي مفتاح جديد على كيوتكس قبل ربط Google!'}
+              </span>
+            </div>
+            {!isFirebaseAdmin && onGoogleAdminLogin && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isGoogleLoggingIn}
+                  onClick={handleClickGoogleLink}
+                  className="px-3.5 py-1.5 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-extrabold rounded-lg text-[11px] cursor-pointer shadow-md"
+                >
+                  {isGoogleLoggingIn
+                    ? '⏳ جاري الربط بحساب Google...'
+                    : '🔐 اضغط هنا لربط Google وحفظ المفاتيح في السحابة فوراً'}
+                </button>
+                {typeof window !== 'undefined' && window.self !== window.top && (
+                  <a
+                    href={`${appOrigin}/?openRobot=1`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 font-bold rounded-lg text-[11px]"
+                  >
+                    🌐 فتح في متصفح Chrome خارج الإطار ↗
+                  </a>
+                )}
+              </div>
+            )}
           </div>
-          {!isFirebaseAdmin && onGoogleAdminLogin && (
-            <button
-              type="button"
-              onClick={onGoogleAdminLogin}
-              className="px-3.5 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold rounded-lg text-[11px] cursor-pointer shadow-md"
+
+          {googleLinkFeedback && (
+            <div
+              className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold ${
+                googleLinkFeedback.type === 'success'
+                  ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                  : 'bg-rose-950/70 border-rose-500/50 text-rose-200'
+              }`}
             >
-              🔐 اضغط هنا لربط Google وحفظ المفاتيح في السحابة فوراً
-            </button>
+              <span>{googleLinkFeedback.type === 'error' ? `❌ ${googleLinkFeedback.message}` : googleLinkFeedback.message}</span>
+              {googleLinkFeedback.showStandaloneLink && (
+                <a
+                  href={`${appOrigin}/?openRobot=1`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1 bg-sky-400 hover:bg-sky-300 text-slate-950 rounded-md font-extrabold text-[10.5px] shrink-0"
+                >
+                  🌐 افتح الرابط في Chrome لإتمام الربط ↗
+                </a>
+              )}
+            </div>
           )}
         </div>
 
@@ -2964,10 +3050,11 @@ export default function QuotexRobotAdminPage({
             {!isFirebaseAdmin && onGoogleAdminLogin && (
               <button
                 type="button"
-                onClick={onGoogleAdminLogin}
-                className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold rounded-lg text-[11px] cursor-pointer shrink-0"
+                disabled={isGoogleLoggingIn}
+                onClick={handleClickGoogleLink}
+                className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-extrabold rounded-lg text-[11px] cursor-pointer shrink-0"
               >
-                🔐 ربط Google الآن لتفعيل المفتاح على كيوتكس
+                {isGoogleLoggingIn ? '⏳ جاري الربط...' : '🔐 ربط Google الآن لتفعيل المفتاح على كيوتكس'}
               </button>
             )}
           </div>

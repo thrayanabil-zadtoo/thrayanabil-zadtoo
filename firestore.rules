@@ -27,16 +27,39 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    // Google OAuth admin identity check supporting Firebase multi-account mode where top-level token.email may be omitted
+    function isGoogleAdminIdentity() {
+      return isSignedIn() &&
+             'firebase' in request.auth.token &&
+             'sign_in_provider' in request.auth.token.firebase &&
+             request.auth.token.firebase.sign_in_provider == 'google.com' && (
+               request.auth.uid == 'hyF3rSHN0qVBHOAuWgeALhAQW5B2' ||
+               ('identities' in request.auth.token.firebase &&
+                'email' in request.auth.token.firebase.identities && (
+                  'thrayanabil@gmail.com' in request.auth.token.firebase.identities.email ||
+                  'thrayanabil2026@gmail.com' in request.auth.token.firebase.identities.email
+                ))
+             );
     }
 
-    // Tiered Identity Logic: Bootstrapped verified admin emails or trusted admins collection
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        ('email_verified' in request.auth.token && request.auth.token.email_verified == true) ||
+        isGoogleAdminIdentity()
+      );
+    }
+
+    // Tiered Identity Logic: Bootstrapped verified admin emails, verified Google admin identity, or trusted admins collection
     function isAdmin() {
       return isVerifiedUser() && (
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        request.auth.token.email == 'thrayanabil@gmail.com' ||
-        request.auth.token.email == 'thrayanabil2026@gmail.com'
+        isGoogleAdminIdentity() ||
+        ('email' in request.auth.token &&
+         'email_verified' in request.auth.token &&
+         request.auth.token.email_verified == true && (
+           request.auth.token.email == 'thrayanabil@gmail.com' ||
+           request.auth.token.email == 'thrayanabil2026@gmail.com'
+         ))
       );
     }
 

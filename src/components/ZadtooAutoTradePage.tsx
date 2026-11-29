@@ -17,6 +17,7 @@ import {
 interface ZadtooAutoTradePageProps {
   isAdmin?: boolean;
   onOpenRobotAdmin?: () => void;
+  telegramChannelLink?: string;
 }
 
 interface SimulatedTrade {
@@ -31,7 +32,8 @@ interface SimulatedTrade {
 
 export const ZadtooAutoTradePage: React.FC<ZadtooAutoTradePageProps> = ({
   isAdmin = false,
-  onOpenRobotAdmin
+  onOpenRobotAdmin,
+  telegramChannelLink = 'https://t.me/ZadNBFX'
 }) => {
   const [isSimulating, setIsSimulating] = useState(true);
   const [selectedBroker] = useState<'Quotex' | 'Pocket Option' | 'Olymp Trade'>('Quotex');
@@ -211,13 +213,13 @@ export const ZadtooAutoTradePage: React.FC<ZadtooAutoTradePageProps> = ({
                   </>
                 ) : (
                   <a
-                    href="https://t.me/Zadfx_bot"
+                    href={telegramChannelLink}
                     target="_blank"
                     rel="noreferrer"
                     className="px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold text-sm rounded-xl transition-all cursor-pointer shadow-md flex items-center gap-2"
                   >
                     <Sparkles className="w-4 h-4" />
-                    <span>طلب تفعيل واستخدام الروبوت عبر بوت التليجرام 🚀</span>
+                    <span>انضم للقناة العامة وتواصل لتفعيل الروبوت 🚀</span>
                   </a>
                 )}
               </div>
@@ -450,18 +452,18 @@ export const ZadtooAutoTradePage: React.FC<ZadtooAutoTradePageProps> = ({
                   <span>روبوت ZAD FX الذكي للتنفيذ التلقائي</span>
                 </h3>
                 <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                  يعمل الروبوت بالتزامن المباشر مع استراتيجية MPB وبث إشارات VIP لتنفيذ الصفقات بالثانية على المنصة. لتفعيل اشتراكك واستلام كود التشغيل الخاص بك، يرجى التسجيل عبر بوت التليجرام.
+                  يعمل الروبوت بالتزامن المباشر مع استراتيجية MPB وبث إشارات VIP لتنفيذ الصفقات بالثانية على المنصة. لتفعيل اشتراكك واستلام كود التشغيل الخاص بك، انضم إلى قناتنا العامة على تليجرام أو سجّل من صفحة العضويات.
                 </p>
               </div>
 
               <a
-                href="https://t.me/Zadfx_bot"
+                href={telegramChannelLink}
                 target="_blank"
                 rel="noreferrer"
                 className="px-6 py-3 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-sm rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-emerald-500/20 shrink-0"
               >
-                <span>طلب تفعيل الروبوت بالبوت</span>
-                <span>🚀</span>
+                <span>الانتقال إلى القناة العامة للتليجرام</span>
+                <span>📢</span>
               </a>
             </div>
 

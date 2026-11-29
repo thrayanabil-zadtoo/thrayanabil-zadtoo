@@ -7673,8 +7673,23 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
           'القناة الخاصة VIP وروبوت التداول يعملان من 04:30 م - 07:00 م بتوقيت مصر مع الاكتفاء بنسبة 60%+ ⚡'
         ].join('\n');
 
+    const cleanAdminUser = (telegramBotConfigStore.adminTelegramUsername || '@thrayanabil').replace(/^@/, '');
+    const freeEveningPromoMsg = [
+      '🌙 تحية المساء لجميع أعضاء القناة العامة ZAD FX 🌹✨',
+      '━━━━━━━━━━━━━━━━━━━',
+      '🔴 نعمل الآن في الجلسة المسائية الحصرية على القناة الخاصة VIP وروبوت كيوتكس الآلي ⚡',
+      '⏰ موعد الجلسة المسائية: من 04:30 عصراً حتى 07:00 مساءً بتوقيت مصر.',
+      '🎯 نظام العمل: بث حصري للقناة الخاصة VIP مع التوقف فوراً عند تحقيق هدف +60% وإرسال التقرير الختامي لحماية الأرباح.',
+      '━━━━━━━━━━━━━━━━━━━',
+      '👑 للانضمام إلى القناة الخاصة VIP والحصول على مفتاح تشغيل الروبوت والاستفادة من الصفقات المسائية الآن:',
+      `🌐 الموقع الرسمي: ${telegramBotConfigStore.officialWebsiteUrl || 'https://fx.zadtoo.com'}`,
+      `💬 التواصل المباشر مع الإدارة: https://t.me/${cleanAdminUser}`
+    ].join('\n');
+
     const vipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
     const vipChat = (autoPilot.vipChatId || DEFAULT_VIP_CHAT_ID).trim();
+    const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
+    const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
 
     let sentOk = false;
     if (vipToken && vipChat) {
@@ -7685,6 +7700,17 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       } else {
         console.warn('[Evening Greeting 🔴] Telegram delivery failed:', tgRes?.description || 'unknown error');
       }
+    }
+
+    // Also greet Public/Free channel followers at 04:30 PM and announce the active VIP-only evening session
+    if (freeToken && freeChat && autoPilot.freeBotEnabled !== false) {
+      try {
+        const freeRes = await sendTelegramMessage(freeToken, freeChat, freeEveningPromoMsg);
+        if (freeRes?.ok) {
+          sentOk = true;
+          console.log(`[Evening Greeting 📢] Sent 04:30 PM VIP promotion greeting to Public/Free channel (${todayEgypt}, msgId=${freeRes.result?.message_id}).`);
+        }
+      } catch (_e) {}
     }
 
     if (sentOk) {
@@ -9344,10 +9370,44 @@ async function startServer() {
       );
       const verifyData: any = await verifyResp.json().catch(() => ({}));
       const userObj = Array.isArray(verifyData?.users) ? verifyData.users[0] : null;
-      const email = String(userObj?.email || '').trim().toLowerCase();
-      const emailVerified = Boolean(userObj?.emailVerified);
 
-      if (!verifyResp.ok || !email || !emailVerified || !ADMIN_EMAILS.includes(email)) {
+      let jwtClaims: any = null;
+      if (verifyResp.ok && userObj) {
+        try {
+          const parts = idToken.split('.');
+          if (parts.length === 3) {
+            jwtClaims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+          }
+        } catch (_e) {}
+      }
+
+      const providerUsers: any[] = Array.isArray(userObj?.providerUserInfo) ? userObj.providerUserInfo : [];
+      const googleProvider = providerUsers.find((p: any) => p?.providerId === 'google.com' && p?.email);
+      const identityEmails: any[] = Array.isArray(jwtClaims?.firebase?.identities?.email)
+        ? jwtClaims.firebase.identities.email
+        : [];
+      const candidates = Array.from(
+        new Set(
+          [
+            userObj?.email,
+            jwtClaims?.email,
+            identityEmails[0],
+            googleProvider?.email,
+            providerUsers.find((p: any) => p?.email)?.email
+          ]
+            .map((e: any) => String(e || '').trim().toLowerCase())
+            .filter(Boolean)
+        )
+      );
+
+      const email = candidates.find((e) => ADMIN_EMAILS.includes(e)) || '';
+      const emailVerified = Boolean(
+        userObj?.emailVerified ||
+          jwtClaims?.email_verified === true ||
+          (googleProvider && googleProvider.email)
+      );
+
+      if (!verifyResp.ok || !userObj || !email || !emailVerified) {
         return res.status(403).json({ ok: false, error: 'حساب Google غير مصرح له بصلاحيات المشرف.' });
       }
 

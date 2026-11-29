@@ -36,6 +36,11 @@ import {
   Unlock,
   Coins
 } from 'lucide-react';
+import {
+  canWriteFirestoreAsAdmin,
+  loadCloudTelegramBotState,
+  saveCloudTelegramBotState
+} from '../firebase';
 
 export interface TelegramBotUser {
   id: string;
@@ -310,16 +315,33 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
         fetch('/api/telegram-bot/config', { credentials: 'include', headers: authHeaders }).catch(() => null)
       ]);
 
-      if (resUsers && resUsers.ok) {
+      let loadedUsers: TelegramBotUser[] = [];
+      let loadedConfig: TelegramBotConfig | null = null;
+      const resUsersCt = resUsers?.headers.get('content-type') || '';
+      const resConfigCt = resConfig?.headers.get('content-type') || '';
+
+      if (resUsers && resUsers.ok && resUsersCt.includes('application/json')) {
         const dataUsers = await resUsers.json();
         if (dataUsers?.users && Array.isArray(dataUsers.users)) {
+          loadedUsers = dataUsers.users;
           setUsers(dataUsers.users);
         }
       }
-      if (resConfig && resConfig.ok) {
+      if (resConfig && resConfig.ok && resConfigCt.includes('application/json')) {
         const dataConfig = await resConfig.json();
         if (dataConfig?.config) {
-          setConfig(mergeBotConfig(dataConfig.config));
+          loadedConfig = mergeBotConfig(dataConfig.config);
+          setConfig(loadedConfig);
+        }
+      }
+
+      if ((!loadedConfig || loadedUsers.length === 0) && canWriteFirestoreAsAdmin()) {
+        const cloudBot = await loadCloudTelegramBotState().catch(() => null);
+        if (cloudBot?.users && Array.isArray(cloudBot.users) && loadedUsers.length === 0) {
+          setUsers(cloudBot.users);
+        }
+        if (cloudBot?.config && !loadedConfig) {
+          setConfig(mergeBotConfig(cloudBot.config));
         }
       }
     } catch (e) {
@@ -338,7 +360,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
     setTimeout(() => setStatusMessage(null), 4000);
   };
 
-  // Save Settings (Saves via protected Server API)
+  // Save Settings (Saves via protected Server API + Firestore Cloud sync)
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
@@ -356,14 +378,28 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
         credentials: 'include',
         headers: getAuthHeaders(),
         body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (res.ok && data?.ok) {
+      }).catch(() => null);
+      const ct = res?.headers.get('content-type') || '';
+      const data = res && ct.includes('application/json') ? await res.json().catch(() => null) : null;
+
+      let nextMerged = config;
+      if (res && res.ok && data?.ok) {
         if (data.config) {
-          setConfig(mergeBotConfig(data.config));
+          nextMerged = mergeBotConfig(data.config);
+          setConfig(nextMerged);
         }
         setBotTokenInput('');
+        if (canWriteFirestoreAsAdmin()) {
+          await saveCloudTelegramBotState({ ...nextMerged, botToken: '' }, users).catch(() => false);
+        }
         showToast('✅ تم حفظ كافة إعدادات بوت التليجرام والمدفوعات بنجاح ومزامنتها لحظياً!');
+      } else if (canWriteFirestoreAsAdmin()) {
+        const cloudOk = await saveCloudTelegramBotState({ ...config, botToken: '' }, users).catch(() => false);
+        if (cloudOk) {
+          showToast('✅ تم حفظ إعدادات بوت التليجرام ووسائل الدفع في السحابة الدائمة بنجاح!');
+        } else {
+          showToast(data?.error || '❌ تعذر حفظ الإعدادات، يرجى التحقق من صلاحية المشرف', 'error');
+        }
       } else {
         showToast(data?.error || '❌ تعذر حفظ الإعدادات، يرجى التحقق من صلاحية المشرف', 'error');
       }

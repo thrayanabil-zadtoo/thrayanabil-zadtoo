@@ -369,7 +369,15 @@ export default function App() {
   const effectiveIsAdmin = isAdminAuthenticated || isFirebaseAdmin;
   const lastFirestoreMirrorRef = React.useRef<number>(0);
   const lastRobotFeedMirrorRef = React.useRef<{ sigKey: string; ts: number }>({ sigKey: '', ts: 0 });
-  const [activeView, setActiveView] = useState<'visitor' | 'admin' | 'stats' | 'robot'>('visitor');
+  const [activeView, setActiveView] = useState<'visitor' | 'admin' | 'stats' | 'robot'>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('openRobot') === '1') return 'robot';
+      } catch (_e) {}
+    }
+    return 'visitor';
+  });
   const [robotCheckKey, setRobotCheckKey] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     try {
@@ -379,9 +387,25 @@ export default function App() {
     } catch (_e) {}
     return null;
   });
-  const [zadtooTab, setZadtooTab] = useState<'home' | 'signals' | 'news' | 'autotrade' | 'memberships' | 'admin' | 'telegram_bot'>('home');
+  const [zadtooTab, setZadtooTab] = useState<'home' | 'signals' | 'news' | 'autotrade' | 'memberships' | 'admin' | 'telegram_bot'>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('openRobot') === '1') return 'admin';
+      } catch (_e) {}
+    }
+    return 'home';
+  });
   const [aboutContactType, setAboutContactType] = useState<'about' | 'contact' | null>(null);
-  const [showLegacyAdminStudio, setShowLegacyAdminStudio] = useState<boolean>(false);
+  const [showLegacyAdminStudio, setShowLegacyAdminStudio] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        if (sp.get('openRobot') === '1') return true;
+      } catch (_e) {}
+    }
+    return false;
+  });
   const [robotSettings, setRobotSettings] = useState<QuotexRobotSettings>({
     isPublishedToVisitors: false,
     robotTitle: 'روبوت التداول الآلي الذكي (Quotex Pro Bot)',
@@ -1213,7 +1237,7 @@ export default function App() {
         setIsAdminAuthenticated(true);
         setAdminNeedsSetup(false);
         setShowLoginModal(false);
-        setActiveView('admin');
+        setActiveView(prev => (prev === 'robot' ? 'robot' : 'admin'));
         setLoginPassword('');
         await fetchSignals(data.token);
       } else {
@@ -1227,21 +1251,23 @@ export default function App() {
     }
   };
 
-  const handleGoogleAdminLogin = async () => {
+  const handleGoogleAdminLogin = async (): Promise<{ ok: boolean; error?: string; email?: string }> => {
     setLoginError('');
     setIsGoogleLoggingIn(true);
     try {
       const result = await signInAdminWithGoogle();
       if (!result.ok) {
-        setLoginError(result.error || 'تعذر تسجيل الدخول بحساب المشرف عبر Google.');
-        return;
+        const errMsg = result.error || 'تعذر تسجيل الدخول بحساب المشرف عبر Google.';
+        setLoginError(errMsg);
+        return { ok: false, error: errMsg };
       }
       setIsFirebaseAdmin(true);
       setShowLoginModal(false);
-      setActiveView('admin');
       const localExistingSubs = [...subscribersRef.current];
       const exchangedTok = await ensureExpressAdminToken();
       await loadFromCloudFirestoreFallback();
+
+      let cloudWriteError = '';
       if (localExistingSubs.length > 0) {
         const mergedMap = new Map<string, VipSubscriber>();
         for (const s of [...localExistingSubs, ...subscribersRef.current]) {
@@ -1251,15 +1277,39 @@ export default function App() {
         }
         const mergedAll = Array.from(mergedMap.values());
         setSubscribers(mergedAll);
-        await saveCloudSubscribers(mergedAll).catch(() => false);
-        await syncSubscribersToRobotLicenses(mergedAll).catch(() => {});
+        try {
+          const saved = await saveCloudSubscribers(mergedAll);
+          if (!saved) {
+            cloudWriteError = 'تم تسجيل الدخول عبر Google لكن تعذر حفظ المفاتيح في Firestore.';
+          } else {
+            await syncSubscribersToRobotLicenses(mergedAll);
+          }
+        } catch (fsErr: any) {
+          const rawMsg = String(fsErr?.message || '');
+          const isPermDenied = rawMsg.includes('Missing or insufficient permissions') || rawMsg.includes('permission-denied');
+          cloudWriteError = isPermDenied
+            ? (result.tokenHasEmailClaim === false
+                ? `تم التحقق من (${result.email}) عبر Google، لكن Firebase Auth لم يضمّن البريد داخل رمز الجلسة (ID Token) بسبب إعداد "حسابات متعددة لنفس البريد" — فعّل "ربط الحسابات بنفس البريد / One account per email" في Firebase Console > Authentication > Settings ثم أعد الربط.`
+                : `تم اختيار (${result.email}) لكن قواعد Firestore رفضت الكتابة (Missing or insufficient permissions).`)
+            : (rawMsg || 'تعذر حفظ المفاتيح في سحابة Firestore.');
+        }
       }
+
       if (exchangedTok) {
         await syncCloudSubscribersToServer(exchangedTok);
       }
       await fetchSignals(exchangedTok || undefined);
+
+      if (cloudWriteError) {
+        setIsFirebaseAdmin(false);
+        setLoginError(cloudWriteError);
+        return { ok: false, error: cloudWriteError, email: result.email };
+      }
+      return { ok: true, email: result.email };
     } catch (err: any) {
-      setLoginError(err?.message || 'حدث خطأ أثناء تسجيل الدخول عبر Google.');
+      const errMsg = err?.message || 'حدث خطأ أثناء تسجيل الدخول عبر Google.';
+      setLoginError(errMsg);
+      return { ok: false, error: errMsg };
     } finally {
       setIsGoogleLoggingIn(false);
     }
@@ -3650,6 +3700,7 @@ export default function App() {
       {zadtooTab === 'autotrade' && (
         <ZadtooAutoTradePage
           isAdmin={effectiveIsAdmin}
+          telegramChannelLink={platformContactLinks.telegramChannelUrl}
           onOpenRobotAdmin={() => {
             setZadtooTab('admin');
             setShowLegacyAdminStudio(true);
@@ -6943,6 +6994,7 @@ export default function App() {
               isFirebaseAdmin={isFirebaseAdmin}
               onDeleteSubscriber={handleDeleteSubscriber}
               onGoogleAdminLogin={handleGoogleAdminLogin}
+              isGoogleLoggingIn={isGoogleLoggingIn}
               onOpenLoginModal={() => {
                 checkAdminAuthStatus();
                 setShowLoginModal(true);
