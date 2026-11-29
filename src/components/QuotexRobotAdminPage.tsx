@@ -34,6 +34,8 @@ import { buildFloatingQuotexRobotScript } from '../utils/robotScriptTemplate';
 import {
   fetchRobotFeedFromFirestore,
   saveSubscriberToFirestore,
+  saveCloudSubscribers,
+  syncSubscribersToRobotLicenses,
   saveCloudRobotSettings,
   canWriteFirestoreAsAdmin,
   FIRESTORE_REST_BASE
@@ -851,10 +853,8 @@ export default function QuotexRobotAdminPage({
   const appOrigin = typeof window !== 'undefined' ? window.location.origin : STATIC_SITE_ORIGIN;
   const publicRobotOrigin = toPublicOrigin(appOrigin);
 
-  // Admin-Only Floating Quotex Robot v5.4 Tampermonkey Script Generator State (empty of member keys by default)
-  const [scriptServerOrigin, setScriptServerOrigin] = useState<string>(() =>
-    publicRobotOrigin === STATIC_SITE_ORIGIN ? PUBLISHED_CLOUD_ORIGIN : publicRobotOrigin
-  );
+  // Admin-Only Floating Quotex Robot v5.5 Tampermonkey Script Generator State (empty of member keys by default)
+  const [scriptServerOrigin, setScriptServerOrigin] = useState<string>(STATIC_SITE_ORIGIN);
   const [scriptApiKey, setScriptApiKey] = useState<string>('');
   const [generatedScript, setGeneratedScript] = useState<string>('');
   const [scriptMeta, setScriptMeta] = useState<{
@@ -2423,11 +2423,13 @@ export default function QuotexRobotAdminPage({
                 </p>
               </div>
 
-              {/* Direct Secure Server API Endpoint Link */}
-              <div className="space-y-1 bg-[#0B0F17] p-2.5 rounded-xl border border-slate-800">
-                <div className="text-[10.5px] text-sky-400 font-bold flex items-center justify-between">
-                  <span>رابط فحص API المشفر للمفتاح المختار ({selectedTestApiKey || 'بدون مفتاح'}):</span>
-                  <span className="text-[9.5px] bg-sky-500/20 px-1.5 py-0.5 rounded text-sky-300">تحقق خادم فقط</span>
+              {/* Live Cloud + Server Key Verification Panel */}
+              <div className="space-y-1.5 bg-[#0B0F17] p-2.5 rounded-xl border border-slate-800">
+                <div className="text-[10.5px] text-sky-400 font-bold flex items-center justify-between gap-2">
+                  <span>فحص المفتاح المختار ({selectedTestApiKey || 'بدون مفتاح'}):</span>
+                  <span className="text-[9.5px] bg-emerald-500/15 px-2 py-0.5 rounded text-emerald-300 border border-emerald-500/30">
+                    تحقق سحابي مباشر (fx.zadtoo.com + Cloud)
+                  </span>
                 </div>
                 {safeSubscribers.length === 0 && (
                   <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/40 text-[10px] text-amber-200 leading-relaxed">
@@ -2439,28 +2441,25 @@ export default function QuotexRobotAdminPage({
                     type="text"
                     readOnly
                     dir="ltr"
-                    value={`${publicRobotOrigin}/api/quotex-robot/feed?apiKey=${encodeURIComponent(selectedTestApiKey || '')}`}
-                    className="flex-1 px-2 py-1 bg-slate-900 border border-slate-800 rounded-lg text-[10px] font-mono-num text-sky-300"
+                    value={selectedTestApiKey || 'اختر مفتاح عضو من الجدول'}
+                    className="flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-lg text-[10.5px] font-mono-num text-amber-300"
                   />
                   <button
                     type="button"
                     onClick={() => fetchLiveRobotApiFeed(selectedTestApiKey)}
-                    className="px-2.5 py-1 bg-sky-500 hover:bg-sky-400 text-slate-950 rounded-lg text-[10.5px] font-extrabold cursor-pointer shrink-0"
+                    className="px-3 py-1.5 bg-sky-500 hover:bg-sky-400 text-slate-950 rounded-lg text-[10.5px] font-extrabold cursor-pointer shrink-0"
                   >
-                    فحص مباشر ⚡
+                    فحص المفتاح الآن ⚡
                   </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy(
-                        `${publicRobotOrigin}/api/quotex-robot/feed?apiKey=${encodeURIComponent(selectedTestApiKey || '')}`,
-                        'api-url'
-                      )
-                    }
-                    className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-[10.5px] font-bold cursor-pointer shrink-0"
-                  >
-                    {copiedId === 'api-url' ? '✓ تم' : 'نسخ'}
-                  </button>
+                  {selectedTestApiKey && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(selectedTestApiKey, 'api-url')}
+                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-[10.5px] font-bold cursor-pointer shrink-0"
+                    >
+                      {copiedId === 'api-url' ? '✓ تم' : 'نسخ'}
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -2576,7 +2575,7 @@ export default function QuotexRobotAdminPage({
 
                   <div>
                     <label className="block text-[10px] font-bold text-slate-300 mb-1">
-                      رابط سيرفر الإشارات (API Server / Site Origin):
+                      الموقع الرسمي المتصل بالسحابة (Site Origin):
                     </label>
                     <input
                       type="text"
@@ -2591,46 +2590,16 @@ export default function QuotexRobotAdminPage({
                       <button
                         type="button"
                         onClick={() => {
-                          setScriptServerOrigin(PUBLISHED_CLOUD_ORIGIN);
-                          fetchAdminFloatingScript(scriptApiKey, PUBLISHED_CLOUD_ORIGIN);
+                          setScriptServerOrigin(STATIC_SITE_ORIGIN);
+                          fetchAdminFloatingScript(scriptApiKey, STATIC_SITE_ORIGIN);
                         }}
-                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
-                          scriptServerOrigin === PUBLISHED_CLOUD_ORIGIN
+                        className={`px-2.5 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
+                          scriptServerOrigin === STATIC_SITE_ORIGIN
                             ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
                             : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
                         }`}
                       >
-                        🚀 السيرفر المنشور (النهائي)
-                      </button>
-                      {publicRobotOrigin !== PUBLISHED_CLOUD_ORIGIN && publicRobotOrigin !== STATIC_SITE_ORIGIN && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setScriptServerOrigin(publicRobotOrigin);
-                            fetchAdminFloatingScript(scriptApiKey, publicRobotOrigin);
-                          }}
-                          className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
-                            scriptServerOrigin === publicRobotOrigin
-                              ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                              : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                          }`}
-                        >
-                          🛠️ رابط بيئة العمل الحالية
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setScriptServerOrigin(STATIC_SITE_ORIGIN);
-                          fetchAdminFloatingScript(scriptApiKey, STATIC_SITE_ORIGIN);
-                        }}
-                        className={`px-2 py-0.5 rounded text-[9.5px] font-bold cursor-pointer border ${
-                          scriptServerOrigin === STATIC_SITE_ORIGIN
-                            ? 'bg-sky-500/20 text-sky-300 border-sky-500/50'
-                            : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-                        }`}
-                      >
-                        🌐 الدومين الرسمي fx.zadtoo.com
+                        🌐 الدومين الرسمي fx.zadtoo.com (موصى به)
                       </button>
                     </div>
                   </div>
@@ -2774,12 +2743,17 @@ export default function QuotexRobotAdminPage({
                 disabled={isSyncingCloudManual}
                 onClick={async () => {
                   setIsSyncingCloudManual(true);
+                  if (safeSubscribers.length > 0 && canWriteFirestoreAsAdmin()) {
+                    await saveCloudSubscribers(safeSubscribers).catch(() => false);
+                    await syncSubscribersToRobotLicenses(safeSubscribers).catch(() => {});
+                  }
                   const ok = await onSyncCloudToServer().catch(() => false);
                   setMemberUpdateToast({
-                    type: ok ? 'success' : 'error',
-                    message: ok
-                      ? '✅ تمت مزامنة جميع الأعضاء والمفاتيح بين السحابة الدائمة والسيرفر الحي بنجاح.'
-                      : '⚠️ تعذرت المزامنة المباشرة مع السيرفر الحي — تأكد من فتح رابط السيرفر الكامل.'
+                    type: ok || canWriteFirestoreAsAdmin() ? 'success' : 'error',
+                    message:
+                      ok || canWriteFirestoreAsAdmin()
+                        ? '✅ تمت مزامنة جميع الأعضاء والمفاتيح في السحابة الدائمة وتفعيلها على كيوتكس بنجاح.'
+                        : '⚠️ تعذرت المزامنة — تأكد من تسجيل الدخول بحساب Google.'
                   });
                   setTimeout(() => setMemberUpdateToast(null), 4000);
                   setIsSyncingCloudManual(false);

@@ -1229,8 +1229,21 @@ export default function App() {
       setIsFirebaseAdmin(true);
       setShowLoginModal(false);
       setActiveView('admin');
+      const localExistingSubs = [...subscribersRef.current];
       const exchangedTok = await ensureExpressAdminToken();
       await loadFromCloudFirestoreFallback();
+      if (localExistingSubs.length > 0) {
+        const mergedMap = new Map<string, VipSubscriber>();
+        for (const s of [...localExistingSubs, ...subscribersRef.current]) {
+          if (s && s.id && !deletedSubscriberIdsRef.current.has(s.id)) {
+            mergedMap.set(s.id, s);
+          }
+        }
+        const mergedAll = Array.from(mergedMap.values());
+        setSubscribers(mergedAll);
+        await saveCloudSubscribers(mergedAll).catch(() => false);
+        await syncSubscribersToRobotLicenses(mergedAll).catch(() => {});
+      }
       if (exchangedTok) {
         await syncCloudSubscribersToServer(exchangedTok);
       }
@@ -11048,31 +11061,20 @@ export default function App() {
               </button>
             </div>
 
-            {/* Direct Google Admin Sign-In for fx.zadtoo.com */}
-            <div className="space-y-2.5">
-              <button
-                type="button"
-                onClick={handleGoogleAdminLogin}
-                disabled={isGoogleLoggingIn}
-                className="w-full py-3 px-4 text-sm font-black text-slate-950 bg-gradient-to-r from-emerald-400 to-teal-300 hover:from-emerald-300 hover:to-teal-200 rounded-xl shadow-lg flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
-              >
-                <ShieldCheck className="w-4 h-4" />
-                <span>
-                  {isGoogleLoggingIn
-                    ? 'جاري المصادقة مع Google...'
-                    : '🔐 دخول المشرف عبر Google (لربط fx.zadtoo.com)'}
-                </span>
-              </button>
-              <p className="text-[11px] text-slate-400 text-center leading-relaxed">
-                يفتح لوحة المشرف والأعضاء والبيانات البنكية وروابط الدعم والروبوت مباشرة على <span className="text-emerald-300 font-mono">fx.zadtoo.com</span> بحساب <span dir="ltr" className="text-slate-200 font-mono">thrayanabil@gmail.com</span>
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 text-[11px] text-slate-500">
-              <div className="flex-1 h-px bg-slate-800" />
-              <span>أو الدخول بكلمة مرور الخادم</span>
-              <div className="flex-1 h-px bg-slate-800" />
-            </div>
+            {typeof window !== 'undefined' &&
+              /(?:zadtoo\.com|\.web\.app|\.firebaseapp\.com)/i.test(window.location.hostname) && (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={handleGoogleAdminLogin}
+                    disabled={isGoogleLoggingIn}
+                    className="w-full py-2.5 px-4 text-sm font-bold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>{isGoogleLoggingIn ? 'جاري تسجيل الدخول...' : 'تسجيل الدخول عبر Google'}</span>
+                  </button>
+                </div>
+              )}
 
             {adminNeedsSetup && (
               <p className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/40 rounded-lg p-2.5 leading-relaxed">

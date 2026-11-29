@@ -9503,17 +9503,15 @@ async function startServer() {
   app.get('/api/quotex-robot/admin-script', requireAdminAuth, (req, res) => {
     const host = req.get('host') || 'fx.zadtoo.com';
     const proto = host.includes('localhost') || host.includes('127.0.0.1') ? 'http' : 'https';
-    const envOrigin = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
     const requestOrigin = `${proto}://${host}`.replace(/\/+$/, '');
-    const rawOrigin = String(req.query.serverOrigin || envOrigin || requestOrigin).trim().replace(/\/+$/, '');
-    const serverOrigin = isApprovedBrokerOrAppOrigin(rawOrigin) ? rawOrigin : (envOrigin || requestOrigin);
+    const rawOrigin = String(req.query.serverOrigin || 'https://fx.zadtoo.com').trim().replace(/\/+$/, '');
+    const serverOrigin = isApprovedBrokerOrAppOrigin(rawOrigin) ? rawOrigin : 'https://fx.zadtoo.com';
     const fallbackOrigins = [
       serverOrigin,
-      envOrigin,
+      'https://fx.zadtoo.com',
       requestOrigin,
       'https://ais-pre-vplsbzvt35dzg6l6qdryd4-317188159968.europe-west2.run.app',
-      'https://ais-dev-vplsbzvt35dzg6l6qdryd4-317188159968.europe-west2.run.app',
-      'https://fx.zadtoo.com'
+      'https://ais-dev-vplsbzvt35dzg6l6qdryd4-317188159968.europe-west2.run.app'
     ].filter((u, idx, arr) => Boolean(u) && /^https?:\/\//i.test(u) && arr.indexOf(u) === idx);
 
     const requestedKey = String(req.query.apiKey || '').replace(/[^A-Za-z0-9_-]/g, '').trim();
