@@ -2801,7 +2801,7 @@ export default function QuotexRobotAdminPage({
         </div>
 
         {/* Dual Storage Status Strip (Express Live DB + Permanent Cloud Firestore) */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0B0F17] border border-slate-800 text-[11px]">
+        <div className={`flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-[11px] ${!isFirebaseAdmin ? 'bg-rose-950/35 border-rose-500/50' : 'bg-[#0B0F17] border-slate-800'}`}>
           <div className="flex flex-wrap items-center gap-3">
             <span className={`font-bold ${serverConnectionMode === 'express_live' ? 'text-emerald-300' : 'text-sky-300'}`}>
               {serverConnectionMode === 'express_live'
@@ -2809,19 +2809,19 @@ export default function QuotexRobotAdminPage({
                 : '🟢 الاتصال السحابي: متصل مباشر (fx.zadtoo.com)'}
             </span>
             <span className="text-slate-600">|</span>
-            <span className={`font-bold ${isFirebaseAdmin ? 'text-emerald-300' : 'text-rose-300'}`}>
+            <span className={`font-bold ${isFirebaseAdmin ? 'text-emerald-300' : 'text-rose-200'}`}>
               {isFirebaseAdmin
-                ? '🟢 السحابة الدائمة (Firestore): محفوظ تلقائياً'
-                : '🔴 السحابة الدائمة (Firestore): غير مرتبطة بحساب Google'}
+                ? '🟢 السحابة الدائمة (Firestore): محفوظ تلقائياً ويعمل على كيوتكس فوراً'
+                : '🔴 تنبيه مهم: السحابة غير مرتبطة بحساب Google — لن يتعرف الروبوت على أي مفتاح جديد على كيوتكس قبل ربط Google!'}
             </span>
           </div>
           {!isFirebaseAdmin && onGoogleAdminLogin && (
             <button
               type="button"
               onClick={onGoogleAdminLogin}
-              className="px-3 py-1 bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold rounded-lg text-[10.5px] cursor-pointer"
+              className="px-3.5 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold rounded-lg text-[11px] cursor-pointer shadow-md"
             >
-              🔐 تسجيل دخول Google لتفعيل الحفظ السحابي الدائم
+              🔐 اضغط هنا لربط Google وحفظ المفاتيح في السحابة فوراً
             </button>
           )}
         </div>
@@ -2908,13 +2908,22 @@ export default function QuotexRobotAdminPage({
 
         {memberUpdateToast && (
           <div
-            className={`p-3 rounded-xl border text-xs font-bold ${
+            className={`p-3 rounded-xl border text-xs font-bold flex flex-wrap items-center justify-between gap-2 ${
               memberUpdateToast.type === 'success'
                 ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
                 : 'bg-rose-950/60 border-rose-500/40 text-rose-300'
             }`}
           >
-            {memberUpdateToast.message}
+            <span>{memberUpdateToast.message}</span>
+            {!isFirebaseAdmin && onGoogleAdminLogin && (
+              <button
+                type="button"
+                onClick={onGoogleAdminLogin}
+                className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold rounded-lg text-[11px] cursor-pointer shrink-0"
+              >
+                🔐 ربط Google الآن لتفعيل المفتاح على كيوتكس
+              </button>
+            )}
           </div>
         )}
 

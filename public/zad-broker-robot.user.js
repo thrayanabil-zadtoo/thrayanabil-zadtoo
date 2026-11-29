@@ -255,7 +255,8 @@
     renderHud();
   }
 
-  function requestJson(url, method, body) {
+  function requestJson(url, method, body, timeoutMs) {
+    const reqTimeout = Math.max(1200, Number(timeoutMs) || 4500);
     return new Promise((resolve) => {
       const parseSafe = (status, rawText) => {
         const text = String(rawText || '').trim();
@@ -283,7 +284,7 @@
           headers: Object.assign({ Accept: 'application/json' }, body ? { 'Content-Type': 'application/json' } : {}),
           data: body ? JSON.stringify(body) : undefined,
           anonymous: false,
-          timeout: 7000,
+          timeout: reqTimeout,
           onload: (resp) => resolve(parseSafe(resp.status, resp.responseText)),
           onerror: () => resolve({ ok: false, status: 0, data: null, error: 'تعذر الوصول للخادم' }),
           ontimeout: () => resolve({ ok: false, status: 0, data: null, error: 'انتهت مهلة الاتصال بالسيرفر' })
@@ -295,31 +296,35 @@
           headers: Object.assign({ Accept: 'application/json' }, body ? { 'Content-Type': 'application/json' } : {}),
           data: body ? JSON.stringify(body) : undefined,
           anonymous: false,
-          timeout: 7000,
+          timeout: reqTimeout,
           onload: (resp) => resolve(parseSafe(resp.status, resp.responseText)),
           onerror: () => resolve({ ok: false, status: 0, data: null, error: 'تعذر الوصول للخادم' }),
           ontimeout: () => resolve({ ok: false, status: 0, data: null, error: 'انتهت مهلة الاتصال بالسيرفر' })
         });
       } else {
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const tId = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, reqTimeout) : null;
         fetch(url, {
           method: method || 'GET',
           mode: 'cors',
           credentials: 'omit',
           cache: 'no-store',
+          signal: ctrl ? ctrl.signal : undefined,
           headers: Object.assign({ Accept: 'application/json' }, body ? { 'Content-Type': 'application/json' } : {}),
           body: body ? JSON.stringify(body) : undefined
         })
           .then(async (r) => parseSafe(r.status, await r.text()))
-          .then(resolve)
-          .catch(() =>
+          .then((resObj) => { if (tId) clearTimeout(tId); resolve(resObj); })
+          .catch(() => {
+            if (tId) clearTimeout(tId);
             resolve({
               ok: false,
               status: 0,
               isFetchCorsOrNetwork: true,
               data: null,
               error: 'تعذر الوصول للخادم — تحقق من الاتصال أو رابط السيرفر'
-            })
-          );
+            });
+          });
       }
     });
   }
@@ -1140,6 +1145,7 @@
 
   async function pollFeed() {
     if (!apiKey) {
+      isCheckingKey = false;
       renderHud();
       return;
     }
@@ -1148,81 +1154,88 @@
     let resolvedOrigin = activeServerOrigin;
     let lastErrorSeen = '';
 
-    // 1. Fast path: check cross-tab Express/Cloud bridge ONLY if it holds an authorized session within 8s
     try {
-      if (typeof GM_getValue === 'function') {
-        const bridgeRaw = GM_getValue('zad_robot_live_payload_v5', '');
-        if (bridgeRaw) {
-          const parsedBridge = JSON.parse(bridgeRaw);
-          const bridgeKeyMatch = !parsedBridge?.key || cleanRobotKey(parsedBridge.key) === cleanRobotKey(apiKey);
-          if (
-            parsedBridge &&
-            parsedBridge.data &&
-            parsedBridge.data.authorized === true &&
-            bridgeKeyMatch &&
-            Date.now() - (parsedBridge.ts || 0) < 8000
-          ) {
-            resolvedData = parsedBridge.data;
-            resolvedOrigin = parsedBridge.origin || activeServerOrigin;
+      // 1. Fast path: check cross-tab Express/Cloud bridge ONLY if it holds an authorized session within 8s
+      try {
+        if (typeof GM_getValue === 'function') {
+          const bridgeRaw = GM_getValue('zad_robot_live_payload_v5', '');
+          if (bridgeRaw) {
+            const parsedBridge = JSON.parse(bridgeRaw);
+            const bridgeKeyMatch = !parsedBridge?.key || cleanRobotKey(parsedBridge.key) === cleanRobotKey(apiKey);
+            if (
+              parsedBridge &&
+              parsedBridge.data &&
+              parsedBridge.data.authorized === true &&
+              bridgeKeyMatch &&
+              Date.now() - (parsedBridge.ts || 0) < 8000
+            ) {
+              resolvedData = parsedBridge.data;
+              resolvedOrigin = parsedBridge.origin || activeServerOrigin;
+            }
+          }
+        }
+      } catch (_) {}
+
+      // 2. Direct Google Cloud Firestore verification FIRST (zero proxy walls, instant across all sites)
+      let fsRejectData = null;
+      if (!resolvedData) {
+        const fsData = await fetchDirectFromFirestore(apiKey).catch(() => null);
+        if (fsData && fsData.authorized === true) {
+          resolvedData = fsData;
+          resolvedOrigin = 'fx.zadtoo.com (Cloud)';
+        } else if (fsData && typeof fsData.authorized === 'boolean') {
+          fsRejectData = fsData;
+        }
+      }
+
+      // 3. Fast parallel fallback: probe non-cooldown Express backend origins simultaneously (<=2.5s total)
+      let expressRejectData = null;
+      if (!resolvedData) {
+        const nowMs = Date.now();
+        const orderedOrigins = [
+          activeServerOrigin,
+          ...CANDIDATE_ORIGINS.filter(o => o !== activeServerOrigin)
+        ].filter(o => o && o !== 'fx.zadtoo.com (Cloud)' && (originCooldownUntil.get(o) || 0) <= nowMs);
+
+        if (orderedOrigins.length > 0) {
+          const results = await Promise.all(
+            orderedOrigins.map(async (origin) => {
+              const feedUrl = `${origin}/api/quotex-robot/feed?apiKey=${encodeURIComponent(apiKey)}`;
+              const resp = await requestJson(feedUrl, 'GET', undefined, 2500);
+              return { origin, resp };
+            })
+          );
+          for (const { origin, resp } of results) {
+            if (resp && resp.data && resp.data.authorized === true) {
+              resolvedData = resp.data;
+              resolvedOrigin = origin;
+              break;
+            }
+            if (resp && resp.data && typeof resp.data.authorized === 'boolean') {
+              expressRejectData = resp.data;
+            } else if (resp && resp.isHtmlRedirect) {
+              originCooldownUntil.set(origin, Date.now() + 45000);
+            } else if (resp && resp.error && resp.error !== 'HTML_REDIRECT') {
+              lastErrorSeen = resp.error;
+              originCooldownUntil.set(origin, Date.now() + 15000);
+            }
           }
         }
       }
-    } catch (_) {}
 
-    // 2. Direct Google Cloud Firestore verification FIRST (zero proxy walls, instant across all sites)
-    let fsRejectData = null;
-    if (!resolvedData) {
-      const fsData = await fetchDirectFromFirestore(apiKey).catch(() => null);
-      if (fsData && fsData.authorized === true) {
-        resolvedData = fsData;
-        resolvedOrigin = 'fx.zadtoo.com (Cloud)';
-      } else if (fsData && typeof fsData.authorized === 'boolean') {
-        fsRejectData = fsData;
+      if (!resolvedData) {
+        resolvedData = fsRejectData || expressRejectData;
+        if (fsRejectData) resolvedOrigin = 'fx.zadtoo.com (Cloud)';
       }
-    }
 
-    // 3. Fallback: try non-cooldown Express backend origins (e.g., when key exists only on local Express)
-    let expressRejectData = null;
-    if (!resolvedData) {
-      const nowMs = Date.now();
-      const orderedOrigins = [
-        activeServerOrigin,
-        ...CANDIDATE_ORIGINS.filter(o => o !== activeServerOrigin)
-      ].filter(o => o && o !== 'fx.zadtoo.com (Cloud)' && (originCooldownUntil.get(o) || 0) <= nowMs);
-
-      for (const origin of orderedOrigins) {
-        const feedUrl = `${origin}/api/quotex-robot/feed?apiKey=${encodeURIComponent(apiKey)}`;
-        const resp = await requestJson(feedUrl, 'GET');
-        if (resp && resp.data && resp.data.authorized === true) {
-          resolvedData = resp.data;
-          resolvedOrigin = origin;
-          break;
-        }
-        if (resp && resp.data && typeof resp.data.authorized === 'boolean') {
-          expressRejectData = resp.data;
-          continue;
-        }
-        if (resp && resp.isHtmlRedirect) {
-          originCooldownUntil.set(origin, Date.now() + 45000);
-        } else if (resp && resp.error && resp.error !== 'HTML_REDIRECT') {
-          lastErrorSeen = resp.error;
-          originCooldownUntil.set(origin, Date.now() + 15000);
-        }
+      if (resolvedData) {
+        applyFeedPayload(resolvedData, resolvedOrigin);
+      } else {
+        connErrorMode = 'NET';
+        lastConnError = lastErrorSeen || 'تعذر الاتصال بالسيرفر أو السحابة للتحقق من الصلاحية';
       }
-    }
-
-    if (!resolvedData) {
-      resolvedData = fsRejectData || expressRejectData;
-      if (fsRejectData) resolvedOrigin = 'fx.zadtoo.com (Cloud)';
-    }
-
-    if (resolvedData) {
+    } finally {
       isCheckingKey = false;
-      applyFeedPayload(resolvedData, resolvedOrigin);
-    } else {
-      isCheckingKey = false;
-      connErrorMode = 'NET';
-      lastConnError = lastErrorSeen || 'تعذر الاتصال بالسيرفر أو السحابة للتحقق من الصلاحية';
     }
 
     const activeEl = document.activeElement;
