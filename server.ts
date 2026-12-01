@@ -344,11 +344,41 @@ function decodeFirestoreRestFields(fields: Record<string, any> | undefined): Rec
 const SERVER_INSTANCE_ID = crypto.randomUUID().slice(0, 8);
 const MAIN_STATE_DOC_ID = 'zad_main_state_v1';
 const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
+let firestoreWriteBackoffUntilMs = 0;
+let lastFirestoreQuotaWarnAtMs = 0;
 let lastPublicFeedProbeAtMs = 0;
 let cachedPublicFeedProbe: { updatedAtMs: number; dailyNoticeLocks: Record<string, string> } = {
   updatedAtMs: 0,
   dailyNoticeLocks: {}
 };
+
+function formatFirestoreErrorSummary(errTxt: string, status: number): string {
+  try {
+    const parsed = JSON.parse(errTxt);
+    const errObj = parsed?.error || parsed;
+    const msg = String(errObj?.message || '').replace(/\s+/g, ' ').trim();
+    const st = String(errObj?.status || '').trim();
+    if (msg || st) {
+      return `${status}${st ? ` ${st}` : ''}: ${msg.slice(0, 180)}`;
+    }
+  } catch (_e) {}
+  return `${status}: ${String(errTxt || '').replace(/\s+/g, ' ').trim().slice(0, 180)}`;
+}
+
+function handleServerFirestoreWriteStatus(context: string, status: number, errTxt: string): void {
+  if (status === 429 || errTxt.includes('RESOURCE_EXHAUSTED') || errTxt.includes('Quota')) {
+    firestoreWriteBackoffUntilMs = Date.now() + 15 * 60_000;
+    if (Date.now() - lastFirestoreQuotaWarnAtMs > 15 * 60_000) {
+      lastFirestoreQuotaWarnAtMs = Date.now();
+      console.warn(`[${context}] Firestore daily write quota paused for 15m (${formatFirestoreErrorSummary(errTxt, status)})`);
+    }
+    return;
+  }
+  if (status === 401) {
+    serverFirebaseAuthState.expMs = 0;
+  }
+  console.warn(`[${context}] Firestore PATCH ${formatFirestoreErrorSummary(errTxt, status)}`);
+}
 
 async function readPublicRobotFeedHeartbeat(force = false): Promise<{ updatedAtMs: number; dailyNoticeLocks: Record<string, string> }> {
   if (!force && Date.now() - lastPublicFeedProbeAtMs < 15_000) {
@@ -486,6 +516,11 @@ async function writeCloudLocksDocCas(
     });
     clearTimeout(timer);
     if (resp.ok) return 'OK';
+    if (resp.status === 429) {
+      const errTxt = await resp.text().catch(() => '');
+      handleServerFirestoreWriteStatus('writeCloudLocksDocCas', resp.status, errTxt);
+      return 'ERROR';
+    }
     if (resp.status === 400 || resp.status === 409 || resp.status === 412) return 'CONFLICT';
     return 'ERROR';
   } catch (_e) {
@@ -2758,9 +2793,16 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
           if (payloadStr) {
             const cloudParsed = JSON.parse(payloadStr) as Partial<PersistedState>;
             const localSignalsSnapshot = [...signalsStore];
-            const cloudIsNewer = Boolean(cloudParsed.stateUpdatedAt && cloudParsed.stateUpdatedAt > currentStateUpdatedAt);
-            const cloudHasMoreSignals = Array.isArray(cloudParsed.signals) && cloudParsed.signals.length > localSignalsSnapshot.length;
-            if (cloudIsNewer || cloudHasMoreSignals || !isCloudStateLoaded) {
+            const diskHasState = Boolean(currentStateUpdatedAt);
+            const cloudIsNewer = Boolean(
+              cloudParsed.stateUpdatedAt &&
+                (!diskHasState || cloudParsed.stateUpdatedAt > currentStateUpdatedAt)
+            );
+            const cloudHasMoreSignalsOnColdBoot =
+              !diskHasState &&
+              Array.isArray(cloudParsed.signals) &&
+              cloudParsed.signals.length > localSignalsSnapshot.length;
+            if (cloudIsNewer || cloudHasMoreSignalsOnColdBoot || !diskHasState) {
               const savedFreeToken = autoPilot.botToken;
               const savedVipToken = autoPilot.vipBotToken;
               applyParsedState(cloudParsed);
@@ -2836,11 +2878,13 @@ function getLiveRobotActiveSignal(_overrideMode?: RobotStrategyEngineMode): Sign
 }
 
 let lastCloudStateSaveAtMs = 0;
+let lastCloudSyncedContentHash = '';
 let cloudStateSaveInFlight: Promise<void> | null = null;
 
 async function syncStateToFirestoreCloud(state: PersistedState, force = false): Promise<void> {
   if (!hasCloudStateHydrated && !force) return;
-  if (!force && Date.now() - lastCloudStateSaveAtMs < 3500) return;
+  if (Date.now() < firestoreWriteBackoffUntilMs) return;
+  if (!force && Date.now() - lastCloudStateSaveAtMs < 120_000) return;
   if (cloudStateSaveInFlight) return cloudStateSaveInFlight;
 
   cloudStateSaveInFlight = (async () => {
@@ -2865,6 +2909,25 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
       const payloadStr = JSON.stringify(sanitizedState);
       if (payloadStr.length > 490_000) return;
 
+      // Deduplicate cloud writes when nothing meaningful changed (ignore volatile timestamps/hour tick)
+      const contentFingerprint = crypto
+        .createHash('sha1')
+        .update(
+          JSON.stringify({
+            ...sanitizedState,
+            stateUpdatedAt: '',
+            autopilot: {
+              ...sanitizedState.autopilot,
+              currentEgyptHour: 0,
+              isFreeBotWithinSchedule: false
+            }
+          })
+        )
+        .digest('hex');
+      if (contentFingerprint === lastCloudSyncedContentHash && lastCloudStateSaveAtMs > 0) {
+        return;
+      }
+
       const nowIso = state.stateUpdatedAt || new Date().toISOString();
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3500);
@@ -2885,8 +2948,10 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
       clearTimeout(timer);
       if (resp.ok) {
         lastCloudStateSaveAtMs = Date.now();
-      } else if (resp.status === 401) {
-        serverFirebaseAuthState.expMs = 0;
+        lastCloudSyncedContentHash = contentFingerprint;
+      } else {
+        const errTxt = await resp.text().catch(() => '');
+        handleServerFirestoreWriteStatus('syncStateToFirestoreCloud', resp.status, errTxt);
       }
     } catch (_e) {
       // Best-effort cloud sync
@@ -2949,6 +3014,7 @@ let lastFirestoreFeedPushAtMs = 0;
 let lastFirestoreFeedSigKey = '';
 
 async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return;
   try {
     const idToken = await getServerAdminFirebaseIdToken();
     if (!idToken) return;
@@ -2990,6 +3056,22 @@ async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
       ? (warmup.reason || `جاري مسح سيولة السوق والإحماء (${warmup.minutesRemaining} دقيقة متبقية)...`)
       : `ساعات التداول نشطة (${workingStatus.workingHoursText})`;
 
+    const localLocks = readLocalLocksStore();
+    let mergedDailyNotices: Record<string, string> = { ...(localLocks.dailyNotices || {}) };
+    if (Object.keys(mergedDailyNotices).length === 0) {
+      const cloudLocks = await readCloudLocksDoc(idToken);
+      if (cloudLocks?.data?.dailyNotices && Object.keys(cloudLocks.data.dailyNotices).length > 0) {
+        mergedDailyNotices = { ...cloudLocks.data.dailyNotices };
+        localLocks.dailyNotices = mergedDailyNotices;
+        writeLocalLocksStore(localLocks);
+      } else if (
+        cachedPublicFeedProbe.dailyNoticeLocks &&
+        Object.keys(cachedPublicFeedProbe.dailyNoticeLocks).length > 0
+      ) {
+        mergedDailyNotices = { ...cachedPublicFeedProbe.dailyNoticeLocks };
+      }
+    }
+
     const payloadObj = {
       updatedAt,
       marketOpen: isMarketOpen,
@@ -3002,7 +3084,7 @@ async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
       warmupMinutesRemaining: warmup.minutesRemaining,
       warmupReason: warmup.reason || '',
       tradingHoursMessage,
-      dailyNoticeLocks: readLocalLocksStore().dailyNotices,
+      dailyNoticeLocks: mergedDailyNotices,
       activeSignal: sanitizedSignal
     };
     const payloadStr = JSON.stringify(payloadObj);
@@ -3030,10 +3112,7 @@ async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
       lastFirestoreFeedSigKey = `${sanitizedSignal?.id || 'NONE'}:${normalizedStatus}:${workingStatus.isActive}:${warmup.isWarmup}`;
     } else {
       const errTxt = await resp.text().catch(() => '');
-      console.warn(`[publishRobotLiveFeedDoc] Firestore PATCH ${resp.status}:`, errTxt.slice(0, 220));
-      if (resp.status === 401) {
-        serverFirebaseAuthState.expMs = 0;
-      }
+      handleServerFirestoreWriteStatus('publishRobotLiveFeedDoc', resp.status, errTxt);
     }
   } catch (_e) {
     // Best-effort real-time cloud push
@@ -4061,7 +4140,7 @@ export function evaluateFourIndicatorConfluence(
   const minBodyFloor = isJpy ? 0.0025 : 0.000025;
   const deadDojiCount = recentFive.filter(c => Math.abs(c.close - c.open) < minBodyFloor).length;
   const lastBody = Math.abs(lastCandle.close - lastCandle.open);
-  const minEntryCandleBody = Math.max(atr * 0.16, isJpy ? 0.003 : 0.00003);
+  const minEntryCandleBody = Math.max(atr * 0.10, isJpy ? 0.002 : 0.00002);
   const nowUtc = new Date();
   const isFridayLateThinSession = nowUtc.getUTCDay() === 5 && nowUtc.getUTCHours() >= 16;
 
@@ -4072,7 +4151,7 @@ export function evaluateFourIndicatorConfluence(
     const bonuses: string[] = [];
 
     // Guard 0: Anti-DRAW Dead Candles / Doji & Entry Candle Direction Guard
-    if (deadDojiCount >= 2) {
+    if (deadDojiCount >= 3) {
       return {
         ok: false,
         blockReason: `حماية من التعادل: رصد ${deadDojiCount} شموع ميتة (دوجي) في آخر 5 دقائق`,
@@ -4120,8 +4199,8 @@ export function evaluateFourIndicatorConfluence(
       (rsi >= 68 || Boolean(srContext?.isBearishReversal)) &&
       lastCandle.close < lastCandle.open;
 
-    // Guard 1: ADX (14) Sideways Chop Filter (>= 21 normal, >= 24 late Friday) + Mandatory DI Bias
-    const minAdxRequired = isFridayLateThinSession ? 24 : 21;
+    // Guard 1: ADX (14) Sideways Chop Filter (>= 19 normal, >= 22 late Friday) + Mandatory DI Bias
+    const minAdxRequired = isFridayLateThinSession ? 22 : 19;
     if (!adxData.insufficientData && adxData.adx < minAdxRequired) {
       return {
         ok: false,
@@ -4196,7 +4275,7 @@ export function evaluateFourIndicatorConfluence(
 
     // Guard 3: Bollinger Bands Overextension + Counter-Wick Rejection Guard
     if (dir === 'CALL') {
-      if (upperWickRatio >= 0.48) {
+      if (upperWickRatio >= 0.55) {
         return {
           ok: false,
           blockReason: `رفض ذيل علوي قوي (${Math.round(upperWickRatio * 100)}%) — ضغط بيعي مضاد`,
@@ -4211,7 +4290,7 @@ export function evaluateFourIndicatorConfluence(
         };
       }
     } else {
-      if (lowerWickRatio >= 0.48) {
+      if (lowerWickRatio >= 0.55) {
         return {
           ok: false,
           blockReason: `رفض ذيل سفلي قوي (${Math.round(lowerWickRatio * 100)}%) — ضغط شرائي مضاد`,
@@ -4293,8 +4372,8 @@ export function evaluateFourIndicatorConfluence(
 
     // Pillar 3: RSI (14) Momentum Alignment (strictly excludes overextended extremes & neutral chop)
     const rsiMatched = testDirection === 'CALL'
-      ? ((rsi >= 52 && rsi <= 72) || (rsi <= 34 && rsi >= 18 && Boolean(srContext?.isTestingSupport)))
-      : ((rsi <= 48 && rsi >= 28) || (rsi >= 66 && rsi <= 82 && Boolean(srContext?.isTestingResistance)));
+      ? ((rsi >= 52 && rsi <= 72) || (rsi <= 38 && rsi >= 18 && Boolean(srContext?.isTestingSupport)))
+      : ((rsi <= 48 && rsi >= 28) || (rsi >= 62 && rsi <= 82 && Boolean(srContext?.isTestingResistance)));
     if (rsiMatched) {
       additionalCount += 1;
       matchedList.push(`مؤشر RSI (${rsi.toFixed(1)} ${testDirection === 'CALL' ? 'ميل صعودي' : 'ميل هبوطي'})`);
@@ -4357,7 +4436,7 @@ export function evaluateFourIndicatorConfluence(
     const callHasMpb = momentumPause.isDetected && momentumPause.direction === 'CALL';
     const callHasSrTrigger =
       Boolean(srContext?.isTestingSupport) &&
-      (Boolean(srContext?.isBullishReversal) || rsi <= 34);
+      (Boolean(srContext?.isBullishReversal) || rsi <= 38);
     const callHasTrigger = callHasMpb || callHasSrTrigger;
 
     if (callHasMpb) {
@@ -4370,7 +4449,7 @@ export function evaluateFourIndicatorConfluence(
     }
     const rsiCall =
       (rsi >= 52 && rsi <= 72) ||
-      (rsi <= 34 && rsi >= 18 && Boolean(srContext?.isTestingSupport));
+      (rsi <= 38 && rsi >= 18 && Boolean(srContext?.isTestingSupport));
     if (rsiCall) {
       callMatched.push(`مؤشر RSI (${rsi.toFixed(1)} ميل صعودي)`);
     }
@@ -4383,7 +4462,7 @@ export function evaluateFourIndicatorConfluence(
     const putHasMpb = momentumPause.isDetected && momentumPause.direction === 'PUT';
     const putHasSrTrigger =
       Boolean(srContext?.isTestingResistance) &&
-      (Boolean(srContext?.isBearishReversal) || rsi >= 66);
+      (Boolean(srContext?.isBearishReversal) || rsi >= 62);
     const putHasTrigger = putHasMpb || putHasSrTrigger;
 
     if (putHasMpb) {
@@ -4396,7 +4475,7 @@ export function evaluateFourIndicatorConfluence(
     }
     const rsiPut =
       (rsi <= 48 && rsi >= 28) ||
-      (rsi >= 66 && rsi <= 82 && Boolean(srContext?.isTestingResistance));
+      (rsi >= 62 && rsi <= 82 && Boolean(srContext?.isTestingResistance));
     if (rsiPut) {
       putMatched.push(`مؤشر RSI (${rsi.toFixed(1)} ميل هبوطي)`);
     }
@@ -4413,10 +4492,10 @@ export function evaluateFourIndicatorConfluence(
     // Require MPB (>=3/4), OR full 4/4 S/R confluence, OR extreme oversold/overbought S/R bounce (eliminates weak 3/4 S/R noise)
     const callCoreEligible =
       (callHasMpb && callMatched.length >= 3) ||
-      (callHasSrTrigger && (callMatched.length >= 4 || (callMatched.length >= 3 && rsi <= 32)));
+      (callHasSrTrigger && (callMatched.length >= 4 || (callMatched.length >= 3 && rsi <= 38)));
     const putCoreEligible =
       (putHasMpb && putMatched.length >= 3) ||
-      (putHasSrTrigger && (putMatched.length >= 4 || (putMatched.length >= 3 && rsi >= 68)));
+      (putHasSrTrigger && (putMatched.length >= 4 || (putMatched.length >= 3 && rsi >= 62)));
 
     if (callCoreEligible && (!putCoreEligible || callMatched.length >= putMatched.length)) {
       guardResult = evaluateInstitutionalGuard('CALL', callHasMpb);
@@ -4757,36 +4836,36 @@ async function scanRealGlobalForexMarket(
       const ema50M1 = fourConfluence.ema50M1 ?? currentPrice;
       const bollingerPercentB = fourConfluence.bollingerPercentB ?? 0.5;
       const lastBodyAbs = Math.abs(lastCandle.close - lastCandle.open);
-      const minCandleBodyCls = isJpy ? 0.003 : 0.00003;
+      const minCandleBodyCls = isJpy ? 0.002 : 0.00002;
 
       // Apply the same hardened institutional filters to classic mode signals too
       if (signalReady === 'CALL') {
-        const isExtremeSupportBounce = srAnalysis.isTestingSupport && (rsi <= 32 || isBullishReversal) && lastCandle.close > lastCandle.open;
+        const isExtremeSupportBounce = srAnalysis.isTestingSupport && (rsi <= 38 || isBullishReversal) && lastCandle.close > lastCandle.open;
         if (lastBodyAbs < minCandleBodyCls || lastCandle.close <= lastCandle.open) {
           signalReady = null;
           reason = `حماية من التعادل: شمعة الدخول غير مؤكدة الصعود`;
-        } else if (adx14 < 21 || (plusDi14 <= minusDi14 && !(isExtremeSupportBounce && adx14 <= 32))) {
+        } else if (adx14 < 19 || (plusDi14 <= minusDi14 && !(isExtremeSupportBounce && adx14 <= 32))) {
           signalReady = null;
           reason = `فلتر ADX حجب الإشارة: السوق عرضي أو السيولة البيعية مسيطرة (${adx14})`;
         } else if (!isExtremeSupportBounce && (currentPrice <= ema50M1 || htfM5Trend === 'BEARISH')) {
           signalReady = null;
           reason = `فلتر الاتجاه العام (EMA 50 + M5): مخالف للترند الصاعد`;
-        } else if (upperWickRatio >= 0.48 || bollingerPercentB >= 1.02) {
+        } else if (upperWickRatio >= 0.55 || bollingerPercentB >= 1.02) {
           signalReady = null;
           reason = `فلتر التشبع والرفض السعري: ذيل علوي أو تشبع عند البولنجر العلوي`;
         }
       } else if (signalReady === 'PUT') {
-        const isExtremeResistanceBounce = srAnalysis.isTestingResistance && (rsi >= 68 || isBearishReversal) && lastCandle.close < lastCandle.open;
+        const isExtremeResistanceBounce = srAnalysis.isTestingResistance && (rsi >= 62 || isBearishReversal) && lastCandle.close < lastCandle.open;
         if (lastBodyAbs < minCandleBodyCls || lastCandle.close >= lastCandle.open) {
           signalReady = null;
           reason = `حماية من التعادل: شمعة الدخول غير مؤكدة الهبوط`;
-        } else if (adx14 < 21 || (minusDi14 <= plusDi14 && !(isExtremeResistanceBounce && adx14 <= 32))) {
+        } else if (adx14 < 19 || (minusDi14 <= plusDi14 && !(isExtremeResistanceBounce && adx14 <= 32))) {
           signalReady = null;
           reason = `فلتر ADX حجب الإشارة: السوق عرضي أو السيولة الشرائية مسيطرة (${adx14})`;
         } else if (!isExtremeResistanceBounce && (currentPrice >= ema50M1 || htfM5Trend === 'BULLISH')) {
           signalReady = null;
           reason = `فلتر الاتجاه العام (EMA 50 + M5): مخالف للترند الهابط`;
-        } else if (lowerWickRatio >= 0.48 || bollingerPercentB <= -0.02) {
+        } else if (lowerWickRatio >= 0.55 || bollingerPercentB <= -0.02) {
           signalReady = null;
           reason = `فلتر التشبع والرفض السعري: ذيل سفلي أو تشبع عند البولنجر السفلي`;
         }
@@ -7791,15 +7870,15 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       return;
     }
 
-    // Synchronized Pre-Open Window (:45 to :52 seconds):
-    // Gives Yahoo scan enough room to finish by :47-:54 so Telegram, Firestore, AND Floating Robot receive the signal 6-13s BEFORE :00.00!
-    if (sec < 45 || sec > 52) return;
+    // Synchronized Pre-Open Window (:45 to :54 seconds):
+    // Gives Yahoo scan enough room to finish by :47-:55 so Telegram, Firestore, AND Floating Robot receive the signal before :00.00!
+    if (sec < 45 || sec > 54) return;
 
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
     const secAfterLoad = new Date().getSeconds();
-    if (secAfterLoad < 45 || secAfterLoad > 54) return;
+    if (secAfterLoad < 45 || secAfterLoad > 55) return;
 
     // Prevent duplicate firing in the exact same minute
     const currentMinuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}:${now.getUTCMinutes()}`;
@@ -7857,7 +7936,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     // Filter snapshots that strictly meet high-quality confluence & institutional rules (excluding news spikes, dead dojis, & sideways chop)
     const qualifyingSnapshots = allowedSnapshots.filter(s => {
       if (s.isNewsSpike) return false;
-      if (s.adx14 !== undefined && s.adx14 < 21) return false;
+      if (s.adx14 !== undefined && s.adx14 < 19) return false;
       const conf = s.fourIndicatorConfluence;
       if (!conf || conf.institutionalFilterBlocked || !conf.isSignalTriggered || !conf.candidateDirection) return false;
       const count = conf.supportingCount || 0;
@@ -8121,12 +8200,12 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
   if (!isManualAdmin) {
     if (!isGlobalForexMarketOpen()) return;
     if (isTargetReachedReason) {
-      if (currentCairoMins < EVENING_START_MIN || currentCairoMins >= EVENING_END_MIN + 35) {
+      if (currentCairoMins < EVENING_START_MIN || currentCairoMins >= 22 * 60) {
         return;
       }
     } else {
-      // Time-ended closing report ONLY fires strictly in 07:00 PM - 07:35 PM Cairo window (never at 11:00 PM market reopen!)
-      if (currentCairoMins < EVENING_END_MIN || currentCairoMins >= EVENING_END_MIN + 35) {
+      // Time-ended closing report runs from 07:00 PM up to 10:00 PM Cairo catch-up window (never at 11:00 PM Sunday market reopen!)
+      if (currentCairoMins < EVENING_END_MIN || currentCairoMins >= 22 * 60) {
         return;
       }
     }
@@ -8137,10 +8216,23 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
   lastLiveClosingReportAttemptMs = Date.now();
   try {
     await loadStateFromCloudAndDisk(true);
+    if (!isManualAdmin && !hasCloudStateHydrated) {
+      // Wait for Firestore state hydration before deciding or locking evening closing report
+      return;
+    }
     if (
       liveBroadcastSession.closingReportSentDate === todayEgypt ||
       autoPilot.vipClosingReportSentDate === todayEgypt
     ) {
+      return;
+    }
+
+    const eveningLockKey = `evening_closing_${todayEgypt}`;
+    const noticeMap = await readTelegramDailyNoticeMap();
+    if (!isManualAdmin && noticeMap[eveningLockKey]) {
+      liveBroadcastSession.closingReportSentDate = todayEgypt;
+      autoPilot.vipClosingReportSentDate = todayEgypt;
+      liveBroadcastSession.status = isTargetReachedReason ? 'STOPPED_TARGET_REACHED' : 'STOPPED_SESSION_COMPLETED';
       return;
     }
 
@@ -8162,6 +8254,7 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
     const draws = liveBroadcastSession.draws || 0;
     const hasEveningActivityToday =
       liveBroadcastSession.initialNoticeSentDate === todayEgypt ||
+      Boolean(noticeMap[`evening_intro_confirmed_${todayEgypt}`]) ||
       todayAnyLiveSignals.length > 0 ||
       wins + losses + draws > 0;
 
@@ -8179,7 +8272,6 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
       }
     }
 
-    const eveningLockKey = `evening_closing_${todayEgypt}`;
     if (!(await claimTelegramDailyNoticeLock(eveningLockKey))) {
       liveBroadcastSession.closingReportSentDate = todayEgypt;
       autoPilot.vipClosingReportSentDate = todayEgypt;
@@ -9195,10 +9287,11 @@ let isSendingMorningClosingReport = false;
 let lastMorningClosingReportAttemptMs = 0;
 
 /**
- * Morning Public/Free Channel Closing Report (strictly 01:00 PM - 01:35 PM Cairo Time):
+ * Morning Public/Free Channel Closing Report (01:00 PM - 10:00 PM Cairo catch-up window):
  * - Public channel runs the entire 10:30 AM - 01:00 PM session WITHOUT win/rate caps.
  * - Sends report at 01:00 PM strictly to Free/Public Channel ONLY (never VIP!) and ONLY if morning session ran today.
- * - Never sends an empty 0/0/0% report outside 01:00-01:35 PM (e.g., Sunday 11:00 PM global market open).
+ * - Waits for Firestore state hydration (`hasCloudStateHydrated`) so a cold-booted container never sends an empty 0/0/0% report
+ *   before recovering today's saved morning signals, and safely catches up if the container wakes up later in the afternoon.
  */
 async function checkAndSendMorningSessionClosingReport(forceClose = false): Promise<boolean> {
   if (isSendingMorningClosingReport) return false;
@@ -9211,7 +9304,7 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
   const currentCairoMins = getCairoMinutesOfDay();
   if (!forceClose) {
     if (!isGlobalForexMarketOpen()) return false;
-    if (currentCairoMins < MORNING_END_MIN || currentCairoMins >= MORNING_END_MIN + 35) {
+    if (currentCairoMins < MORNING_END_MIN || currentCairoMins >= 22 * 60) {
       return false;
     }
     if (Date.now() - lastMorningClosingReportAttemptMs < 45_000) return false;
@@ -9222,7 +9315,21 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
   try {
     // Force-sync full state from cloud before computing final session stats so zero signals are missed
     await loadStateFromCloudAndDisk(true);
+    if (!forceClose && !hasCloudStateHydrated) {
+      // Cold-boot container without admin cloud access yet — wait for hydration rather than locking or sending 0/0
+      return false;
+    }
     if (autoPilot.freeBot12ReportSentDate === todayEgypt) {
+      return false;
+    }
+
+    const morningLockKey = `morning_closing_${todayEgypt}`;
+    const noticeMap = await readTelegramDailyNoticeMap();
+    if (!forceClose && noticeMap[morningLockKey]) {
+      autoPilot.freeBotCelebrationSentDate = todayEgypt;
+      autoPilot.freeBot12ReportSentDate = todayEgypt;
+      autoPilot.freeBotDailyTargetReached = true;
+      autoPilot.freeBotStoppedForToday = true;
       return false;
     }
 
@@ -9234,8 +9341,60 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
       return isCairoInMorningSession(d);
     });
 
+    // Resolve any lingering PENDING morning signals whose M1 candle finished before container sleep
+    const nowMs = Date.now();
+    const fallbackWaitMs = autoPilot.oneGaleEnabled === true ? 185 * 1000 : 115 * 1000;
+    let resolvedPendingMorning = false;
+    for (const sig of morningAnySignalsToday) {
+      if (sig.status === 'PENDING' && !sig.resultSent) {
+        const targetMs = sig.targetEntryTimestamp
+          ? sig.targetEntryTimestamp * 1000
+          : new Date(sig.createdAt).getTime() + 60_000;
+        if (nowMs > targetMs + fallbackWaitMs) {
+          const epochSec = Math.floor(targetMs / 1000);
+          const firstEval = await evaluateCompletedM1Candle(
+            sig.asset,
+            sig.direction,
+            epochSec,
+            sig.entryPriceNumeric
+          );
+          if (sig.status === 'PENDING' && !sig.resultSent) {
+            let finalOutcome: 'WIN' | 'WIN_GALE1' | 'LOSS' | 'DRAW' = 'WIN';
+            if (firstEval === 'WIN') {
+              finalOutcome = 'WIN';
+            } else if (firstEval === 'DRAW') {
+              finalOutcome = 'DRAW';
+            } else if (autoPilot.oneGaleEnabled === true) {
+              const galeEval = await evaluateCompletedM1Candle(
+                sig.asset,
+                sig.direction,
+                epochSec + 60
+              );
+              finalOutcome = galeEval === 'WIN' ? 'WIN_GALE1' : galeEval === 'DRAW' ? 'DRAW' : 'LOSS';
+            } else {
+              finalOutcome = 'LOSS';
+            }
+            sig.status = finalOutcome;
+            sig.resultSent = true;
+            await updateTelegramSignalResult(
+              autoPilot.botToken,
+              autoPilot.chatId,
+              sig,
+              finalOutcome
+            ).catch(() => {});
+            sig.formattedMessage = appendResultToSignalMessage(sig.formattedMessage, finalOutcome);
+            resolvedPendingMorning = true;
+          }
+        }
+      }
+    }
+    if (resolvedPendingMorning) {
+      await saveState({ forceCloud: true });
+    }
+
     const hasMorningActivityToday =
       autoPilot.morningGreetingSentDate === todayEgypt ||
+      Boolean(noticeMap[`morning_greeting_${todayEgypt}`]) ||
       morningAnySignalsToday.length > 0;
 
     if (!forceClose && !hasMorningActivityToday) {
@@ -9247,7 +9406,6 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
       return false;
     }
 
-    const morningLockKey = `morning_closing_${todayEgypt}`;
     if (!(await claimTelegramDailyNoticeLock(morningLockKey))) {
       autoPilot.freeBotCelebrationSentDate = todayEgypt;
       autoPilot.freeBot12ReportSentDate = todayEgypt;
@@ -9341,11 +9499,11 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
 }
 
 /**
- * Dispatches Free/Public Channel 01:00 PM (13:00 - 13:35 Cairo) closing report:
+ * Dispatches Free/Public Channel 01:00 PM (with afternoon catch-up up to 10:00 PM Cairo) closing report:
  */
 async function checkAndSendFreeBot12Report(): Promise<void> {
   const currentCairoMins = getCairoMinutesOfDay();
-  if (currentCairoMins >= MORNING_END_MIN && currentCairoMins < MORNING_END_MIN + 35) {
+  if (currentCairoMins >= MORNING_END_MIN && currentCairoMins < 22 * 60) {
     await checkAndSendMorningSessionClosingReport(false);
   }
 }
@@ -9406,7 +9564,7 @@ async function checkAndSendVipClosingReport(): Promise<void> {
   const todayEgypt = getCurrentEgyptDateString(new Date());
   if (autoPilot.vipClosingReportSentDate === todayEgypt || liveBroadcastSession.closingReportSentDate === todayEgypt) return;
   const currentCairoMins = getCairoMinutesOfDay();
-  if (currentCairoMins < EVENING_END_MIN || currentCairoMins >= EVENING_END_MIN + 35) return; // Closes strictly in 07:00 - 07:35 PM Cairo window
+  if (currentCairoMins < EVENING_END_MIN || currentCairoMins >= 22 * 60) return; // 07:00 PM - 10:00 PM Cairo catch-up window
   await sendLiveBroadcastClosingReport('session_time_ended_19');
 }
 
@@ -9503,14 +9661,15 @@ async function checkFocusedGlobalMarketAutoPilot() {
       await saveState();
     }
 
-    // Keep Firestore robot_feed/live synchronized with current session/warmup/active signal state every ~20s
+    // Keep Firestore robot_feed/live synchronized immediately on state/signal change, with a gentle heartbeat when idle
     const liveFeedWorking = getRobotWorkingStatusForMode('VIP_WITH_MPB');
     const liveFeedWarmup = getWarmupStatus();
     const liveFeedSig = (liveFeedWorking.isActive && !liveFeedWarmup.isWarmup)
       ? getLiveRobotActiveSignal('VIP_WITH_MPB')
       : null;
     const desiredFeedKey = `${liveFeedSig?.id || 'NONE'}:${liveFeedSig?.status || ''}:${liveFeedWorking.isActive}:${liveFeedWarmup.isWarmup}`;
-    if (desiredFeedKey !== lastFirestoreFeedSigKey || Date.now() - lastFirestoreFeedPushAtMs > 20_000) {
+    const feedHeartbeatMs = liveFeedWorking.isActive ? 600_000 : 1_800_000;
+    if (desiredFeedKey !== lastFirestoreFeedSigKey || Date.now() - lastFirestoreFeedPushAtMs > feedHeartbeatMs) {
       publishRobotLiveFeedDoc().catch(() => {});
     }
 
@@ -10393,7 +10552,12 @@ async function startServer() {
         refreshToken,
         email: verified.email
       });
-      publishRobotLiveFeedDoc().catch(() => {});
+      loadStateFromCloudAndDisk(true)
+        .then(async () => {
+          await checkFocusedGlobalMarketAutoPilot();
+          publishRobotLiveFeedDoc().catch(() => {});
+        })
+        .catch(() => {});
 
       const token = issueAdminSessionToken(verified.email);
       setAdminSessionCookie(req, res, token);
@@ -10419,7 +10583,12 @@ async function startServer() {
       refreshToken,
       email: verified.email
     });
-    publishRobotLiveFeedDoc().catch(() => {});
+    loadStateFromCloudAndDisk(true)
+      .then(async () => {
+        await checkFocusedGlobalMarketAutoPilot();
+        publishRobotLiveFeedDoc().catch(() => {});
+      })
+      .catch(() => {});
     return res.json({ ok: true, cloudPushReady: true });
   });
 

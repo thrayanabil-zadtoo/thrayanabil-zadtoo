@@ -1163,14 +1163,13 @@ export default function App() {
         }));
       }
 
-      // Mirror live active signal & session state to Firestore robot_feed/live on signal change or every 15s (only from verified admin session)
+      // Mirror live active signal & session state to Firestore robot_feed/live only when signal changes (or gentle 10m heartbeat)
       if (data.isAdmin && canWriteFirestoreAsAdmin() && Array.isArray(data.signals)) {
         const topSig = data.signals[0];
         const sigKey = topSig ? `${topSig.id}:${topSig.status}:${topSig.targetEntryTimestamp || 0}` : 'NONE';
         if (
           sigKey !== lastRobotFeedMirrorRef.current.sigKey ||
-          (topSig?.status === 'PENDING' && Date.now() - lastRobotFeedMirrorRef.current.ts > 15000) ||
-          Date.now() - lastRobotFeedMirrorRef.current.ts > 60000
+          Date.now() - lastRobotFeedMirrorRef.current.ts > 600_000
         ) {
           lastRobotFeedMirrorRef.current = { sigKey, ts: Date.now() };
           syncRobotPublicFeedToFirestore(data.signals, {
@@ -1184,8 +1183,8 @@ export default function App() {
         syncFirebaseTokensToServer(activeToken).catch(() => {});
       }
 
-      // Mirror live server state into Firestore periodically when signed in as Firebase Admin
-      if (canWriteFirestoreAsAdmin() && Date.now() - lastFirestoreMirrorRef.current > 25000) {
+      // Mirror live server state into Firestore periodically (every 5m max, deduplicated inside syncAllAdminStateToFirestore)
+      if (canWriteFirestoreAsAdmin() && Date.now() - lastFirestoreMirrorRef.current > 300_000) {
         lastFirestoreMirrorRef.current = Date.now();
         syncAllAdminStateToFirestore({
           subscribers:

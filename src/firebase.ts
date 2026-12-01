@@ -384,7 +384,25 @@ export interface FirestoreErrorInfo {
   };
 }
 
+let clientFirestoreWriteBackoffUntilMs = 0;
+
+function isFirestoreQuotaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const code = String((error as any)?.code || '');
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota') ||
+    msg.includes('429')
+  );
+}
+
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  if (isFirestoreQuotaError(error)) {
+    clientFirestoreWriteBackoffUntilMs = Date.now() + 15 * 60_000;
+    return;
+  }
   const msg = error instanceof Error ? error.message : String(error);
   if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
     const errInfo: FirestoreErrorInfo = {
@@ -419,6 +437,11 @@ export const TELEGRAM_BOT_STATE_DOC_ID = 'telegram_bot_state';
 let inMemoryCachedPlans: any[] | null = null;
 let inMemoryCachedLinks: any | null = null;
 let inMemoryCachedSubscribers: any[] | null = null;
+let lastSyncedAdminMirrorSig = '';
+let lastSyncedPlansSig = '';
+let lastSyncedLinksSig = '';
+let lastSyncedSubscribersSig = '';
+let lastSyncedRobotFeedSig = '';
 
 async function readMainStateDoc(): Promise<Record<string, any> | null> {
   if (!isFirebaseAdminSignedIn()) return null;
@@ -439,7 +462,7 @@ async function readMainStateDoc(): Promise<Record<string, any> | null> {
 }
 
 async function writeMainStateDoc(mainState: Record<string, any>): Promise<boolean> {
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${SYSTEM_STATE_DOC_ID}`;
   try {
     const nowIso = new Date().toISOString();
@@ -465,29 +488,33 @@ async function writeMainStateDoc(mainState: Record<string, any>): Promise<boolea
   }
 }
 
-export async function saveCloudPlans(plans: any[]): Promise<boolean> {
+export async function saveCloudPlans(plans: any[], skipMainMirror = false): Promise<boolean> {
   if (!Array.isArray(plans)) return false;
   inMemoryCachedPlans = plans;
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_PLANS_DOC_ID}`;
   try {
     const nowIso = new Date().toISOString();
     const serialized = JSON.stringify(plans);
     if (serialized.length > 495000) return false;
+    if (serialized === lastSyncedPlansSig) return true;
 
     await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_PLANS_DOC_ID), {
       updatedAt: nowIso,
       payload: serialized,
     });
+    lastSyncedPlansSig = serialized;
 
-    try {
-      const mainState = await readMainStateDoc();
-      if (mainState) {
-        mainState.plans = plans;
-        await writeMainStateDoc(mainState);
-      }
-    } catch (_ignore) {}
+    if (!skipMainMirror) {
+      try {
+        const mainState = await readMainStateDoc();
+        if (mainState) {
+          mainState.plans = plans;
+          await writeMainStateDoc(mainState);
+        }
+      } catch (_ignore) {}
+    }
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, fullPath);
@@ -526,17 +553,19 @@ export async function loadCloudPlans<T = any[]>(): Promise<T | null> {
 export async function saveCloudContactLinks(links: any): Promise<boolean> {
   if (!links || typeof links !== 'object') return false;
   inMemoryCachedLinks = links;
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_LINKS_DOC_ID}`;
   try {
     const nowIso = new Date().toISOString();
     const serialized = JSON.stringify(links);
     if (serialized.length > 495000) return false;
+    if (serialized === lastSyncedLinksSig) return true;
     await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_LINKS_DOC_ID), {
       updatedAt: nowIso,
       payload: serialized,
     });
+    lastSyncedLinksSig = serialized;
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, fullPath);
@@ -744,11 +773,11 @@ export async function deleteRobotLicenseFromFirestore(robotApiKey?: string, brok
   }
 }
 
-export async function saveCloudSubscribers(subscribers: any[]): Promise<boolean> {
+export async function saveCloudSubscribers(subscribers: any[], skipMainMirror = false): Promise<boolean> {
   if (!Array.isArray(subscribers)) return false;
   const normalized = mergeSubscriberListsById(subscribers.map(normalizeCloudSubscriber), []).slice(0, 250);
   inMemoryCachedSubscribers = normalized;
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_SUBSCRIBERS_DOC_ID}`;
   try {
@@ -764,19 +793,25 @@ export async function saveCloudSubscribers(subscribers: any[]): Promise<boolean>
       serialized = JSON.stringify(listToSerialize);
     }
     if (serialized.length > 495000) return false;
+    if (serialized === lastSyncedSubscribersSig) {
+      return true;
+    }
 
     await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_SUBSCRIBERS_DOC_ID), {
       updatedAt: nowIso,
       payload: serialized
     });
+    lastSyncedSubscribersSig = serialized;
 
-    try {
-      const mainState = await readMainStateDoc();
-      if (mainState) {
-        mainState.subscribers = listToSerialize.slice(0, 100);
-        await writeMainStateDoc(mainState);
-      }
-    } catch (_ignore) {}
+    if (!skipMainMirror) {
+      try {
+        const mainState = await readMainStateDoc();
+        if (mainState) {
+          mainState.subscribers = listToSerialize.slice(0, 100);
+          await writeMainStateDoc(mainState);
+        }
+      } catch (_ignore) {}
+    }
 
     syncSubscribersToRobotLicenses(normalized).catch(() => {});
     return true;
@@ -1036,7 +1071,7 @@ export async function syncRobotPublicFeedToFirestore(
     forceClear?: boolean;
   }
 ): Promise<boolean> {
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
   const sched = getCairoScheduleSnapshot();
   const nowSec = Math.floor(Date.now() / 1000);
   const rawList = Array.isArray(signalsList) ? signalsList : [];
@@ -1111,12 +1146,24 @@ export async function syncRobotPublicFeedToFirestore(
   };
   const payloadStr = JSON.stringify(payloadObj);
 
+  const feedSig = JSON.stringify({
+    marketOpen: payloadObj.marketOpen,
+    isTradingHours: payloadObj.isTradingHours,
+    isLockedOutsideHours: payloadObj.isLockedOutsideHours,
+    isWarmup: payloadObj.isWarmup,
+    activeSignal: sanitizedSignal ? `${sanitizedSignal.id}:${sanitizedSignal.status}:${sanitizedSignal.targetEntryTimestamp}` : null
+  });
+  if (feedSig === lastSyncedRobotFeedSig && !meta?.forceClear) {
+    return true;
+  }
+
   try {
     await setDoc(doc(db, 'robot_feed', 'live'), {
       updatedAt,
       signal: sanitizedSignal,
       ...(payloadStr.length <= 490000 ? { payload: payloadStr } : {})
     });
+    lastSyncedRobotFeedSig = feedSig;
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'robot_feed/live');
@@ -1273,7 +1320,19 @@ export async function syncAllAdminStateToFirestore(state: {
   contactLinks?: any;
   robotSettings?: any;
 }): Promise<boolean> {
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
+
+  const mirrorFingerprint = JSON.stringify({
+    signals: Array.isArray(state.signals) ? state.signals.slice(0, 50).map((s: any) => `${s?.id}:${s?.status}:${s?.resultSent ? 1 : 0}`) : null,
+    plans: Array.isArray(state.plans) ? state.plans : null,
+    contactLinks: state.contactLinks || null,
+    robotSettings: state.robotSettings || null,
+    subscribers: Array.isArray(state.subscribers) ? state.subscribers.map(normalizeCloudSubscriber) : null
+  });
+  if (mirrorFingerprint === lastSyncedAdminMirrorSig) {
+    return true;
+  }
+
   const [existing, existingCloudSubs] = await Promise.all([
     readMainStateDoc().then(r => r || {}),
     loadSubscribersFromFirestore<any[]>().then(r => (Array.isArray(r) ? r : []))
@@ -1284,7 +1343,7 @@ export async function syncAllAdminStateToFirestore(state: {
   let mergedSubscribers = allExistingSubs;
   if (Array.isArray(state.subscribers)) {
     mergedSubscribers = mergeSubscriberListsById(state.subscribers, allExistingSubs);
-    await saveCloudSubscribers(mergedSubscribers).catch(() => false);
+    await saveCloudSubscribers(mergedSubscribers, true).catch(() => false);
   }
   const merged = {
     ...existing,
@@ -1305,16 +1364,19 @@ export async function syncAllAdminStateToFirestore(state: {
 
   const ok = await saveCloudSystemState(merged);
   if (Array.isArray(state.plans) && state.plans.length > 0) {
-    await saveCloudPlans(state.plans).catch(() => false);
+    await saveCloudPlans(state.plans, true).catch(() => false);
   }
   if (state.contactLinks) {
     await saveCloudContactLinks(state.contactLinks).catch(() => false);
+  }
+  if (ok) {
+    lastSyncedAdminMirrorSig = mirrorFingerprint;
   }
   return ok;
 }
 
 export async function saveCloudSystemState(payloadObj: any): Promise<boolean> {
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${SYSTEM_STATE_DOC_ID}`;
   try {
@@ -1396,7 +1458,7 @@ export async function loadCloudSystemState<T = any>(): Promise<T | null> {
 }
 
 export async function saveCloudTelegramBotState(config: any, users: any[]): Promise<boolean> {
-  if (!isFirebaseAdminSignedIn()) return false;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TELEGRAM_BOT_STATE_DOC_ID}`;
   try {
