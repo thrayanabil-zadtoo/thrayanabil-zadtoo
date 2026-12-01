@@ -41,10 +41,10 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   const fsWebKey = String(firebaseConfig.apiKey || '').replace(/['"\\]/g, '');
 
   return `// ==UserScript==
-// @name         ZAD FX Floating Quotex Robot v5.5 (Direct Cloud Connection)
+// @name         ZAD FX Floating Quotex Robot v6.2 (Direct Cloud Connection)
 // @namespace    https://fx.zadtoo.com
-// @version      5.5
-// @description  روبوت ZAD FX العائم المتصل مباشرة بقاعدة البيانات السحابية — رادار مسح ضوئي، يعمل على جميع المواقع والمنصات
+// @version      6.2
+// @description  روبوت ZAD FX العائم المتصل مباشرة بقاعدة البيانات السحابية — تنفيذ دقيق عند ثانية :00.00 وتبديل مؤكد للأزواج، يعمل على جميع المواقع والمنصات
 // @author       ZAD FX
 // @match        *://*/*
 // @grant        GM_xmlhttpRequest
@@ -115,7 +115,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   }
 
   function cleanRobotKey(v) {
-    return String(v || '').replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase();
+    return String(v || '').replace(/[\\s\\u200B-\\u200F\\u202A-\\u202E\\uFEFF]+/g, '').toUpperCase();
   }
 
   const normalizedDefaultKey = cleanRobotKey(DEFAULT_MEMBER_KEY);
@@ -137,6 +137,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   if (SERVER_URL) writeStore('serverUrl', SERVER_URL);
 
   let activeServerOrigin = SERVER_URL;
+  let serverOffsetMs = 0;
   let tradeMode = readStore('tradeMode', DEFAULT_MODE) === 'AUTO' ? 'AUTO' : 'MANUAL';
   let stakeUsd = Math.max(1, Number(readStore('stakeUsd', DEFAULT_STAKE)) || DEFAULT_STAKE);
   let soundOn = readStore('soundOn', DEFAULT_SOUND) !== false;
@@ -145,15 +146,62 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   let winsCount = Math.max(0, Number(readStore('winsCount', 0)) || 0);
   let lossesCount = Math.max(0, Number(readStore('lossesCount', 0)) || 0);
 
+  function getCairoDateString(offsetMs) {
+    const safeOffset = typeof offsetMs === 'number' && Number.isFinite(offsetMs) ? offsetMs : 0;
+    try {
+      const now = new Date(Date.now() + safeOffset);
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Cairo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(now);
+      const y = parts.find(p => p.type === 'year')?.value;
+      const m = parts.find(p => p.type === 'month')?.value;
+      const d = parts.find(p => p.type === 'day')?.value;
+      if (y && m && d) return y + '-' + m + '-' + d;
+    } catch (_) {}
+    return new Date(Date.now() + safeOffset + 2 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  function ensureDailyStatsReset() {
+    const todayCairo = getCairoDateString(typeof serverOffsetMs === 'number' ? serverOffsetMs : 0);
+    const storedDate = String(readStore('statsCairoDate', '') || '');
+    if (storedDate !== todayCairo) {
+      if (storedDate || winsCount > 0 || lossesCount > 0) {
+        winsCount = 0;
+        lossesCount = 0;
+        writeStore('winsCount', 0);
+        writeStore('lossesCount', 0);
+      }
+      writeStore('statsCairoDate', todayCairo);
+    }
+  }
+  ensureDailyStatsReset();
+
   let pinnedCallSelector = String(readStore('pinnedCallSel', '') || '');
   let pinnedPutSelector = String(readStore('pinnedPutSel', '') || '');
   let pinStep = 0;
 
-  let serverOffsetMs = 0;
   let lastFeed = null;
   let lastConnError = '';
   let connErrorMode = '';
   let lastAlertedId = null;
+  let lastPairWarmId = null;
+  let activeTradeStickySig = null;
+  let scheduledEntryTimer = null;
+  let scheduledPrecheckTimer = null;
+  let scheduledPrecisionInterval = null;
+  let scheduledEntrySigId = '';
+  let scheduledEntrySigObj = null;
+  let precheckDoneSigId = '';
+  let prewarmedTradeBtn = null;
+  let prewarmedTradeDir = '';
+  let cachedHudDomAtMs = 0;
+  let cachedHudCallEl = null;
+  let cachedHudPutEl = null;
+  let cachedHudPair = '';
+  let lastExpressClockSyncMs = 0;
   const executedSignals = new Set();
   const reportedOutcomes = new Set();
   let showKeyPanel = !apiKey;
@@ -297,22 +345,31 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     renderHud();
   }
 
+  function parseHttpDateHeader(headersStr) {
+    if (!headersStr) return null;
+    const m = String(headersStr).match(/^date:\s*(.+)$/im);
+    if (!m) return null;
+    const parsed = Date.parse(m[1].trim());
+    return Number.isFinite(parsed) && parsed > 1700000000000 ? parsed : null;
+  }
+
   function requestJson(url, method, body, timeoutMs) {
     const reqTimeout = Math.max(1200, Number(timeoutMs) || 4500);
+    const reqStartMs = Date.now();
     return new Promise((resolve) => {
-      const parseSafe = (status, rawText) => {
+      const parseSafe = (status, rawText, serverDateMs, rttHalfMs) => {
         const text = String(rawText || '').trim();
         if (!text) {
-          return { ok: false, status, data: null, error: status ? ('HTTP ' + status) : 'استجابة فارغة من السيرفر' };
+          return { ok: false, status, data: null, serverDateMs: serverDateMs || null, rttHalfMs: rttHalfMs || 0, error: status ? ('HTTP ' + status) : 'استجابة فارغة من السيرفر' };
         }
         if (text.startsWith('<')) {
-          return { ok: false, status, isHtmlRedirect: true, data: null, error: 'HTML_REDIRECT' };
+          return { ok: false, status, isHtmlRedirect: true, data: null, serverDateMs: serverDateMs || null, rttHalfMs: rttHalfMs || 0, error: 'HTML_REDIRECT' };
         }
         try {
           const parsed = JSON.parse(text);
-          return { ok: status >= 200 && status < 300, status, data: parsed, error: parsed?.error?.message || parsed?.error || '' };
+          return { ok: status >= 200 && status < 300, status, data: parsed, serverDateMs: serverDateMs || null, rttHalfMs: rttHalfMs || 0, error: parsed?.error?.message || parsed?.error || '' };
         } catch (_) {
-          return { ok: false, status, data: null, error: 'استجابة غير صالحة من السيرفر (' + status + ')' };
+          return { ok: false, status, data: null, serverDateMs: serverDateMs || null, rttHalfMs: rttHalfMs || 0, error: 'استجابة غير صالحة من السيرفر (' + status + ')' };
         }
       };
 
@@ -327,7 +384,11 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
           data: body ? JSON.stringify(body) : undefined,
           anonymous: false,
           timeout: reqTimeout,
-          onload: (resp) => resolve(parseSafe(resp.status, resp.responseText)),
+          onload: (resp) => {
+            const sDate = parseHttpDateHeader(resp.responseHeaders);
+            const rttHalf = Math.min(600, Math.max(0, Math.round((Date.now() - reqStartMs) / 2)));
+            resolve(parseSafe(resp.status, resp.responseText, sDate ? sDate + 500 + rttHalf : null, rttHalf));
+          },
           onerror: () => resolve({ ok: false, status: 0, data: null, error: 'تعذر الوصول للخادم' }),
           ontimeout: () => resolve({ ok: false, status: 0, data: null, error: 'انتهت مهلة الاتصال بالسيرفر' })
         });
@@ -339,7 +400,11 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
           data: body ? JSON.stringify(body) : undefined,
           anonymous: false,
           timeout: reqTimeout,
-          onload: (resp) => resolve(parseSafe(resp.status, resp.responseText)),
+          onload: (resp) => {
+            const sDate = parseHttpDateHeader(resp.responseHeaders);
+            const rttHalf = Math.min(600, Math.max(0, Math.round((Date.now() - reqStartMs) / 2)));
+            resolve(parseSafe(resp.status, resp.responseText, sDate ? sDate + 500 + rttHalf : null, rttHalf));
+          },
           onerror: () => resolve({ ok: false, status: 0, data: null, error: 'تعذر الوصول للخادم' }),
           ontimeout: () => resolve({ ok: false, status: 0, data: null, error: 'انتهت مهلة الاتصال بالسيرفر' })
         });
@@ -355,7 +420,12 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
           headers: Object.assign({ Accept: 'application/json' }, body ? { 'Content-Type': 'application/json' } : {}),
           body: body ? JSON.stringify(body) : undefined
         })
-          .then(async (r) => parseSafe(r.status, await r.text()))
+          .then(async (r) => {
+            const hdrDate = r.headers ? r.headers.get('date') : null;
+            const sDate = hdrDate ? Date.parse(hdrDate) : null;
+            const rttHalf = Math.min(600, Math.max(0, Math.round((Date.now() - reqStartMs) / 2)));
+            return parseSafe(r.status, await r.text(), Number.isFinite(sDate) ? sDate + 500 + rttHalf : null, rttHalf);
+          })
           .then((resObj) => { if (tId) clearTimeout(tId); resolve(resObj); })
           .catch(() => {
             if (tId) clearTimeout(tId);
@@ -500,8 +570,43 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     }
     const todayStr = \`\${m.year}-\${m.month}-\${m.day}\`;
     const mins = (Number(m.hour) % 24) * 60 + Number(m.minute);
+    const inMorningWindow = mins >= 10 * 60 + 30 && mins < 13 * 60;
+    const inMorningWarmup = mins >= 10 * 60 + 30 && mins < 10 * 60 + 38;
     const inEveningVipWindow = mins >= 16 * 60 + 30 && mins < 19 * 60;
-    return { todayStr, marketOpen, inEveningVipWindow };
+    const inTradingWindow = inMorningWindow || inEveningVipWindow;
+
+    let sessionStatusMsg = 'ساعات التداول نشطة';
+    let sessionLockReason = '';
+    if (!inTradingWindow) {
+      if (mins < 10 * 60 + 30) {
+        sessionLockReason = 'تبدأ الجلسة الصباحية يومياً الساعة 10:30 صباحاً بتوقيت القاهرة.';
+        sessionStatusMsg = 'الروبوت بانتظار الجلسة الصباحية 10:30 ص بتوقيت القاهرة';
+      } else if (mins < 16 * 60 + 30) {
+        sessionLockReason = 'انتهت الجلسة الصباحية — تبدأ الجلسة المسائية VIP الساعة 04:30 عصراً بتوقيت القاهرة.';
+        sessionStatusMsg = 'الروبوت بانتظار موعد الجلسة المسائية 04:30 م بتوقيت القاهرة';
+      } else {
+        sessionLockReason = 'انتهت جلسات اليوم — تبدأ الجلسة الصباحية غداً الساعة 10:30 صباحاً بتوقيت القاهرة.';
+        sessionStatusMsg = 'انتهت جلسات اليوم — نلتقي غداً الساعة 10:30 ص بتوقيت القاهرة';
+      }
+    } else if (inMorningWarmup) {
+      const rem = Math.max(1, (10 * 60 + 38) - mins);
+      sessionStatusMsg = \`جاري مسح الأزواج الستة (استعداد \${rem} د) — الجلسة الصباحية\`;
+    } else if (inMorningWindow) {
+      sessionStatusMsg = 'الجلسة الصباحية نشطة (10:30 ص - 01:00 م)';
+    } else {
+      sessionStatusMsg = 'الجلسة المسائية VIP نشطة (04:30 م - 07:00 م)';
+    }
+
+    return {
+      todayStr,
+      marketOpen,
+      inMorningWindow,
+      inMorningWarmup,
+      inEveningVipWindow,
+      inTradingWindow,
+      sessionStatusMsg,
+      sessionLockReason
+    };
   }
 
   async function fetchDirectFromFirestore(keyStr) {
@@ -570,20 +675,25 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
 
     const feedAgeMs = feedDoc?.updatedAt ? (Date.now() - new Date(feedDoc.updatedAt).getTime()) : Infinity;
     const useFeedSess = feedAgeMs < 120000 && typeof feedMeta.isTradingHours === 'boolean';
-    const isTradingHours = useFeedSess ? Boolean(feedMeta.isTradingHours) : sched.inEveningVipWindow;
-    const isLockedOutsideHours = useFeedSess ? Boolean(feedMeta.isLockedOutsideHours) : !sched.inEveningVipWindow;
+    const isTradingHours = useFeedSess ? Boolean(feedMeta.isTradingHours) : sched.inTradingWindow;
+    const isLockedOutsideHours = useFeedSess ? Boolean(feedMeta.isLockedOutsideHours) : !sched.inTradingWindow;
+
+    const cloudDateMs = feedResp.serverDateMs || licResp.serverDateMs || null;
+    const hasRecentExpressSync = Date.now() - lastExpressClockSyncMs < 120000;
+    const skewedCloudClock = Boolean(!hasRecentExpressSync && cloudDateMs && Math.abs(cloudDateMs - Date.now()) >= 750);
 
     return {
       ok: true,
       authorized: true,
       source: 'cloud_firestore',
-      serverEpochMs: Date.now(),
+      clockSynced: skewedCloudClock,
+      serverEpochMs: skewedCloudClock ? cloudDateMs : undefined,
       marketOpen: sched.marketOpen,
       isTradingHours,
       isLockedOutsideHours,
-      lockReason: useFeedSess ? (feedMeta.lockReason || '') : (!sched.inEveningVipWindow ? 'جلسة VIP والروبوت تعمل يومياً من 04:30 عصراً حتى 07:00 مساءً بتوقيت القاهرة.' : ''),
-      isWarmup: useFeedSess ? Boolean(feedMeta.isWarmup) : false,
-      tradingHoursMessage: useFeedSess ? (feedMeta.tradingHoursMessage || '') : (sched.inEveningVipWindow ? 'ساعات التداول نشطة' : 'الروبوت بانتظار موعد الجلسة المسائية 04:30 م بتوقيت القاهرة'),
+      lockReason: useFeedSess ? (feedMeta.lockReason || '') : sched.sessionLockReason,
+      isWarmup: useFeedSess ? Boolean(feedMeta.isWarmup) : sched.inMorningWarmup,
+      tradingHoursMessage: useFeedSess ? (feedMeta.tradingHoursMessage || '') : sched.sessionStatusMsg,
       member: {
         name: licDoc.memberLabel || 'عضو ZAD FX',
         status: licDoc.status,
@@ -622,65 +732,364 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     return parts.join(' > ');
   }
 
+  function simulateRealClick(el) {
+    if (!el) return false;
+    try {
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const cx = Math.round(rect.left + rect.width / 2);
+      const cy = Math.round(rect.top + rect.height / 2);
+      const common = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, common)));
+      }
+      el.dispatchEvent(new MouseEvent('mousedown', common));
+      if (typeof PointerEvent === 'function') {
+        el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, common)));
+      }
+      el.dispatchEvent(new MouseEvent('mouseup', common));
+      if (typeof el.click === 'function') {
+        el.click();
+      } else {
+        el.dispatchEvent(new MouseEvent('click', common));
+      }
+      return true;
+    } catch (_) {
+      try {
+        if (typeof el.click === 'function') {
+          el.click();
+          return true;
+        }
+      } catch (_e) {}
+      return false;
+    }
+  }
+
+  function parseRgbColor(str) {
+    if (!str) return null;
+    const m = String(str).match(/rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/i);
+    if (!m) return null;
+    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]) };
+  }
+
+  function analyzeTradeButtonCandidate(el) {
+    if (!el || el.nodeType !== 1) return null;
+    if (el.closest('#zad-fx-floating-hud')) return null;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return null;
+    if (el.offsetParent === null) return null;
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    if (rect.width < 22 || rect.height < 16) return null;
+
+    const rawTxt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const lowerTxt = rawTxt.toLowerCase();
+    const aria = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim().toLowerCase();
+    const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+
+    if (lowerTxt.length > 48) return null;
+    if (/sell\\s*now|cash\\s*out|cancel|close|deposit|withdraw|history|switch|pending|بيع\\s*الآن|إيداع|سحب|إلغاء|إغلاق/i.test(lowerTxt)) {
+      return null;
+    }
+
+    const callTextRe = /(?:^|\\b)(buy|up|call|higher)(?:\\b|$)|شراء|صعود/i;
+    const putTextRe = /(?:^|\\b)(sell|down|put|lower)(?:\\b|$)|بيع|هبوط/i;
+    const hasCallText = callTextRe.test(lowerTxt) || callTextRe.test(aria);
+    const hasPutText = putTextRe.test(lowerTxt) || putTextRe.test(aria);
+
+    const hasCallClass = /(?:^|[\\s_-])(call|up|buy|success|green)(?:$|[\\s_-])/i.test(cls);
+    const hasPutClass = /(?:^|[\\s_-])(put|down|sell|danger|red)(?:$|[\\s_-])/i.test(cls);
+
+    let bg = null;
+    try {
+      bg = parseRgbColor(window.getComputedStyle(el).backgroundColor);
+    } catch (_) {}
+    const isGreen = Boolean(bg && (bg.g - bg.r >= 25) && bg.g >= 90);
+    const isRed = Boolean(bg && (bg.r - bg.g >= 25) && bg.r >= 110);
+
+    return {
+      el,
+      rect,
+      rawTxt,
+      lowerTxt,
+      hasCallText,
+      hasPutText,
+      hasCallClass,
+      hasPutClass,
+      isGreen,
+      isRed
+    };
+  }
+
+  function isCandidateValidForDirection(meta, direction) {
+    if (!meta) return false;
+    if (direction === 'CALL') {
+      if (meta.hasPutText || meta.hasPutClass || meta.isRed) return false;
+      return meta.hasCallText || meta.hasCallClass || meta.isGreen;
+    }
+    if (meta.hasCallText || meta.hasCallClass || meta.isGreen) return false;
+    return meta.hasPutText || meta.hasPutClass || meta.isRed;
+  }
+
   function findTradeButton(direction) {
     const isCall = direction === 'CALL';
     const pinnedSel = isCall ? pinnedCallSelector : pinnedPutSelector;
+    const otherPinnedSel = isCall ? pinnedPutSelector : pinnedCallSelector;
+    let otherPinnedEl = null;
+    if (otherPinnedSel) {
+      try {
+        otherPinnedEl = document.querySelector(otherPinnedSel);
+      } catch (_) {}
+    }
+
     if (pinnedSel) {
       try {
         const pinnedEl = document.querySelector(pinnedSel);
-        if (pinnedEl && !pinnedEl.closest('#zad-fx-floating-hud')) return pinnedEl;
+        if (pinnedEl && !pinnedEl.closest('#zad-fx-floating-hud')) {
+          const meta = analyzeTradeButtonCandidate(pinnedEl);
+          if (meta && pinnedEl !== otherPinnedEl && isCandidateValidForDirection(meta, direction)) {
+            return pinnedEl;
+          }
+          // Auto-heal corrupted or inverted manual pin so it never fires the wrong direction
+          if (meta && (!isCandidateValidForDirection(meta, direction) || pinnedEl === otherPinnedEl)) {
+            if (isCall) {
+              pinnedCallSelector = '';
+              writeStore('pinnedCallSel', '');
+            } else {
+              pinnedPutSelector = '';
+              writeStore('pinnedPutSel', '');
+            }
+          }
+        }
       } catch (_) {}
     }
-    const selectors = isCall
-      ? ['.call-btn', '.deal-button--up', '[data-test="deal-up"]', 'button[class*="call"]', 'button[class*="up"]', '.button-call-wrap button', '.section-deal__button--up']
-      : ['.put-btn', '.deal-button--down', '[data-test="deal-down"]', 'button[class*="put"]', 'button[class*="down"]', '.button-put-wrap button', '.section-deal__button--down'];
 
-    for (const sel of selectors) {
-      const candidates = Array.from(document.querySelectorAll(sel));
-      for (const btn of candidates) {
-        if (!btn.closest('#zad-fx-floating-hud') && btn.offsetParent !== null) {
-          return btn;
+    const allBtns = Array.from(document.querySelectorAll('button, [role="button"]'));
+    const metas = [];
+    for (const b of allBtns) {
+      const m = analyzeTradeButtonCandidate(b);
+      if (m) metas.push(m);
+    }
+
+    const callMetas = metas.filter(m => isCandidateValidForDirection(m, 'CALL'));
+    const putMetas = metas.filter(m => isCandidateValidForDirection(m, 'PUT'));
+    const targetList = isCall ? callMetas : putMetas;
+    const oppositeList = isCall ? putMetas : callMetas;
+
+    const dealSelectors = isCall
+      ? ['.call-btn', '.deal-button--up', '[data-test="deal-up"]', '.button-call-wrap button', '.section-deal__button--up', '.section-deal__success button', 'button.button--success']
+      : ['.put-btn', '.deal-button--down', '[data-test="deal-down"]', '.button-put-wrap button', '.section-deal__button--down', '.section-deal__danger button', 'button.button--danger'];
+
+    let bestEl = null;
+    let bestScore = -1;
+
+    for (const m of targetList) {
+      let score = 0;
+      const exactLabel = isCall ? /^(buy|up|call|higher|شراء|صعود)$/i : /^(sell|down|put|lower|بيع|هبوط)$/i;
+      if (exactLabel.test(m.lowerTxt)) score += 120;
+      else if (isCall ? m.hasCallText : m.hasPutText) score += 85;
+      if (isCall ? m.isGreen : m.isRed) score += 70;
+      if (isCall ? m.hasCallClass : m.hasPutClass) score += 45;
+      if (m.el.closest('[class*="deal"], [class*="trade"], aside, .sidebar')) score += 35;
+      if (m.rect.left >= (window.innerWidth || 800) * 0.5) score += 20;
+
+      for (const ds of dealSelectors) {
+        try {
+          if (m.el.matches(ds)) { score += 30; break; }
+        } catch (_) {}
+      }
+
+      // Bonus if paired vertically with the opposite button in the same deal column (Buy above Sell)
+      for (const opp of oppositeList) {
+        if (Math.abs(opp.rect.left - m.rect.left) <= 60) {
+          if (isCall && m.rect.top < opp.rect.top) score += 50;
+          if (!isCall && m.rect.top > opp.rect.top) score += 50;
+          break;
         }
       }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = m.el;
+      }
     }
-    const allBtns = Array.from(document.querySelectorAll('button'));
-    const labelRe = isCall ? /^(up|call|higher|شراء|صعود)/i : /^(down|put|lower|بيع|هبوط)/i;
-    for (const b of allBtns) {
-      if (b.closest('#zad-fx-floating-hud') || b.offsetParent === null) continue;
-      const t = (b.textContent || '').trim();
-      if (labelRe.test(t)) return b;
+
+    return bestEl;
+  }
+
+  function getDealPanelLeftBoundary() {
+    const buyEl = findTradeButton('CALL');
+    const sellEl = findTradeButton('PUT');
+    const ref = buyEl || sellEl;
+    if (ref && ref.getBoundingClientRect) {
+      const r = ref.getBoundingClientRect();
+      if (r.left > (window.innerWidth || 900) * 0.45) return r.left - 18;
     }
-    return null;
+    return (window.innerWidth || 1200) * 0.78;
+  }
+
+  function getCurrentActivePairOnQuotex() {
+    const winW = window.innerWidth || 1200;
+    const dealLeft = getDealPanelLeftBoundary();
+
+    // 1. Check active tab selectors in top bar (top <= 240)
+    const activeNodes = Array.from(document.querySelectorAll('.tab.active, [role="tab"][aria-selected="true"], [class*="active"], [class*="Active"]'));
+    for (const node of activeNodes) {
+      if (!node || node.closest('#zad-fx-floating-hud') || node.offsetParent === null) continue;
+      const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+      if (!rect || rect.top < 0 || rect.top > 240) continue;
+      const txt = (node.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+      if (!txt || txt.length > 48 || txt.includes('OTC')) continue;
+      const m = txt.match(/([A-Z]{3}\\s*\\/\\s*[A-Z]{3})/g);
+      if (m && m.length === 1) return m[0].replace(/\\s+/g, '');
+    }
+
+    // 2. Check Quotex right-hand deal panel header (e.g. "EUR/JPY 90%" or "USD/CAD")
+    const panelNodes = Array.from(document.querySelectorAll('div, span, p, a, button'));
+    for (const node of panelNodes) {
+      if (!node || node.closest('#zad-fx-floating-hud') || node.offsetParent === null) continue;
+      const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+      if (!rect || rect.left < dealLeft || rect.top < 45 || rect.top > 240 || rect.height > 70) continue;
+      const txt = (node.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+      if (!txt || txt.length > 36 || txt.includes('OTC')) continue;
+      const m = txt.match(/^([A-Z]{3}\\s*\\/\\s*[A-Z]{3})(?:\\s+\\d{1,3}%)?(?:\\s+[+-]?\\d+(?:\\.\\d+)?\\s*\\$)?$/);
+      if (m) return m[1].replace(/\\s+/g, '');
+    }
+
+    // 3. Fallback: check top-bar tab carrying live $ badge (Quotex only puts "$ amount" badge on the active tab)
+    for (const node of panelNodes) {
+      if (!node || node.closest('#zad-fx-floating-hud') || node.offsetParent === null) continue;
+      const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+      if (!rect || rect.top < 0 || rect.top > 155 || rect.left >= dealLeft || rect.height > 90) continue;
+      const txt = (node.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+      if (!txt || txt.length > 44 || txt.includes('OTC') || !txt.includes('$')) continue;
+      const m = txt.match(/([A-Z]{3}\\s*\\/\\s*[A-Z]{3})/g);
+      if (m && m.length === 1) return m[0].replace(/\\s+/g, '');
+    }
+    return '';
+  }
+
+  function isPairActiveOnQuotex(cleanPair, compactPair) {
+    const cur = getCurrentActivePairOnQuotex();
+    if (cur) {
+      return cur === cleanPair || cur.replace('/', '') === compactPair;
+    }
+    return false;
   }
 
   function clickPairOnQuotex(assetName) {
-    if (!AUTO_SELECT_PAIR || !assetName) return;
-    if (!findTradeButton('CALL') && !findTradeButton('PUT')) return;
+    if (!AUTO_SELECT_PAIR || !assetName) {
+      return { found: false, alreadyActive: false, switched: false };
+    }
     const cleanPair = assetName.replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
     const compactPair = cleanPair.replace('/', '');
-    const tabs = Array.from(document.querySelectorAll('.asset-select__button, .tab, .pairs-list__item, [class*="asset"], [class*="pair"]'));
-    for (const el of tabs) {
-      if (el.closest('#zad-fx-floating-hud')) continue;
-      const txt = (el.textContent || '').toUpperCase();
-      if (!txt || txt.includes('OTC')) continue;
-      if (txt.includes(cleanPair) || txt.includes(compactPair)) {
-        if (!el.classList.contains('active') && el.getAttribute('aria-selected') !== 'true') {
-          el.click();
+
+    if (isPairActiveOnQuotex(cleanPair, compactPair)) {
+      return { found: true, alreadyActive: true, switched: false };
+    }
+
+    const dealLeft = getDealPanelLeftBoundary();
+    const pairRegex = new RegExp('(?:^|[^A-Z0-9])' + cleanPair.replace('/', '\\\\s*\\\\/\\\\s*') + '(?:[^A-Z0-9]|$)');
+    const rawNodes = Array.from(document.querySelectorAll('div, a, button, span, li, p, [role="tab"], [role="button"]'));
+
+    let bestTab = null;
+    let bestInner = null;
+    let bestScore = -1;
+
+    for (const el of rawNodes) {
+      if (!el || el.closest('#zad-fx-floating-hud') || el.offsetParent === null) continue;
+      const clsStr = String(el.className || '');
+      if (el.closest('[class*="close" i], [class*="remove" i]') || /close|remove|delete/i.test(clsStr)) continue;
+
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+      if (!txt || txt.length < 6 || txt.length > 42 || txt.includes('OTC')) continue;
+
+      const pairMatches = txt.match(/[A-Z]{3}\\s*\\/\\s*[A-Z]{3}/g);
+      if (pairMatches && pairMatches.length > 1) continue;
+      if (!pairRegex.test(txt) && !txt.includes(compactPair)) continue;
+
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!rect || rect.width < 24 || rect.width > 340 || rect.height < 12 || rect.height > 90) continue;
+
+      // Exclude the right-hand deal panel title & open-trades list
+      if (rect.left >= dealLeft && rect.top >= 50) continue;
+
+      // Walk UP to the outermost clickable single-pair tab element
+      let target = el;
+      let cur = el.parentElement;
+      let steps = 0;
+      while (cur && cur !== document.body && steps < 4) {
+        if (cur.closest('#zad-fx-floating-hud')) break;
+        const cTxt = (cur.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+        const cMatches = cTxt.match(/[A-Z]{3}\\s*\\/\\s*[A-Z]{3}/g);
+        const cRect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+        if (
+          !cTxt ||
+          cTxt.length > 44 ||
+          cTxt.includes('OTC') ||
+          (cMatches && cMatches.length > 1) ||
+          !cRect ||
+          cRect.height > 90 ||
+          cRect.width > 280
+        ) {
+          break;
         }
-        return;
+        target = cur;
+        if (cur.matches('a, button, [role="tab"], [role="button"]')) break;
+        cur = cur.parentElement;
+        steps++;
+      }
+
+      if (target.closest('#zad-fx-floating-hud')) continue;
+      const tRect = target.getBoundingClientRect ? target.getBoundingClientRect() : rect;
+      if (tRect.left >= dealLeft && tRect.top >= 50) continue;
+
+      let cursorVal = '';
+      try { cursorVal = window.getComputedStyle(target).cursor || ''; } catch (_) {}
+
+      let score = 100 - txt.length;
+      if (tRect.top >= 0 && tRect.top <= 160) score += 120; // Top Quotex asset tab bar
+      if (cursorVal === 'pointer') score += 55;
+      if (target.matches('a, button, [role="tab"], [role="button"]')) score += 45;
+      if (txt.includes('%')) score += 30;
+      if (tRect.width >= 70 && tRect.height >= 28) score += 20;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestTab = target;
+        bestInner = el;
       }
     }
+
+    if (bestTab) {
+      simulateRealClick(bestTab);
+      if (bestInner && bestInner !== bestTab) {
+        setTimeout(() => {
+          if (!isPairActiveOnQuotex(cleanPair, compactPair)) {
+            simulateRealClick(bestInner);
+          }
+        }, 90);
+      }
+      return { found: true, alreadyActive: false, switched: true };
+    }
+    return { found: false, alreadyActive: false, switched: false };
   }
 
   function ensureM1ExpiryOnQuotex() {
     if (!AUTO_SET_EXPIRY_M1) return;
     if (!findTradeButton('CALL') && !findTradeButton('PUT')) return;
-    const timeCandidates = Array.from(document.querySelectorAll('[class*="expiration"], [class*="time-select"], .input-control__dropdown button'));
+    // Check if Quotex Time box is already set to 00:01:00 / 01:00 / 1m — avoid clicking and popping open dropdown
+    const displayNodes = Array.from(document.querySelectorAll('[class*="expiration"], [class*="time"], .input-control__dropdown'));
+    for (const dn of displayNodes) {
+      if (dn.closest('#zad-fx-floating-hud') || dn.offsetParent === null) continue;
+      const t = (dn.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (/^(00:01:00|01:00|1m|1\\s*min)$/i.test(t)) {
+        return;
+      }
+    }
+    const timeCandidates = Array.from(document.querySelectorAll('[class*="expiration"] button, [class*="time-select"] button, .input-control__dropdown button'));
     for (const el of timeCandidates) {
-      if (el.closest('#zad-fx-floating-hud')) continue;
+      if (el.closest('#zad-fx-floating-hud') || el.offsetParent === null) continue;
       const txt = (el.textContent || '').trim();
       if (/^(00:01:00|01:00|1m|1\\s*min)$/i.test(txt)) {
-        el.click();
+        simulateRealClick(el);
         break;
       }
     }
@@ -688,9 +1097,8 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
 
   function clickTradeButton(direction) {
     const btn = findTradeButton(direction);
-    if (btn && typeof btn.click === 'function') {
-      btn.click();
-      return true;
+    if (btn) {
+      return simulateRealClick(btn);
     }
     return false;
   }
@@ -702,17 +1110,29 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const btn = (target.closest && target.closest('button, [role="button"]')) || target;
     e.preventDefault();
     e.stopPropagation();
+    const meta = analyzeTradeButtonCandidate(btn);
     const sel = buildUniqueSelector(btn);
     if (pinStep === 1) {
+      if (meta && (meta.hasPutText || meta.hasPutClass || meta.isRed)) {
+        testFeedback = '⚠️ يبدو أنك ضغطت على زر البيع الأحمر! يرجى الضغط على زر الشراء الأخضر (Buy / صعود)';
+        renderHud();
+        return;
+      }
       pinnedCallSelector = sel;
       writeStore('pinnedCallSel', sel);
       pinStep = 2;
-      testFeedback = '✅ تم حفظ زر الشراء (CALL) — اضغط الآن على زر الهبوط الأحمر (PUT) في كيوتكس';
+      testFeedback = '✅ تم حفظ زر الشراء (CALL) — اضغط الآن على زر الهبوط الأحمر (Sell / PUT) في كيوتكس';
     } else if (pinStep === 2) {
+      const callEl = pinnedCallSelector ? (() => { try { return document.querySelector(pinnedCallSelector); } catch (_) { return null; } })() : null;
+      if (btn === callEl || (meta && (meta.hasCallText || meta.hasCallClass || meta.isGreen))) {
+        testFeedback = '⚠️ يبدو أنك ضغطت على زر الشراء الأخضر! يرجى الضغط على زر البيع الأحمر (Sell / هبوط)';
+        renderHud();
+        return;
+      }
       pinnedPutSelector = sel;
       writeStore('pinnedPutSel', sel);
       pinStep = 0;
-      testFeedback = '✅ تم تثبيت أزرار المنصة بنجاح!';
+      testFeedback = '✅ تم تثبيت أزرار المنصة (Buy / Sell) بنجاح!';
       setTimeout(() => { testFeedback = ''; renderHud(); }, 4500);
     }
     renderHud();
@@ -789,36 +1209,214 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     return String(str || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
+  function clearScheduledEntryTimers() {
+    if (scheduledEntryTimer) { clearTimeout(scheduledEntryTimer); scheduledEntryTimer = null; }
+    if (scheduledPrecheckTimer) { clearTimeout(scheduledPrecheckTimer); scheduledPrecheckTimer = null; }
+    if (scheduledPrecisionInterval) { clearInterval(scheduledPrecisionInterval); scheduledPrecisionInterval = null; }
+  }
+
+  function warmUpSignalDom(sig) {
+    if (!sig || !sig.asset) return;
+    const cleanPair = String(sig.asset || '').replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
+    const compactPair = cleanPair.replace('/', '');
+    if (cleanPair && !isPairActiveOnQuotex(cleanPair, compactPair)) {
+      clickPairOnQuotex(sig.asset);
+      ensureM1ExpiryOnQuotex();
+    }
+    const btn = findTradeButton(sig.direction);
+    if (btn && btn.isConnected && btn.offsetParent !== null) {
+      prewarmedTradeBtn = btn;
+      prewarmedTradeDir = sig.direction;
+    }
+    cachedHudDomAtMs = 0;
+  }
+
+  function executeSignalTradeNow(sig) {
+    if (!sig || !sig.id || tradeMode !== 'AUTO' || executedSignals.has(sig.id)) return;
+    executedSignals.add(sig.id);
+    clearScheduledEntryTimers();
+
+    // Fast 0ms path: if pair is already active and Buy/Sell button was pre-cached, click immediately!
+    const cleanPair = String(sig.asset || '').replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
+    const compactPair = cleanPair.replace('/', '');
+    const cachedBtnValid = Boolean(
+      prewarmedTradeBtn &&
+      prewarmedTradeDir === sig.direction &&
+      prewarmedTradeBtn.isConnected &&
+      prewarmedTradeBtn.offsetParent !== null &&
+      !prewarmedTradeBtn.disabled
+    );
+    if (cleanPair && isPairActiveOnQuotex(cleanPair, compactPair)) {
+      if (cachedBtnValid) {
+        if (simulateRealClick(prewarmedTradeBtn)) {
+          playTone('open');
+          return;
+        }
+      }
+      if (clickTradeButton(sig.direction)) {
+        playTone('open');
+        return;
+      }
+    }
+
+    const pairRes = clickPairOnQuotex(sig.asset);
+    ensureM1ExpiryOnQuotex();
+    if (pairRes.alreadyActive || !pairRes.switched) {
+      if (clickTradeButton(sig.direction)) playTone('open');
+    } else {
+      setTimeout(() => {
+        if (clickTradeButton(sig.direction)) playTone('open');
+      }, 180);
+    }
+  }
+
+  function startPrecisionFinalCountdown(sig) {
+    if (scheduledPrecisionInterval) return;
+    scheduledPrecisionInterval = setInterval(() => {
+      if (!scheduledEntrySigObj || scheduledEntrySigObj.id !== sig.id || executedSignals.has(sig.id)) {
+        clearScheduledEntryTimers();
+        return;
+      }
+      const exactLocalMs = Number(scheduledEntrySigObj.targetEntryTimestamp) * 1000 - serverOffsetMs;
+      const msLeft = exactLocalMs - Date.now();
+      if (msLeft <= 1800 && precheckDoneSigId !== sig.id) {
+        precheckDoneSigId = sig.id;
+        warmUpSignalDom(scheduledEntrySigObj);
+      }
+      // Fire 380ms before exact :00.00 to absorb browser event + Quotex WebSocket round-trip
+      if (msLeft <= 380 && msLeft >= -8000) {
+        executeSignalTradeNow(scheduledEntrySigObj);
+        if (!hidden) renderHud();
+      } else if (msLeft < -8000) {
+        clearScheduledEntryTimers();
+      }
+    }, 35);
+  }
+
+  function scheduleExactSignalEntry(sig) {
+    if (!sig || !sig.id || sig.status !== 'PENDING' || !sig.targetEntryTimestamp) return;
+    if (executedSignals.has(sig.id)) return;
+
+    // Always keep latest signal reference so serverOffsetMs updates dynamically adjust remaining ms
+    scheduledEntrySigObj = sig;
+    const exactEntryLocalMs = Number(sig.targetEntryTimestamp) * 1000 - serverOffsetMs;
+    const msRemaining = exactEntryLocalMs - Date.now();
+
+    if (msRemaining <= 380 && msRemaining >= -8000) {
+      executeSignalTradeNow(sig);
+      return;
+    }
+
+    if (scheduledEntrySigId === sig.id) {
+      // If we entered the final 2.6s window (or clock offset pulled entry closer), switch immediately to 35ms precision loop
+      if (msRemaining <= 2600 && !scheduledPrecisionInterval) {
+        if (scheduledEntryTimer) { clearTimeout(scheduledEntryTimer); scheduledEntryTimer = null; }
+        startPrecisionFinalCountdown(sig);
+      }
+      return;
+    }
+
+    clearScheduledEntryTimers();
+    scheduledEntrySigId = sig.id;
+    precheckDoneSigId = '';
+
+    if (msRemaining > 380 && msRemaining <= 180000) {
+      if (msRemaining <= 2600) {
+        if (msRemaining > 800) {
+          precheckDoneSigId = sig.id;
+          warmUpSignalDom(sig);
+        }
+        startPrecisionFinalCountdown(sig);
+      } else {
+        // Pre-warm DOM & confirm pair 2.4s before :00.00 and enter precision 35ms loop
+        scheduledPrecheckTimer = setTimeout(() => {
+          if (scheduledEntrySigObj && scheduledEntrySigObj.id === sig.id && precheckDoneSigId !== sig.id) {
+            precheckDoneSigId = sig.id;
+            warmUpSignalDom(scheduledEntrySigObj);
+          }
+          startPrecisionFinalCountdown(sig);
+        }, Math.max(0, msRemaining - 2400));
+
+        // Backup wake-up timer in case coarse precheck timer fires slightly late
+        scheduledEntryTimer = setTimeout(() => {
+          if (!executedSignals.has(sig.id)) {
+            startPrecisionFinalCountdown(sig);
+          }
+        }, Math.max(0, msRemaining - 1200));
+      }
+    }
+  }
+
   function applyFeedPayload(data, originUsed) {
     if (!data || typeof data.authorized !== 'boolean') return;
     if (originUsed) activeServerOrigin = originUsed;
-    lastFeed = data;
-    connErrorMode = '';
-    lastConnError = data.authorized ? '' : (data.error || 'الحساب غير مصرح له بتشغيل الروبوت');
-
-    if (typeof data.serverEpochMs === 'number') {
+    if (typeof data.serverEpochMs === 'number' && data.source !== 'cloud_firestore') {
+      const rttComp = Math.min(400, Math.max(0, Number(data._rttHalfMs) || 0));
+      serverOffsetMs = (data.serverEpochMs + rttComp) - Date.now();
+      lastExpressClockSyncMs = Date.now();
+    } else if (typeof data.serverEpochMs === 'number' && data.clockSynced === true) {
       serverOffsetMs = data.serverEpochMs - Date.now();
     }
 
-    if (data.ok && data.authorized && data.activeSignal) {
-      const sig = data.activeSignal;
+    let normalizedData = data;
+    const incomingSig = data.ok && data.authorized ? data.activeSignal : null;
+    const nowSecCheck = Math.floor((Date.now() + serverOffsetMs) / 1000);
+
+    if (incomingSig && incomingSig.id) {
+      if (incomingSig.status === 'PENDING') {
+        activeTradeStickySig = Object.assign({}, incomingSig);
+      } else if (incomingSig.status === 'WIN' || incomingSig.status === 'LOSS') {
+        activeTradeStickySig = Object.assign({}, incomingSig, { stickyUntilMs: Date.now() + 14000 });
+      }
+    } else if (data.ok && data.authorized && data.marketOpen && activeTradeStickySig) {
+      const stickyTargetSec = Number(activeTradeStickySig.targetEntryTimestamp || 0);
+      if (
+        activeTradeStickySig.status === 'PENDING' &&
+        stickyTargetSec > 0 &&
+        stickyTargetSec - nowSecCheck >= -62 &&
+        stickyTargetSec - nowSecCheck <= 180
+      ) {
+        normalizedData = Object.assign({}, data, { activeSignal: activeTradeStickySig });
+      } else if (
+        (activeTradeStickySig.status === 'WIN' || activeTradeStickySig.status === 'LOSS') &&
+        activeTradeStickySig.stickyUntilMs &&
+        Date.now() < activeTradeStickySig.stickyUntilMs
+      ) {
+        normalizedData = Object.assign({}, data, { activeSignal: activeTradeStickySig });
+      } else {
+        activeTradeStickySig = null;
+      }
+    }
+
+    ensureDailyStatsReset();
+    lastFeed = normalizedData;
+    connErrorMode = '';
+    lastConnError = normalizedData.authorized ? '' : (normalizedData.error || 'الحساب غير مصرح له بتشغيل الروبوت');
+
+    if (normalizedData.ok && normalizedData.authorized && normalizedData.activeSignal) {
+      const sig = normalizedData.activeSignal;
       if (sig.status === 'PENDING') {
+        const nowServerMs = Date.now() + serverOffsetMs;
+        const targetMs = sig.targetEntryTimestamp ? Number(sig.targetEntryTimestamp) * 1000 : 0;
+        const diffMs = targetMs ? (targetMs - nowServerMs) : ((sig.secondsUntilEntry ?? 0) * 1000);
+
         if (lastAlertedId !== sig.id) {
           lastAlertedId = sig.id;
           playTone('signal');
           clickPairOnQuotex(sig.asset);
           ensureM1ExpiryOnQuotex();
+        } else if (diffMs > 0) {
+          const cleanSigPair = String(sig.asset || '').replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
+          if (cleanSigPair && !isPairActiveOnQuotex(cleanSigPair, cleanSigPair.replace('/', ''))) {
+            clickPairOnQuotex(sig.asset);
+            ensureM1ExpiryOnQuotex();
+          }
         }
-        const nowSec = Math.floor((Date.now() + serverOffsetMs) / 1000);
-        const diffSec = sig.targetEntryTimestamp ? (sig.targetEntryTimestamp - nowSec) : (sig.secondsUntilEntry ?? 0);
-        if (tradeMode === 'AUTO' && !executedSignals.has(sig.id) && diffSec <= 0 && diffSec >= -4) {
-          executedSignals.add(sig.id);
-          clickPairOnQuotex(sig.asset);
-          ensureM1ExpiryOnQuotex();
-          setTimeout(() => {
-            const clicked = clickTradeButton(sig.direction);
-            if (clicked) playTone('open');
-          }, 120);
+
+        scheduleExactSignalEntry(sig);
+
+        if (tradeMode === 'AUTO' && !executedSignals.has(sig.id) && diffMs <= 200 && diffMs >= -8000) {
+          executeSignalTradeNow(sig);
         }
       } else if ((sig.status === 'WIN' || sig.status === 'LOSS') && !reportedOutcomes.has(sig.id)) {
         reportedOutcomes.add(sig.id);
@@ -847,8 +1445,19 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       ? (sig.targetEntryTimestamp - nowServerSec)
       : (sig?.secondsUntilEntry ?? 0);
 
-    const callBtnDetected = Boolean(findTradeButton('CALL'));
-    const putBtnDetected = Boolean(findTradeButton('PUT'));
+    if (Date.now() - cachedHudDomAtMs > 2500 || (cachedHudCallEl && !cachedHudCallEl.isConnected) || (cachedHudPutEl && !cachedHudPutEl.isConnected)) {
+      cachedHudCallEl = findTradeButton('CALL');
+      cachedHudPutEl = findTradeButton('PUT');
+      cachedHudPair = getCurrentActivePairOnQuotex();
+      cachedHudDomAtMs = Date.now();
+    }
+    const detectedCallEl = cachedHudCallEl;
+    const detectedPutEl = cachedHudPutEl;
+    const callBtnDetected = Boolean(detectedCallEl);
+    const putBtnDetected = Boolean(detectedPutEl);
+    const callBtnText = detectedCallEl ? (detectedCallEl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 14) : '';
+    const putBtnText = detectedPutEl ? (detectedPutEl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 14) : '';
+    const currentQuotexPair = cachedHudPair;
     const shortOriginHost = String(activeServerOrigin || 'fx.zadtoo.com').replace(/^https?:\\/\\//i, '').split('/')[0];
 
     let statusLineHtml = '';
@@ -955,7 +1564,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
             🎯 جاهز للتنفيذ (\${tradeMode === 'AUTO' ? 'آلياً' : 'يدوياً'}) عند ثانية :00
           </div>
         </div>\`;
-    } else if (feed.isLockedOutsideHours || feed.isWarmup) {
+    } else if (feed.isLockedOutsideHours) {
       signalHtml = \`
         <div style="padding:10px;background:#09121d;border:1px solid rgba(245,158,11,0.5);border-radius:10px;text-align:center;color:#fde68a;font-size:10.5px;line-height:1.45;">
           ⏸️ \${esc(feed.tradingHoursMessage || feed.lockReason || 'الروبوت في فترة استراحة مجدولة')}
@@ -963,6 +1572,9 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     } else {
       const candleLeft = 60 - new Date(Date.now() + serverOffsetMs).getSeconds();
       const scanPct = Math.min(100, Math.max(8, Math.round(((60 - candleLeft) / 60) * 100)));
+      const scanSubtitle = feed.isWarmup
+        ? (feed.warmupReason || feed.tradingHoursMessage || 'فترة الاستعداد — سيتم بث الإشارة قريبا')
+        : 'سيتم بث الإشارة قريبا';
       signalHtml = \`
         <div id="zad-radar-card" style="position:relative;padding:12px 10px 10px;background:linear-gradient(155deg,#05070c 0%,#0b0f17 58%,#1a060b 100%);border:1.5px solid rgba(239,68,68,0.58);border-radius:12px;text-align:center;overflow:hidden;box-shadow:0 6px 22px rgba(0,0,0,0.65),inset 0 0 18px rgba(239,68,68,0.12);">
           <div style="position:relative;width:72px;height:72px;margin:0 auto 8px;display:flex;align-items:center;justify-content:center;">
@@ -977,7 +1589,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
             </div>
           </div>
           <div style="color:#ffffff;font-weight:900;font-size:13.5px;line-height:1.25;text-shadow:0 1px 6px rgba(0,0,0,0.65);">جاري المسح</div>
-          <div style="color:#fca5a5;font-weight:700;font-size:10px;margin-top:2px;opacity:0.95;">سيتم بث الإشارة قريبا</div>
+          <div style="color:#fca5a5;font-weight:700;font-size:10px;margin-top:2px;opacity:0.95;">\${esc(scanSubtitle)}</div>
           <div style="position:relative;width:100%;height:5px;background:rgba(5,7,12,0.92);border-radius:999px;overflow:hidden;border:1px solid rgba(239,68,68,0.38);margin:8px 0 6px;">
             <div id="zad-radar-bar-fill" style="width:\${scanPct}%;height:100%;background:linear-gradient(90deg,#ef4444,#38bdf8,#ef4444);border-radius:999px;transition:width 0.45s linear;box-shadow:0 0 8px rgba(239,68,68,0.75);"></div>
             <div style="position:absolute;top:0;bottom:0;width:36%;background:linear-gradient(90deg,transparent,rgba(255,255,255,0.5),transparent);animation:zadRadarSweep 1.7s linear infinite;"></div>
@@ -1001,7 +1613,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         <div style="display:flex;align-items:center;gap:5px;min-width:0;">
           <span style="width:7px;height:7px;border-radius:999px;background:\${isAuth ? '#10b981' : (lastConnError ? '#ef4444' : '#f59e0b')};flex-shrink:0;box-shadow:0 0 6px \${isAuth ? '#10b981' : '#f59e0b'};"></span>
           <strong style="font-size:11px;color:#fff;white-space:nowrap;">روبوت ZAD FX</strong>
-          <span style="padding:1px 4px;border-radius:4px;background:#78350f;border:1px solid #b45309;color:#fde68a;font-size:8.5px;font-weight:800;">v5.5</span>
+          <span style="padding:1px 4px;border-radius:4px;background:#78350f;border:1px solid #b45309;color:#fde68a;font-size:8.5px;font-weight:800;">v6.2</span>
           <span style="padding:1px 4px;border-radius:4px;background:#0c4a6e;border:1px solid #0369a1;color:#7dd3fc;font-size:8.5px;font-weight:700;">عام + المنصات</span>
         </div>
         <div style="display:flex;align-items:center;gap:3px;flex-shrink:0;">
@@ -1080,8 +1692,12 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
               <button id="zad-btn-pin" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(245,158,11,0.55);background:\${pinStep > 0 ? '#f59e0b' : 'rgba(120,53,15,0.45)'};color:\${pinStep > 0 ? '#020617' : '#fbbf24'};font-size:8.5px;font-weight:800;cursor:pointer;">\${pinStep > 0 ? '⏳ اختر من الشاشة...' : '📌 تثبيت يدوي'}</button>
             </div>
             <div style="display:flex;justify-content:space-around;font-size:9px;color:#cbd5e1;">
-              <span>🟢 شراء: <b style="color:\${callBtnDetected ? '#34d399' : '#fbbf24'};">\${callBtnDetected ? 'مكتشف ✓' : 'غير مكتشف ⚠️'}</b></span>
-              <span>🔴 بيع: <b style="color:\${putBtnDetected ? '#34d399' : '#fbbf24'};">\${putBtnDetected ? 'مكتشف ✓' : 'غير مكتشف ⚠️'}</b></span>
+              <span>🟢 شراء: <b style="color:\${callBtnDetected ? '#34d399' : '#fbbf24'};">\${callBtnDetected ? ('مكتشف' + (callBtnText ? ' (' + esc(callBtnText) + ')' : '') + ' ✓') : 'غير مكتشف ⚠️'}</b></span>
+              <span>🔴 بيع: <b style="color:\${putBtnDetected ? '#34d399' : '#fbbf24'};">\${putBtnDetected ? ('مكتشف' + (putBtnText ? ' (' + esc(putBtnText) + ')' : '') + ' ✓') : 'غير مكتشف ⚠️'}</b></span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;color:#94a3b8;padding:0 2px;">
+              <span>📊 الزوج الحالي: <b style="color:#38bdf8;font-family:monospace;">\${esc(currentQuotexPair || 'غير محدد')}</b></span>
+              <button id="zad-test-pair" style="padding:1px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:#0c4a6e;color:#bae6fd;font-size:8.5px;font-weight:700;cursor:pointer;">🔄 اختبار تبديل الزوج</button>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
               <button id="zad-test-call" style="padding:4px;border-radius:5px;border:1px solid #10b981;background:#022c22;color:#6ee7b7;font-weight:800;font-size:9.5px;cursor:pointer;">🟢 شراء (CALL)</button>
@@ -1167,6 +1783,26 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         renderHud();
       };
     }
+    const bTestPair = root.querySelector('#zad-test-pair');
+    if (bTestPair) {
+      bTestPair.onclick = () => {
+        const curP = getCurrentActivePairOnQuotex();
+        const samplePairs = ['GBP/USD', 'EUR/USD', 'GBP/JPY', 'EUR/JPY', 'AUD/USD', 'USD/CAD'];
+        const targetTestPair = samplePairs.find(p => p !== curP && clickPairOnQuotex(p).found) || (curP === 'GBP/USD' ? 'EUR/USD' : 'GBP/USD');
+        if (targetTestPair) {
+          testFeedback = '🔄 جاري تبديل الشارت إلى ' + targetTestPair + '...';
+          renderHud();
+          setTimeout(() => {
+            const afterP = getCurrentActivePairOnQuotex();
+            testFeedback = afterP === targetTestPair
+              ? ('✅ تم التبديل بنجاح إلى ' + afterP + '!')
+              : ('⚠️ تعذر تأكيد التبديل إلى ' + targetTestPair + ' (الحالي: ' + (afterP || 'غير محدد') + ')');
+            renderHud();
+            setTimeout(() => { testFeedback = ''; renderHud(); }, 3800);
+          }, 350);
+        }
+      };
+    }
     const bTestCall = root.querySelector('#zad-test-call');
     if (bTestCall) {
       bTestCall.onclick = () => {
@@ -1242,9 +1878,11 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         }
       }
 
-      // 3. Fast parallel fallback: probe non-cooldown Express backend origins simultaneously (<=2.5s total)
+      // 3. Fast non-blocking Express race: resolves IMMEDIATELY on first valid/signal origin without waiting 2.5s for slow fallbacks
       let expressRejectData = null;
-      if (!resolvedData) {
+      const needClockCalib = Date.now() - lastExpressClockSyncMs >= 120000;
+      const shouldProbeExpress = !resolvedData || (resolvedData.authorized === true && (!resolvedData.activeSignal || needClockCalib));
+      if (shouldProbeExpress) {
         const nowMs = Date.now();
         const orderedOrigins = [
           activeServerOrigin,
@@ -1252,28 +1890,57 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         ].filter(o => o && o !== 'fx.zadtoo.com (Cloud)' && (originCooldownUntil.get(o) || 0) <= nowMs);
 
         if (orderedOrigins.length > 0) {
-          const results = await Promise.all(
-            orderedOrigins.map(async (origin) => {
+          const raceResult = await new Promise((resolveRace) => {
+            let pending = orderedOrigins.length;
+            let settled = false;
+            let bestAuthPayload = null;
+            let bestOrigin = '';
+            let bestReject = null;
+            let bestErr = '';
+
+            orderedOrigins.forEach((origin) => {
               const feedUrl = \`\${origin}/api/quotex-robot/feed?apiKey=\${encodeURIComponent(apiKey)}\`;
-              const resp = await requestJson(feedUrl, 'GET', undefined, 2500);
-              return { origin, resp };
-            })
-          );
-          for (const { origin, resp } of results) {
-            if (resp && resp.data && resp.data.authorized === true) {
-              resolvedData = resp.data;
-              resolvedOrigin = origin;
-              break;
-            }
-            if (resp && resp.data && typeof resp.data.authorized === 'boolean') {
-              expressRejectData = resp.data;
-            } else if (resp && resp.isHtmlRedirect) {
-              originCooldownUntil.set(origin, Date.now() + 45000);
-            } else if (resp && resp.error && resp.error !== 'HTML_REDIRECT') {
-              lastErrorSeen = resp.error;
-              originCooldownUntil.set(origin, Date.now() + 15000);
+              requestJson(feedUrl, 'GET', undefined, 2000).then((resp) => {
+                if (settled) return;
+                if (resp && resp.data && resp.data.authorized === true) {
+                  resp.data._rttHalfMs = resp.rttHalfMs || 0;
+                  if (!bestAuthPayload || resp.data.activeSignal) {
+                    bestAuthPayload = resp.data;
+                    bestOrigin = origin;
+                  }
+                  if (resp.data.activeSignal || !resolvedData) {
+                    settled = true;
+                    return resolveRace({ data: resp.data, origin, reject: null, err: '' });
+                  }
+                } else if (resp && resp.data && typeof resp.data.authorized === 'boolean') {
+                  bestReject = resp.data;
+                } else if (resp && resp.isHtmlRedirect) {
+                  originCooldownUntil.set(origin, Date.now() + 45000);
+                } else if (resp && resp.error && resp.error !== 'HTML_REDIRECT') {
+                  bestErr = resp.error;
+                  originCooldownUntil.set(origin, Date.now() + 15000);
+                }
+                pending -= 1;
+                if (pending <= 0 && !settled) {
+                  settled = true;
+                  resolveRace({ data: bestAuthPayload, origin: bestOrigin, reject: bestReject, err: bestErr });
+                }
+              });
+            });
+          });
+
+          if (raceResult.data) {
+            if (!resolvedData || raceResult.data.activeSignal) {
+              resolvedData = raceResult.data;
+              resolvedOrigin = raceResult.origin;
+            } else if (typeof raceResult.data.serverEpochMs === 'number') {
+              const rttComp = Math.min(400, Math.max(0, Number(raceResult.data._rttHalfMs) || 0));
+              serverOffsetMs = (raceResult.data.serverEpochMs + rttComp) - Date.now();
+              lastExpressClockSyncMs = Date.now();
             }
           }
+          if (raceResult.reject) expressRejectData = raceResult.reject;
+          if (raceResult.err) lastErrorSeen = raceResult.err;
         }
       }
 
@@ -1324,7 +1991,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
 
   renderHud();
   pollFeed();
-  setInterval(pollFeed, 2000);
+  setInterval(pollFeed, 1000);
   setInterval(() => {
     const activeEl = document.activeElement;
     const isTypingKey = showKeyPanel && activeEl && activeEl.id === 'zad-inp-key';
@@ -1337,7 +2004,6 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       lastFeed.authorized &&
       lastFeed.marketOpen &&
       !lastFeed.isLockedOutsideHours &&
-      !lastFeed.isWarmup &&
       !lastFeed.activeSignal
     );
     const radarCard = root.querySelector('#zad-radar-card');

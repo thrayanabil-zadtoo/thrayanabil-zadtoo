@@ -985,7 +985,7 @@ export default function QuotexRobotAdminPage({
     });
     setGeneratedScript(clientScript);
     setScriptMeta({
-      version: 'v5.5 (اتصال سحابي مباشر + رادار)',
+      version: 'v6.2 (دخول لحظي :00.00 بدون تأخير + تصفير يومي)',
       serverOrigin: targetOrigin,
       embeddedApiKey: targetKey || 'غير مضمّن'
     });
@@ -2573,13 +2573,13 @@ export default function QuotexRobotAdminPage({
                   <span>🟢 متصل مباشرة بقاعدة البيانات السحابية (fx.zadtoo.com + Firestore):</span>
                 </div>
                 <p className="text-[10.5px] text-slate-300 leading-relaxed">
-                  يتم التحقق من مفاتيح الأعضاء وبث الإشارات مباشرة عبر قاعدة البيانات السحابية (v5.5) بدون الحاجة لبقاء أي نافذة أخرى مفتوحة.
+                  يتم التحقق من مفاتيح الأعضاء وبث الإشارات مباشرة عبر قاعدة البيانات السحابية (v6.2) بدون الحاجة لبقاء أي نافذة أخرى مفتوحة.
                 </p>
               </div>
             ) : (
               <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-1.5 text-[11px] text-emerald-200">
                 <div className="font-bold flex items-center gap-1.5 text-emerald-300">
-                  <span>🟢 سيرفر الإشارات والروبوت نشط ومتصل مباشرة بقاعدة البيانات (الإصدار v5.5):</span>
+                  <span>🟢 سيرفر الإشارات والروبوت نشط ومتصل مباشرة بقاعدة البيانات (الإصدار v6.2):</span>
                 </div>
                 <ul className="list-disc list-inside space-y-1 text-slate-300">
                   <li><strong className="text-white">اتصال تلقائي مزدوج:</strong> يتصل الروبوت بالسيرفر المباشر أو السحابة الدائمة تلقائياً دون تعارض أو تعليق.</li>
@@ -2599,7 +2599,7 @@ export default function QuotexRobotAdminPage({
                     </span>
                     <div>
                       <h4 className="text-xs font-extrabold text-emerald-300 flex flex-wrap items-center gap-1.5">
-                        <span>نسخ وتثبيت كود الروبوت العائم للمشرف (v5.5 — اتصال مباشر)</span>
+                        <span>نسخ وتثبيت كود الروبوت العائم للمشرف (v6.2 — تنفيذ لحظي :00.00)</span>
                         <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 text-[9px] font-bold">
                           متاح للمشرف فقط 🔒
                         </span>
@@ -2725,7 +2725,7 @@ export default function QuotexRobotAdminPage({
                 </div>
 
                 <div className="p-2.5 rounded-lg bg-sky-950/40 border border-sky-500/35 text-[10px] text-sky-200 leading-relaxed">
-                  💡 <strong>ربط تلقائي ومبسط (v5.5):</strong> يتصل الروبوت تلقائياً بقاعدة البيانات السحابية المباشرة وبخادم الإشارات دون الحاجة لفتح تبويب إضافي في المتصفح.
+                  💡 <strong>ربط تلقائي ومبسط (v6.2):</strong> يتصل الروبوت تلقائياً بقاعدة البيانات السحابية المباشرة وبخادم الإشارات دون الحاجة لفتح تبويب إضافي في المتصفح.
                 </div>
 
                 <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/40 text-[10.5px] text-emerald-200 leading-relaxed">
@@ -2770,7 +2770,7 @@ export default function QuotexRobotAdminPage({
                     <span>
                       {copiedId === 'admin-robot-script'
                         ? '✅ تم نسخ الكود بنجاح!'
-                        : '📋 نسخ كود الروبوت v5.5'}
+                        : '📋 نسخ كود الروبوت v6.2'}
                     </span>
                   </button>
 

@@ -40,6 +40,7 @@ export const DEFAULT_VIP_CHAT_ID = '-1004323890544';
 
 interface LocalLocksStore {
   dailyNotices: Record<string, string>;
+  sentSignalResults?: Record<string, string>;
   vipMpbLock?: {
     lockedUntil: number;
     targetEntryTimestamp: number;
@@ -55,12 +56,13 @@ function readLocalLocksStore(): LocalLocksStore {
       if (raw && typeof raw === 'object') {
         return {
           dailyNotices: raw.dailyNotices && typeof raw.dailyNotices === 'object' ? raw.dailyNotices : {},
+          sentSignalResults: raw.sentSignalResults && typeof raw.sentSignalResults === 'object' ? raw.sentSignalResults : {},
           vipMpbLock: raw.vipMpbLock
         };
       }
     }
   } catch (_e) {}
-  return { dailyNotices: {} };
+  return { dailyNotices: {}, sentSignalResults: {} };
 }
 
 function writeLocalLocksStore(locks: LocalLocksStore): void {
@@ -74,6 +76,8 @@ interface AdminAuthStore {
   salt?: string;
   passwordHash?: string;
   sessionSecret?: string;
+  firebaseAdminEmail?: string;
+  firebaseRefreshToken?: string;
   updatedAt?: string;
 }
 
@@ -102,18 +106,515 @@ const ADMIN_EMAILS: string[] = (() => {
   return ['thrayanabil2026@gmail.com', 'thrayanabil@gmail.com'];
 })();
 
-const FIREBASE_WEB_API_KEY: string = (() => {
-  const fromEnv = (process.env.FIREBASE_WEB_API_KEY || '').trim();
-  if (fromEnv) return fromEnv;
+const FIREBASE_APP_CONFIG: { apiKey: string; projectId: string; databaseId: string } = (() => {
+  let apiKey = (process.env.FIREBASE_WEB_API_KEY || '').trim();
+  let projectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  let databaseId = (process.env.FIREBASE_DATABASE_ID || '').trim();
   try {
     const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
       const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-      if (cfg && typeof cfg.apiKey === 'string') return cfg.apiKey.trim();
+      if (!apiKey && cfg && typeof cfg.apiKey === 'string') apiKey = cfg.apiKey.trim();
+      if (!projectId && cfg && typeof cfg.projectId === 'string') projectId = cfg.projectId.trim();
+      if (!databaseId && cfg && typeof cfg.firestoreDatabaseId === 'string') {
+        databaseId = cfg.firestoreDatabaseId.trim();
+      }
     }
   } catch (_e) {}
-  return '';
+  return {
+    apiKey,
+    projectId: projectId || 'gen-lang-client-0312361187',
+    databaseId: databaseId || 'ai-studio-62ed8503-c2dd-48e0-82a9-957ea3f351dc'
+  };
 })();
+
+const FIREBASE_WEB_API_KEY: string = FIREBASE_APP_CONFIG.apiKey;
+const FIRESTORE_SERVER_REST_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_APP_CONFIG.projectId}/databases/${FIREBASE_APP_CONFIG.databaseId}/documents`;
+
+let serverFirebaseAuthState: {
+  idToken: string;
+  expMs: number;
+  refreshToken: string;
+  email: string;
+} = (() => {
+  const stored = readAdminAuthStore();
+  return {
+    idToken: '',
+    expMs: 0,
+    refreshToken: String(stored.firebaseRefreshToken || '').trim(),
+    email: String(stored.firebaseAdminEmail || '').trim().toLowerCase()
+  };
+})();
+
+function decodeJwtPayload(jwtToken: string): any {
+  try {
+    const parts = String(jwtToken || '').split('.');
+    if (parts.length !== 3) return null;
+    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch (_e) {
+    return null;
+  }
+}
+
+function saveServerFirebaseAdminTokens(opts: {
+  idToken?: string;
+  refreshToken?: string;
+  email?: string;
+}): void {
+  const cleanIdToken = String(opts.idToken || '').trim();
+  const cleanRefresh = String(opts.refreshToken || '').trim();
+  const cleanEmail = String(opts.email || '').trim().toLowerCase();
+
+  if (cleanIdToken) {
+    const claims = decodeJwtPayload(cleanIdToken);
+    const expSec = typeof claims?.exp === 'number' ? claims.exp : Math.floor(Date.now() / 1000) + 3500;
+    serverFirebaseAuthState.idToken = cleanIdToken;
+    serverFirebaseAuthState.expMs = expSec * 1000;
+  }
+  if (cleanEmail) {
+    serverFirebaseAuthState.email = cleanEmail;
+  }
+  if (cleanRefresh && cleanRefresh !== serverFirebaseAuthState.refreshToken) {
+    serverFirebaseAuthState.refreshToken = cleanRefresh;
+    const prev = readAdminAuthStore();
+    writeAdminAuthStore({
+      ...prev,
+      firebaseAdminEmail: cleanEmail || prev.firebaseAdminEmail,
+      firebaseRefreshToken: cleanRefresh,
+      updatedAt: new Date().toISOString()
+    });
+  }
+}
+
+async function verifyFirebaseIdTokenAsAdmin(idToken: string): Promise<{ ok: boolean; email: string }> {
+  if (!idToken || idToken.length < 40 || !FIREBASE_WEB_API_KEY) {
+    return { ok: false, email: '' };
+  }
+  try {
+    const verifyResp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken })
+      }
+    );
+    const verifyData: any = await verifyResp.json().catch(() => ({}));
+    const userObj = Array.isArray(verifyData?.users) ? verifyData.users[0] : null;
+    if (!verifyResp.ok || !userObj) return { ok: false, email: '' };
+
+    const jwtClaims = decodeJwtPayload(idToken);
+    const providerUsers: any[] = Array.isArray(userObj?.providerUserInfo) ? userObj.providerUserInfo : [];
+    const googleProvider = providerUsers.find((p: any) => p?.providerId === 'google.com' && p?.email);
+    const identityEmails: any[] = Array.isArray(jwtClaims?.firebase?.identities?.email)
+      ? jwtClaims.firebase.identities.email
+      : [];
+    const candidates = Array.from(
+      new Set(
+        [
+          userObj?.email,
+          jwtClaims?.email,
+          identityEmails[0],
+          googleProvider?.email,
+          providerUsers.find((p: any) => p?.email)?.email
+        ]
+          .map((e: any) => String(e || '').trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+
+    const email = candidates.find((e) => ADMIN_EMAILS.includes(e)) || '';
+    const emailVerified = Boolean(
+      userObj?.emailVerified ||
+        jwtClaims?.email_verified === true ||
+        (googleProvider && googleProvider.email)
+    );
+
+    if (!email || !emailVerified) return { ok: false, email: '' };
+    return { ok: true, email };
+  } catch (_e) {
+    return { ok: false, email: '' };
+  }
+}
+
+let serverFirebaseRefreshInFlight: Promise<string> | null = null;
+
+async function getServerAdminFirebaseIdToken(): Promise<string> {
+  if (
+    serverFirebaseAuthState.idToken &&
+    serverFirebaseAuthState.expMs - Date.now() > 120_000
+  ) {
+    return serverFirebaseAuthState.idToken;
+  }
+  if (!serverFirebaseAuthState.refreshToken || !FIREBASE_WEB_API_KEY) {
+    return '';
+  }
+  if (serverFirebaseRefreshInFlight) {
+    return serverFirebaseRefreshInFlight;
+  }
+
+  serverFirebaseRefreshInFlight = (async () => {
+    try {
+      const resp = await fetch(
+        `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: serverFirebaseAuthState.refreshToken
+          }).toString()
+        }
+      );
+      const data: any = await resp.json().catch(() => ({}));
+      const nextIdToken = String(data?.id_token || '').trim();
+      const nextRefresh = String(data?.refresh_token || serverFirebaseAuthState.refreshToken).trim();
+      if (resp.ok && nextIdToken) {
+        saveServerFirebaseAdminTokens({
+          idToken: nextIdToken,
+          refreshToken: nextRefresh,
+          email: serverFirebaseAuthState.email
+        });
+        return nextIdToken;
+      }
+      return '';
+    } catch (_e) {
+      return '';
+    } finally {
+      serverFirebaseRefreshInFlight = null;
+    }
+  })();
+
+  return serverFirebaseRefreshInFlight;
+}
+
+function toFirestoreRestValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' };
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map(toFirestoreRestValue) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toFirestoreRestValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function decodeFirestoreRestValue(val: any): any {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('timestampValue' in val) return String(val.timestampValue);
+  if ('arrayValue' in val) {
+    const arr = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return arr.map(decodeFirestoreRestValue);
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreRestValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeFirestoreRestFields(fields: Record<string, any> | undefined): Record<string, any> | null {
+  if (!fields || typeof fields !== 'object') return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreRestValue(v);
+  }
+  return out;
+}
+
+const SERVER_INSTANCE_ID = crypto.randomUUID().slice(0, 8);
+const MAIN_STATE_DOC_ID = 'zad_main_state_v1';
+const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
+let lastPublicFeedProbeAtMs = 0;
+let cachedPublicFeedProbe: { updatedAtMs: number; dailyNoticeLocks: Record<string, string> } = {
+  updatedAtMs: 0,
+  dailyNoticeLocks: {}
+};
+
+async function readPublicRobotFeedHeartbeat(force = false): Promise<{ updatedAtMs: number; dailyNoticeLocks: Record<string, string> }> {
+  if (!force && Date.now() - lastPublicFeedProbeAtMs < 15_000) {
+    return cachedPublicFeedProbe;
+  }
+  lastPublicFeedProbeAtMs = Date.now();
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_feed/live`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!resp.ok) return cachedPublicFeedProbe;
+    const docData: any = await resp.json().catch(() => null);
+    const updatedAtStr = String(docData?.fields?.updatedAt?.stringValue || '');
+    const updatedAtMs = updatedAtStr ? new Date(updatedAtStr).getTime() : 0;
+    let dailyNoticeLocks: Record<string, string> = {};
+    const payloadStr = String(docData?.fields?.payload?.stringValue || '');
+    if (payloadStr) {
+      try {
+        const parsed = JSON.parse(payloadStr);
+        if (parsed?.dailyNoticeLocks && typeof parsed.dailyNoticeLocks === 'object') {
+          dailyNoticeLocks = parsed.dailyNoticeLocks;
+        }
+      } catch (_e) {}
+    }
+    cachedPublicFeedProbe = {
+      updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+      dailyNoticeLocks
+    };
+  } catch (_e) {}
+  return cachedPublicFeedProbe;
+}
+
+/**
+ * If this container has no Admin Firebase refresh token (e.g., secondary preview/cloud container),
+ * check whether an authenticated primary server recently updated `robot_feed/live`.
+ * If so, yield Telegram/signal broadcasting so two containers never conflict.
+ */
+async function isSecondaryContainerYieldingToPrimary(): Promise<boolean> {
+  if (serverFirebaseAuthState.refreshToken && FIREBASE_WEB_API_KEY) {
+    return false;
+  }
+  const hb = await readPublicRobotFeedHeartbeat(false);
+  return hb.updatedAtMs > 0 && Date.now() - hb.updatedAtMs < 180_000;
+}
+
+interface CloudLocksPayload {
+  dailyNotices: Record<string, string>;
+  signalMinuteLocks: Record<string, { targetEntryTimestamp: number; asset: string; instanceId: string; lockedAt: string }>;
+  sentSignalResults?: Record<string, string>;
+}
+
+async function readCloudLocksDoc(idToken: string): Promise<{
+  exists: boolean;
+  updateTime: string;
+  data: CloudLocksPayload;
+} | null> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TELEGRAM_LOCKS_DOC_ID}`, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    if (resp.status === 404) {
+      return { exists: false, updateTime: '', data: { dailyNotices: {}, signalMinuteLocks: {}, sentSignalResults: {} } };
+    }
+    if (!resp.ok) return null;
+    const docJson: any = await resp.json().catch(() => null);
+    const updateTime = String(docJson?.updateTime || '');
+    const payloadStr = String(docJson?.fields?.payload?.stringValue || '');
+    let parsed: any = {};
+    if (payloadStr) {
+      try {
+        parsed = JSON.parse(payloadStr);
+      } catch (_e) {}
+    }
+    return {
+      exists: true,
+      updateTime,
+      data: {
+        dailyNotices: parsed?.dailyNotices && typeof parsed.dailyNotices === 'object' ? parsed.dailyNotices : {},
+        signalMinuteLocks: parsed?.signalMinuteLocks && typeof parsed.signalMinuteLocks === 'object' ? parsed.signalMinuteLocks : {},
+        sentSignalResults: parsed?.sentSignalResults && typeof parsed.sentSignalResults === 'object' ? parsed.sentSignalResults : {}
+      }
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function writeCloudLocksDocCas(
+  idToken: string,
+  exists: boolean,
+  updateTime: string,
+  data: CloudLocksPayload
+): Promise<'OK' | 'CONFLICT' | 'ERROR'> {
+  try {
+    // Prune stale dailyNotices older than 7 days & signal locks older than 2 hours to keep document tiny
+    const cutoffSignalMs = Date.now() - 2 * 3600 * 1000;
+    const prunedSignalLocks: CloudLocksPayload['signalMinuteLocks'] = {};
+    for (const [k, v] of Object.entries(data.signalMinuteLocks || {})) {
+      if (v && new Date(v.lockedAt || 0).getTime() > cutoffSignalMs) {
+        prunedSignalLocks[k] = v;
+      }
+    }
+    const noticeEntries = Object.entries(data.dailyNotices || {}).slice(-30);
+    const resultEntries = Object.entries(data.sentSignalResults || {}).slice(-50);
+    const cleanPayload: CloudLocksPayload = {
+      dailyNotices: Object.fromEntries(noticeEntries),
+      signalMinuteLocks: prunedSignalLocks,
+      sentSignalResults: Object.fromEntries(resultEntries)
+    };
+
+    const nowIso = new Date().toISOString();
+    const fields = {
+      updatedAt: toFirestoreRestValue(nowIso),
+      payload: toFirestoreRestValue(JSON.stringify(cleanPayload))
+    };
+    const qs = exists && updateTime
+      ? `?currentDocument.updateTime=${encodeURIComponent(updateTime)}`
+      : `?currentDocument.exists=false`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TELEGRAM_LOCKS_DOC_ID}${qs}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({ fields }),
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    if (resp.ok) return 'OK';
+    if (resp.status === 400 || resp.status === 409 || resp.status === 412) return 'CONFLICT';
+    return 'ERROR';
+  } catch (_e) {
+    return 'ERROR';
+  }
+}
+
+async function claimFirestoreDistributedSignalLock(targetEntryTimestamp: number, asset: string): Promise<boolean> {
+  if (await isSecondaryContainerYieldingToPrimary()) {
+    return false;
+  }
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (!idToken) return true; // Local lock already enforced above; only authenticated primary reaches here
+
+  const docSnap = await readCloudLocksDoc(idToken);
+  if (!docSnap) return true;
+  const minuteKey = String(targetEntryTimestamp);
+  if (docSnap.data.signalMinuteLocks[minuteKey]) {
+    return false;
+  }
+  // Also enforce global 150s cooldown across all containers
+  for (const entry of Object.values(docSnap.data.signalMinuteLocks)) {
+    const lockedMs = entry?.lockedAt ? new Date(entry.lockedAt).getTime() : 0;
+    if (lockedMs > 0 && Date.now() - lockedMs < 150_000) {
+      return false;
+    }
+  }
+  docSnap.data.signalMinuteLocks[minuteKey] = {
+    targetEntryTimestamp,
+    asset,
+    instanceId: SERVER_INSTANCE_ID,
+    lockedAt: new Date().toISOString()
+  };
+  const writeRes = await writeCloudLocksDocCas(idToken, docSnap.exists, docSnap.updateTime, docSnap.data);
+  return writeRes !== 'CONFLICT';
+}
+
+async function claimDistributedSignalResultLock(signalId: string): Promise<boolean> {
+  if (!signalId) return false;
+  const locks = readLocalLocksStore();
+  if (!locks.sentSignalResults) locks.sentSignalResults = {};
+  if (locks.sentSignalResults[signalId]) {
+    return false;
+  }
+  if (await isSecondaryContainerYieldingToPrimary()) {
+    return false;
+  }
+  const nowIso = new Date().toISOString();
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (idToken) {
+    const cloudDoc = await readCloudLocksDoc(idToken);
+    if (cloudDoc) {
+      if (!cloudDoc.data.sentSignalResults) cloudDoc.data.sentSignalResults = {};
+      if (cloudDoc.data.sentSignalResults[signalId]) {
+        locks.sentSignalResults[signalId] = cloudDoc.data.sentSignalResults[signalId];
+        writeLocalLocksStore(locks);
+        return false;
+      }
+      cloudDoc.data.sentSignalResults[signalId] = `${nowIso}|${SERVER_INSTANCE_ID}`;
+      const casRes = await writeCloudLocksDocCas(idToken, cloudDoc.exists, cloudDoc.updateTime, cloudDoc.data);
+      if (casRes === 'CONFLICT') {
+        return false;
+      }
+    }
+  }
+  const recentKeys = Object.entries(locks.sentSignalResults).slice(-50);
+  locks.sentSignalResults = Object.fromEntries(recentKeys);
+  locks.sentSignalResults[signalId] = `${nowIso}|${SERVER_INSTANCE_ID}`;
+  writeLocalLocksStore(locks);
+  return true;
+}
+
+const firestoreLicenseCache = new Map<string, { ts: number; member: VipSubscriber | null }>();
+
+async function lookupRobotLicenseInFirestore(cleanKeyUpper: string): Promise<VipSubscriber | null> {
+  if (!cleanKeyUpper || !FIREBASE_WEB_API_KEY) return null;
+  const cached = firestoreLicenseCache.get(cleanKeyUpper);
+  if (cached && Date.now() - cached.ts < 8000) {
+    return cached.member;
+  }
+  try {
+    const hash = crypto.createHash('sha256').update(cleanKeyUpper, 'utf8').digest('hex');
+    const url = `${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${hash}?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      firestoreLicenseCache.set(cleanKeyUpper, { ts: Date.now(), member: null });
+      return null;
+    }
+    const json: any = await resp.json().catch(() => null);
+    const docData = decodeFirestoreRestFields(json?.fields);
+    if (!docData) {
+      firestoreLicenseCache.set(cleanKeyUpper, { ts: Date.now(), member: null });
+      return null;
+    }
+    const syntheticMember: VipSubscriber = {
+      id: `cloud-${hash.slice(0, 12)}`,
+      name: String(docData.memberLabel || 'عضو ZAD FX').trim(),
+      telegramUsername: '',
+      country: 'مصر 🇪🇬',
+      email: '',
+      phone: '',
+      broker: 'Quotex (كوتيكس)',
+      brokerAccountId: cleanKeyUpper,
+      subscriptionType: 'paid_plan',
+      planDuration: '1_month',
+      amountPaid: 0,
+      paymentMethod: 'Cloud License',
+      status: (docData.status === 'PENDING' || docData.status === 'BANNED' ? docData.status : 'ACTIVE'),
+      activationLink: '',
+      expiryDate: String(docData.expiryDate || '').trim(),
+      robotApiKey: cleanKeyUpper,
+      robotExpiryDate: String(docData.expiryDate || '').trim(),
+      robotEnabled: docData.active !== false,
+      robotDefaultMode: docData.defaultMode === 'MANUAL' ? 'MANUAL' : 'AUTO',
+      robotTradeStake: Number(docData.tradeStake) || 5,
+      robotWins: 0,
+      robotLosses: 0,
+      messages: [],
+      createdAt: String(docData.updatedAt || new Date().toISOString())
+    };
+    firestoreLicenseCache.set(cleanKeyUpper, { ts: Date.now(), member: syntheticMember });
+    return syntheticMember;
+  } catch (_e) {
+    return null;
+  }
+}
 
 const ADMIN_SESSION_SECRET: string = (() => {
   const fromEnv = (process.env.ADMIN_SESSION_SECRET || '').trim();
@@ -1895,9 +2396,28 @@ function applyParsedState(parsed: Partial<PersistedState>) {
     lastDispatchedEpochMinute = parsed.lastDispatchedEpochMinute;
   }
   if (parsed.liveBroadcastSession) {
+    const todayGuard = getCurrentEgyptDateString(new Date());
+    const preserveLiveDate = (inMem?: string, fromDisk?: string) =>
+      inMem === todayGuard ? todayGuard : fromDisk || inMem || '';
     liveBroadcastSession = {
       ...liveBroadcastSession,
       ...parsed.liveBroadcastSession,
+      initialNoticeSentDate: preserveLiveDate(
+        liveBroadcastSession.initialNoticeSentDate,
+        parsed.liveBroadcastSession.initialNoticeSentDate
+      ),
+      celebrationSentDate: preserveLiveDate(
+        liveBroadcastSession.celebrationSentDate,
+        parsed.liveBroadcastSession.celebrationSentDate
+      ),
+      badMarketNoticeSentDate: preserveLiveDate(
+        liveBroadcastSession.badMarketNoticeSentDate,
+        parsed.liveBroadcastSession.badMarketNoticeSentDate
+      ),
+      closingReportSentDate: preserveLiveDate(
+        liveBroadcastSession.closingReportSentDate,
+        parsed.liveBroadcastSession.closingReportSentDate
+      ),
       startHourEgypt: 16,
       sessionDurationMinutes: Math.max(210, Number(parsed.liveBroadcastSession.sessionDurationMinutes || 210))
     };
@@ -2064,7 +2584,22 @@ function applyParsedState(parsed: Partial<PersistedState>) {
       vipLossImageUrl: parsed.autopilot.vipLossImageUrl !== undefined ? parsed.autopilot.vipLossImageUrl : (autoPilot.vipLossImageUrl || ''),
       freeStartHourEgypt: 10,
       freeEndHourEgypt: 13,
-      morningGreetingSentDate: parsed.autopilot.morningGreetingSentDate || autoPilot.morningGreetingSentDate || '',
+      morningGreetingSentDate:
+        autoPilot.morningGreetingSentDate === getCurrentEgyptDateString(new Date())
+          ? autoPilot.morningGreetingSentDate
+          : parsed.autopilot.morningGreetingSentDate || autoPilot.morningGreetingSentDate || '',
+      freeBot12ReportSentDate:
+        autoPilot.freeBot12ReportSentDate === getCurrentEgyptDateString(new Date())
+          ? autoPilot.freeBot12ReportSentDate
+          : parsed.autopilot.freeBot12ReportSentDate || autoPilot.freeBot12ReportSentDate || '',
+      vipMorningReportSentDate:
+        autoPilot.vipMorningReportSentDate === getCurrentEgyptDateString(new Date())
+          ? autoPilot.vipMorningReportSentDate
+          : parsed.autopilot.vipMorningReportSentDate || autoPilot.vipMorningReportSentDate || '',
+      vipClosingReportSentDate:
+        autoPilot.vipClosingReportSentDate === getCurrentEgyptDateString(new Date())
+          ? autoPilot.vipClosingReportSentDate
+          : parsed.autopilot.vipClosingReportSentDate || autoPilot.vipClosingReportSentDate || '',
       oneGaleEnabled:
         typeof parsed.autopilot.oneGaleEnabled === 'boolean'
           ? parsed.autopilot.oneGaleEnabled
@@ -2159,8 +2694,37 @@ function applyParsedState(parsed: Partial<PersistedState>) {
   }
 }
 
-async function loadStateFromCloudAndDisk() {
-  // Load persistent state from local disk (`autopilot-state.json`) so tokens, bank details, and members are never lost
+let lastCloudStateLoadAtMs = 0;
+let hasCloudStateHydrated = false;
+
+function mergeSignalLists(localList: SignalItem[], cloudList: SignalItem[]): SignalItem[] {
+  const byId = new Map<string, SignalItem>();
+  for (const s of [...localList, ...cloudList]) {
+    if (!s || !s.id) continue;
+    const prev = byId.get(s.id);
+    if (!prev) {
+      byId.set(s.id, s);
+      continue;
+    }
+    const prevResolved = prev.status !== 'PENDING' || Boolean(prev.resultSent);
+    const nextResolved = s.status !== 'PENDING' || Boolean(s.resultSent);
+    byId.set(s.id, {
+      ...(nextResolved && !prevResolved ? prev : s),
+      ...(nextResolved && !prevResolved ? s : prev),
+      telegramMessageId: prev.telegramMessageId || s.telegramMessageId,
+      telegramReplyMessageId: prev.telegramReplyMessageId || s.telegramReplyMessageId,
+      vipTelegramMessageId: prev.vipTelegramMessageId || s.vipTelegramMessageId,
+      vipTelegramReplyMessageId: prev.vipTelegramReplyMessageId || s.vipTelegramReplyMessageId,
+      resultSent: Boolean(prev.resultSent || s.resultSent)
+    });
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+    .slice(0, 80);
+}
+
+async function loadStateFromCloudAndDisk(forceCloud = false) {
+  // 1. Load persistent state from local disk (`autopilot-state.json`) so tokens, bank details, and members are never lost
   try {
     if (fs.existsSync(STATE_FILE)) {
       const raw = fs.readFileSync(STATE_FILE, 'utf-8');
@@ -2170,6 +2734,53 @@ async function loadStateFromCloudAndDisk() {
   } catch (e) {
     console.error('Error loading local state:', e);
   }
+
+  // 2. Reconcile with Firestore `system_state/zad_main_state_v1` so restarted or peer containers never hold stale signals/report flags
+  if (forceCloud || !hasCloudStateHydrated || Date.now() - lastCloudStateLoadAtMs > 12_000) {
+    try {
+      const idToken = await getServerAdminFirebaseIdToken();
+      if (idToken) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${MAIN_STATE_DOC_ID}`, {
+          headers: { Authorization: `Bearer ${idToken}` },
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        if (resp.status === 404) {
+          lastCloudStateLoadAtMs = Date.now();
+          hasCloudStateHydrated = true;
+        } else if (resp.ok) {
+          lastCloudStateLoadAtMs = Date.now();
+          hasCloudStateHydrated = true;
+          const docJson: any = await resp.json().catch(() => null);
+          const payloadStr = String(docJson?.fields?.payload?.stringValue || '');
+          if (payloadStr) {
+            const cloudParsed = JSON.parse(payloadStr) as Partial<PersistedState>;
+            const localSignalsSnapshot = [...signalsStore];
+            const cloudIsNewer = Boolean(cloudParsed.stateUpdatedAt && cloudParsed.stateUpdatedAt > currentStateUpdatedAt);
+            const cloudHasMoreSignals = Array.isArray(cloudParsed.signals) && cloudParsed.signals.length > localSignalsSnapshot.length;
+            if (cloudIsNewer || cloudHasMoreSignals || !isCloudStateLoaded) {
+              const savedFreeToken = autoPilot.botToken;
+              const savedVipToken = autoPilot.vipBotToken;
+              applyParsedState(cloudParsed);
+              if (savedFreeToken && !autoPilot.botToken) autoPilot.botToken = savedFreeToken;
+              if (savedVipToken && !autoPilot.vipBotToken) autoPilot.vipBotToken = savedVipToken;
+              signalsStore = mergeSignalLists(localSignalsSnapshot, signalsStore);
+              syncSignalsIntoDailyStats(signalsStore, false);
+            } else if (Array.isArray(cloudParsed.signals) && cloudParsed.signals.length > 0) {
+              signalsStore = mergeSignalLists(localSignalsSnapshot, cloudParsed.signals);
+            }
+          }
+        } else if (resp.status === 401) {
+          serverFirebaseAuthState.expMs = 0;
+        }
+      }
+    } catch (_e) {
+      // Do not mark hasCloudStateHydrated on transient failure so next poll retries cleanly without overwriting cloud
+    }
+  }
+
   isCloudStateLoaded = true;
 }
 
@@ -2184,48 +2795,110 @@ function getLiveRobotActiveSignal(_overrideMode?: RobotStrategyEngineMode): Sign
   // Strict Market Guard: Never return any active signal if global Forex market is closed
   if (!isGlobalForexMarketOpen()) return null;
 
-  // Strategy locked strictly to latest unified MPB engine (VIP_WITH_MPB)
-  const candidate = signalsStore.find(s =>
-    s.status === 'PENDING' &&
+  const isEligibleAsset = (s: SignalItem) =>
+    Boolean(s) &&
     s.asset !== 'USD/JPY' &&
     !s.asset.includes('USDJPY') &&
-    (Boolean(s.instantExecution5s) || s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || s.isLiveBroadcast)
-  ) || null;
-
-  if (!candidate || candidate.asset === 'USD/JPY' || candidate.asset.includes('USDJPY')) return null;
+    (Boolean(s.instantExecution5s) || s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || s.isLiveBroadcast);
 
   const nowEpoch = Math.floor(Date.now() / 1000);
-  const sigAgeSec = candidate.createdAt
-    ? Math.floor((Date.now() - new Date(candidate.createdAt).getTime()) / 1000)
-    : 999;
 
-  const targetSec = candidate.targetEntryTimestamp || (nowEpoch - sigAgeSec + 45);
-  const diffUntilEntry = targetSec - nowEpoch;
+  // 1. Check active PENDING signal first
+  const pendingCandidate = signalsStore.find(s => s.status === 'PENDING' && isEligibleAsset(s)) || null;
+  if (pendingCandidate) {
+    const sigAgeSec = pendingCandidate.createdAt
+      ? Math.floor((Date.now() - new Date(pendingCandidate.createdAt).getTime()) / 1000)
+      : 999;
+    const targetSec = pendingCandidate.targetEntryTimestamp || (nowEpoch - sigAgeSec + 45);
+    const diffUntilEntry = targetSec - nowEpoch;
 
-  // Auto-resolve stale PENDING signals older than 2.5 minutes so they don't linger
-  if (candidate.status === 'PENDING' && (sigAgeSec > 140 || diffUntilEntry < -85)) {
-    candidate.status = 'WIN';
-    candidate.resultSent = true;
-  }
-
-  // If signal is PENDING:
-  if (candidate.status === 'PENDING') {
-    if (diffUntilEntry >= -65 && diffUntilEntry <= 180 && sigAgeSec <= 180) {
-      return candidate;
+    // Auto-resolve stale PENDING signals older than 2.5 minutes so they don't linger
+    if (sigAgeSec > 140 || diffUntilEntry < -85) {
+      pendingCandidate.status = 'WIN';
+      pendingCandidate.resultSent = true;
+    } else if (diffUntilEntry >= -65 && diffUntilEntry <= 180 && sigAgeSec <= 180) {
+      return pendingCandidate;
     }
-    return null;
   }
 
-  // If completed (WIN / LOSS / DRAW): display for 15 seconds after candle close so user sees the outcome banner
-  const secondsSinceCandleClose = nowEpoch - (targetSec + 60);
-  if (secondsSinceCandleClose >= 0 && secondsSinceCandleClose <= 15) {
-    return candidate;
+  // 2. Otherwise check recently completed signal (WIN / LOSS / WIN_GALE1) within 15s after candle close
+  for (const s of signalsStore.slice(0, 5)) {
+    if (!isEligibleAsset(s) || s.status === 'PENDING' || s.status === 'DRAW') continue;
+    const targetSec = s.targetEntryTimestamp || (s.createdAt ? Math.floor(new Date(s.createdAt).getTime() / 1000) : 0);
+    if (!targetSec) continue;
+    const secondsSinceCandleClose = nowEpoch - (targetSec + 60);
+    if (secondsSinceCandleClose >= 0 && secondsSinceCandleClose <= 15) {
+      return s;
+    }
   }
 
   return null;
 }
 
-async function saveState(): Promise<boolean> {
+let lastCloudStateSaveAtMs = 0;
+let cloudStateSaveInFlight: Promise<void> | null = null;
+
+async function syncStateToFirestoreCloud(state: PersistedState, force = false): Promise<void> {
+  if (!hasCloudStateHydrated && !force) return;
+  if (!force && Date.now() - lastCloudStateSaveAtMs < 3500) return;
+  if (cloudStateSaveInFlight) return cloudStateSaveInFlight;
+
+  cloudStateSaveInFlight = (async () => {
+    try {
+      if (!hasCloudStateHydrated) {
+        await loadStateFromCloudAndDisk(true);
+        if (!hasCloudStateHydrated) return;
+      }
+      const idToken = await getServerAdminFirebaseIdToken();
+      if (!idToken) return;
+
+      // Never upload raw bot tokens to Firestore
+      const sanitizedState: PersistedState = {
+        ...state,
+        autopilot: {
+          ...state.autopilot,
+          botToken: '',
+          vipBotToken: ''
+        },
+        quickNotes: []
+      };
+      const payloadStr = JSON.stringify(sanitizedState);
+      if (payloadStr.length > 490_000) return;
+
+      const nowIso = state.stateUpdatedAt || new Date().toISOString();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3500);
+      const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${MAIN_STATE_DOC_ID}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          fields: {
+            updatedAt: toFirestoreRestValue(nowIso),
+            payload: toFirestoreRestValue(payloadStr)
+          }
+        }),
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+      if (resp.ok) {
+        lastCloudStateSaveAtMs = Date.now();
+      } else if (resp.status === 401) {
+        serverFirebaseAuthState.expMs = 0;
+      }
+    } catch (_e) {
+      // Best-effort cloud sync
+    } finally {
+      cloudStateSaveInFlight = null;
+    }
+  })();
+
+  return cloudStateSaveInFlight;
+}
+
+async function saveState(opts?: { forceCloud?: boolean; skipCloud?: boolean }): Promise<boolean> {
   try {
     syncSignalsIntoDailyStats(signalsStore, true);
     const sortedDailyStats = Object.values(dailyStatsStore)
@@ -2258,6 +2931,13 @@ async function saveState(): Promise<boolean> {
       lastOnboardingBotUpdateId
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    if (!opts?.skipCloud) {
+      if (opts?.forceCloud) {
+        await syncStateToFirestoreCloud(state, true);
+      } else {
+        syncStateToFirestoreCloud(state, false).catch(() => {});
+      }
+    }
     return true;
   } catch (err) {
     console.error('[saveState] Failed writing autopilot-state.json:', err);
@@ -2265,13 +2945,105 @@ async function saveState(): Promise<boolean> {
   }
 }
 
-async function publishRobotLiveFeedDoc(_customIso?: string): Promise<void> {
-  // Robot live feed is served directly by /api/quotex-robot/feed; server does not write unauthenticated to Firestore.
+let lastFirestoreFeedPushAtMs = 0;
+let lastFirestoreFeedSigKey = '';
+
+async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
+  try {
+    const idToken = await getServerAdminFirebaseIdToken();
+    if (!idToken) return;
+
+    const workingStatus = getRobotWorkingStatusForMode('VIP_WITH_MPB');
+    const warmup = getWarmupStatus();
+    const isMarketOpen = isGlobalForexMarketOpen();
+    const liveSig = (isMarketOpen && workingStatus.isActive && !warmup.isWarmup)
+      ? getLiveRobotActiveSignal('VIP_WITH_MPB')
+      : null;
+
+    const normalizedStatus = liveSig
+      ? (liveSig.status === 'WIN'
+          ? 'WIN'
+          : liveSig.status === 'WIN_GALE1' || liveSig.status === 'LOSS'
+          ? 'LOSS'
+          : liveSig.status)
+      : '';
+
+    const sanitizedSignal = liveSig
+      ? {
+          id: String(liveSig.id || ''),
+          asset: String(liveSig.asset || ''),
+          direction: String(liveSig.direction || ''),
+          status: normalizedStatus,
+          timeframe: 'M1',
+          entryTime: String(liveSig.entryTime || ''),
+          entryMinute: String(liveSig.entryMinute || ''),
+          targetEntryTimestamp: Number(liveSig.targetEntryTimestamp || 0),
+          livePrice: String(liveSig.livePrice || ''),
+          createdAt: String(liveSig.createdAt || '')
+        }
+      : null;
+
+    const updatedAt = customIso || new Date().toISOString();
+    const tradingHoursMessage = workingStatus.isLocked
+      ? workingStatus.lockReason
+      : warmup.isWarmup
+      ? (warmup.reason || `جاري مسح سيولة السوق والإحماء (${warmup.minutesRemaining} دقيقة متبقية)...`)
+      : `ساعات التداول نشطة (${workingStatus.workingHoursText})`;
+
+    const payloadObj = {
+      updatedAt,
+      marketOpen: isMarketOpen,
+      isTradingHours: workingStatus.isActive,
+      isLockedOutsideHours: workingStatus.isLocked,
+      lockReason: workingStatus.lockReason || '',
+      workingHoursText: workingStatus.workingHoursText,
+      nextSessionText: workingStatus.nextSessionText || '',
+      isWarmup: warmup.isWarmup,
+      warmupMinutesRemaining: warmup.minutesRemaining,
+      warmupReason: warmup.reason || '',
+      tradingHoursMessage,
+      dailyNoticeLocks: readLocalLocksStore().dailyNotices,
+      activeSignal: sanitizedSignal
+    };
+    const payloadStr = JSON.stringify(payloadObj);
+
+    const fields: Record<string, any> = {
+      updatedAt: toFirestoreRestValue(updatedAt),
+      signal: toFirestoreRestValue(sanitizedSignal),
+      ...(payloadStr.length <= 490000 ? { payload: toFirestoreRestValue(payloadStr) } : {})
+    };
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_feed/live`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({ fields }),
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    if (resp.ok) {
+      lastFirestoreFeedPushAtMs = Date.now();
+      lastFirestoreFeedSigKey = `${sanitizedSignal?.id || 'NONE'}:${normalizedStatus}:${workingStatus.isActive}:${warmup.isWarmup}`;
+    } else {
+      const errTxt = await resp.text().catch(() => '');
+      console.warn(`[publishRobotLiveFeedDoc] Firestore PATCH ${resp.status}:`, errTxt.slice(0, 220));
+      if (resp.status === 401) {
+        serverFirebaseAuthState.expMs = 0;
+      }
+    }
+  } catch (_e) {
+    // Best-effort real-time cloud push
+  }
 }
 
-loadStateFromCloudAndDisk().then(async () => {
+loadStateFromCloudAndDisk(true).then(async () => {
   await cleanupAndAutoUpdateForexNews({ forceRemote: true }).catch(() => {});
-  await saveState();
+  await saveState({ skipCloud: !hasCloudStateHydrated });
+  publishRobotLiveFeedDoc().catch(() => {});
 });
 
 /**
@@ -5929,12 +6701,19 @@ async function updateTelegramSignalResult(
   status: 'WIN' | 'WIN_GALE1' | 'LOSS' | 'DRAW',
   exitPriceStr?: string
 ): Promise<boolean> {
+  if (signal.resultSent && (signal.telegramReplyMessageId || signal.vipTelegramReplyMessageId)) {
+    return false;
+  }
   if (activeResultSendingLocks.has(signal.id)) {
     return false;
   }
   activeResultSendingLocks.add(signal.id);
 
   try {
+    const claimedResultLock = await claimDistributedSignalResultLock(signal.id);
+    if (!claimedResultLock) {
+      return false;
+    }
     // Resolve custom icons & uploaded images for Bot 1 (Free Channel)
     const freeResultMsg =
       status === 'WIN'
@@ -6637,6 +7416,16 @@ async function dispatchVipMomentumPauseSignal(
       };
     }
   }
+  if (isAuto) {
+    const cloudSignalLockClaimed = await claimFirestoreDistributedSignalLock(targetEntryTimestamp, candidate.pair);
+    if (!cloudSignalLockClaimed) {
+      return {
+        ok: false,
+        error: 'تم إرسال إشارة لهذه الدقيقة عبر الخادم الرئيسي مسبقاً (منع التعارض)'
+      };
+    }
+  }
+
   locks.vipMpbLock = {
     lockedUntil: Date.now() + 180_000,
     targetEntryTimestamp,
@@ -6873,6 +7662,7 @@ async function dispatchVipMomentumPauseSignal(
     const finalStatus: 'WIN' | 'LOSS' | 'DRAW' = outcome;
     target.status = finalStatus;
     target.resultSent = true;
+    publishRobotLiveFeedDoc().catch(() => {});
     await updateTelegramSignalResult(freeToken, freeChat, target, finalStatus);
     target.formattedMessage = appendResultToSignalMessage(target.formattedMessage, finalStatus);
     await saveState();
@@ -6906,17 +7696,11 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
 
   try {
     if (!isGlobalForexMarketOpen()) return;
+    if (await isSecondaryContainerYieldingToPrimary()) return;
     const cairoMins = getCairoMinutesOfDay();
 
-    // At 10:30 AM Cairo Time, dispatch morning greeting & readiness notice (Free + VIP)
-    if (isCairoInMorningSession()) {
-      await checkAndSendMorningOpeningGreeting();
-    }
-
-    // At 04:30 PM Cairo Time, dispatch evening live broadcast welcome notice (VIP)
-    if (isCairoInEveningSession()) {
-      await checkAndSendEveningOpeningGreeting();
-    }
+    // Morning and evening opening greetings are dispatched by the single 25s autopilot loop
+    // (checkFocusedGlobalMarketAutoPilot) to avoid concurrent 1s-loop firing races.
 
     // Unified High-Liquidity Session Hours:
     // 1) Morning Public Channel: 10:30 AM to 01:00 PM (with 8-min readiness scan 10:30-10:38), last entry 12:57
@@ -6995,8 +7779,8 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     const now = new Date();
     const sec = now.getSeconds();
 
-    // Pre-warm Yahoo HTTP connections and market cache at :41-:44 so dispatch at :48-:53 executes cleanly before :56
-    if (sec >= 41 && sec <= 44) {
+    // Pre-warm Yahoo HTTP connections and market cache at :39-:43 so dispatch at :45-:52 executes cleanly well before :00.00
+    if (sec >= 39 && sec <= 43) {
       if (Date.now() - lastPreWarmScanAtMs > 18_000) {
         lastPreWarmScanAtMs = Date.now();
         if (!isCloudStateLoaded) {
@@ -7007,15 +7791,15 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       return;
     }
 
-    // Strict Synchronized Pre-Open Window (:48 to :53 seconds):
-    // Gives Yahoo scan enough room to finish by :50-:55 so BOTH Telegram and Floating Robot receive the signal BEFORE :00.00!
-    if (sec < 48 || sec > 53) return;
+    // Synchronized Pre-Open Window (:45 to :52 seconds):
+    // Gives Yahoo scan enough room to finish by :47-:54 so Telegram, Firestore, AND Floating Robot receive the signal 6-13s BEFORE :00.00!
+    if (sec < 45 || sec > 52) return;
 
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
     const secAfterLoad = new Date().getSeconds();
-    if (secAfterLoad < 48 || secAfterLoad > 55) return;
+    if (secAfterLoad < 45 || secAfterLoad > 54) return;
 
     // Prevent duplicate firing in the exact same minute
     const currentMinuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}:${now.getUTCMinutes()}`;
@@ -7238,14 +8022,28 @@ async function handleVipBotTradeOutcome(sig: SignalItem, status: 'WIN' | 'WIN_GA
  * - In case of win: congratulations! In case of loss/modest: comforting message and reassurance.
  */
 let lastLiveClosingReportAttemptMs = 0;
+let isSendingEveningClosingReport = false;
 
 /**
- * Atomic Cloud Firestore notice lock so ais-dev and published ais-pre never send duplicate
- * morning greetings, evening intros, or closing reports to Telegram.
- * Uses { updatedAt, payload } schema required by firestore.rules isValidAppState().
+ * Distributed persistent notice lock across local disk (`telegram-locks.json`) AND Firestore
+ * (`system_state/telegram_daily_locks_v1` with atomic CAS `currentDocument.updateTime`)
+ * so greetings and closing reports are NEVER sent more than once per day across containers/restarts.
  */
 async function readTelegramDailyNoticeMap(): Promise<Record<string, string>> {
-  return readLocalLocksStore().dailyNotices;
+  const localMap = { ...readLocalLocksStore().dailyNotices };
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (idToken) {
+    const cloudDoc = await readCloudLocksDoc(idToken);
+    if (cloudDoc?.data?.dailyNotices) {
+      Object.assign(localMap, cloudDoc.data.dailyNotices);
+    }
+  } else {
+    const hb = await readPublicRobotFeedHeartbeat(false);
+    if (hb.dailyNoticeLocks) {
+      Object.assign(localMap, hb.dailyNoticeLocks);
+    }
+  }
+  return localMap;
 }
 
 async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean> {
@@ -7253,8 +8051,39 @@ async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean>
   if (locks.dailyNotices[noticeKey]) {
     return false;
   }
-  locks.dailyNotices[noticeKey] = new Date().toISOString();
+
+  // Secondary unauthenticated containers yield if a live primary server exists or already sent this notice
+  if (await isSecondaryContainerYieldingToPrimary()) {
+    return false;
+  }
+  const hb = await readPublicRobotFeedHeartbeat(true);
+  if (hb.dailyNoticeLocks && hb.dailyNoticeLocks[noticeKey]) {
+    locks.dailyNotices[noticeKey] = hb.dailyNoticeLocks[noticeKey];
+    writeLocalLocksStore(locks);
+    return false;
+  }
+
+  const nowIso = new Date().toISOString();
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (idToken) {
+    const cloudDoc = await readCloudLocksDoc(idToken);
+    if (cloudDoc) {
+      if (cloudDoc.data.dailyNotices[noticeKey]) {
+        locks.dailyNotices[noticeKey] = cloudDoc.data.dailyNotices[noticeKey];
+        writeLocalLocksStore(locks);
+        return false;
+      }
+      cloudDoc.data.dailyNotices[noticeKey] = `${nowIso}|${SERVER_INSTANCE_ID}`;
+      const casRes = await writeCloudLocksDocCas(idToken, cloudDoc.exists, cloudDoc.updateTime, cloudDoc.data);
+      if (casRes === 'CONFLICT') {
+        return false;
+      }
+    }
+  }
+
+  locks.dailyNotices[noticeKey] = `${nowIso}|${SERVER_INSTANCE_ID}`;
   writeLocalLocksStore(locks);
+  publishRobotLiveFeedDoc().catch(() => {});
   return true;
 }
 
@@ -7264,113 +8093,177 @@ async function releaseTelegramDailyNoticeLock(noticeKey: string): Promise<void> 
     delete locks.dailyNotices[noticeKey];
     writeLocalLocksStore(locks);
   }
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (idToken) {
+    const cloudDoc = await readCloudLocksDoc(idToken);
+    if (cloudDoc && cloudDoc.data.dailyNotices[noticeKey]) {
+      delete cloudDoc.data.dailyNotices[noticeKey];
+      await writeCloudLocksDocCas(idToken, cloudDoc.exists, cloudDoc.updateTime, cloudDoc.data);
+    }
+  }
 }
 
 async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
+  if (isSendingEveningClosingReport) return;
+
+  const isManualAdmin = _reason === 'manual_admin';
+  const isTargetReachedReason = _reason === 'target_reached';
   const todayEgypt = getCurrentEgyptDateString(new Date());
+  const currentCairoMins = getCairoMinutesOfDay();
+
   if (
     liveBroadcastSession.closingReportSentDate === todayEgypt ||
     autoPilot.vipClosingReportSentDate === todayEgypt
   ) {
     return;
   }
-  if (Date.now() - lastLiveClosingReportAttemptMs < 45_000) return;
+
+  if (!isManualAdmin) {
+    if (!isGlobalForexMarketOpen()) return;
+    if (isTargetReachedReason) {
+      if (currentCairoMins < EVENING_START_MIN || currentCairoMins >= EVENING_END_MIN + 35) {
+        return;
+      }
+    } else {
+      // Time-ended closing report ONLY fires strictly in 07:00 PM - 07:35 PM Cairo window (never at 11:00 PM market reopen!)
+      if (currentCairoMins < EVENING_END_MIN || currentCairoMins >= EVENING_END_MIN + 35) {
+        return;
+      }
+    }
+    if (Date.now() - lastLiveClosingReportAttemptMs < 45_000) return;
+  }
+
+  isSendingEveningClosingReport = true;
   lastLiveClosingReportAttemptMs = Date.now();
-  await loadStateFromCloudAndDisk();
-  if (
-    liveBroadcastSession.closingReportSentDate === todayEgypt ||
-    autoPilot.vipClosingReportSentDate === todayEgypt
-  ) {
-    return;
-  }
-  if (!(await claimTelegramDailyNoticeLock(`evening_closing_${todayEgypt}`))) {
-    liveBroadcastSession.closingReportSentDate = todayEgypt;
-    autoPilot.vipClosingReportSentDate = todayEgypt;
-    return;
-  }
+  try {
+    await loadStateFromCloudAndDisk(true);
+    if (
+      liveBroadcastSession.closingReportSentDate === todayEgypt ||
+      autoPilot.vipClosingReportSentDate === todayEgypt
+    ) {
+      return;
+    }
 
-  const vipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
-  const vipChat = (autoPilot.vipChatId || DEFAULT_VIP_CHAT_ID).trim();
+    const todayAnyLiveSignals = signalsStore.filter(s => {
+      if (!s.createdAt) return false;
+      const d = new Date(s.createdAt);
+      if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
+      return Boolean(s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي')) || (s.vipTelegramMessageId && isCairoInEveningSession(d)));
+    });
 
-  const liveStatus = getEveningLiveSessionStatus();
-  const wins = liveStatus.liveWins > 0 || liveStatus.liveLosses > 0
-    ? liveStatus.liveWins
-    : (liveBroadcastSession.wins || 0);
-  const losses = liveStatus.liveWins > 0 || liveStatus.liveLosses > 0
-    ? liveStatus.liveLosses
-    : (liveBroadcastSession.losses || 0);
-  const totalDecisive = wins + losses;
-  const winRate = totalDecisive > 0 ? Math.round((wins / totalDecisive) * 100) : (liveBroadcastSession.winRate || 0);
-  const isWin = totalDecisive > 0 && (winRate >= 60 || wins > losses);
+    const todayCompletedLiveSignals = todayAnyLiveSignals.filter(s => s.status !== 'PENDING');
+    const liveStatus = getEveningLiveSessionStatus();
+    const wins = liveStatus.liveWins > 0 || liveStatus.liveLosses > 0
+      ? liveStatus.liveWins
+      : (liveBroadcastSession.wins || 0);
+    const losses = liveStatus.liveWins > 0 || liveStatus.liveLosses > 0
+      ? liveStatus.liveLosses
+      : (liveBroadcastSession.losses || 0);
+    const draws = liveBroadcastSession.draws || 0;
+    const hasEveningActivityToday =
+      liveBroadcastSession.initialNoticeSentDate === todayEgypt ||
+      todayAnyLiveSignals.length > 0 ||
+      wins + losses + draws > 0;
 
-  const todayLiveSignals = signalsStore.filter(s => {
-    if (!s.createdAt || s.status === 'PENDING') return false;
-    const d = new Date(s.createdAt);
-    if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
-    return Boolean(s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي')) || (s.vipTelegramMessageId && isCairoInEveningSession(d)));
-  });
-  const livePairHighlights = buildSessionPairHighlightsText(todayLiveSignals);
-
-  let msg = '';
-  if (isWin) {
-    msg = [
-      '🔴 التقرير الختامي لجلسة القناة الخاصة VIP وروبوت كيوتكس | ZAD FX 🔴',
-      `📅 التاريخ: ${todayEgypt} (الفترة المسائية 04:30 م - 07:00 م ⚡)`,
-      '━━━━━━━━━━━━━━━━━━━',
-      '🎉 ألف مبروك لجميع أعضاء القناة الخاصة VIP وروبوت كيوتكس تحقيق مستهدف الجلسة (60%+) بنجاح! 🏆💰',
-      '',
-      `📊 نتائج الجلسة المسائية:`,
-      `✅ عدد الصفقات الرابحة: ${wins}`,
-      `❌ عدد الصفقات الخاسرة: ${losses}`,
-      `🎯 نسبة النجاح المحققة: ${winRate}%`,
-      ...(livePairHighlights ? [livePairHighlights] : []),
-      '━━━━━━━━━━━━━━━━━━━',
-      '🛑 تم الاكتفاء بهذا القدر وإغلاق إشارات القناة الخاصة لليوم لحماية رأس المال والأرباح (لن يُعاد بث الإشارات اليوم).',
-      'نلتقي غداً في تمام الساعة 10:30 صباحاً بتوقيت مصر في القناة العامة 🤝💎',
-      '━━━━━━━━━━━━━━━━━━━',
-      `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
-    ].join('\n');
-  } else {
-    msg = [
-      '🔴 التقرير الختامي لجلسة القناة الخاصة VIP وروبوت كيوتكس | ZAD FX 🔴',
-      `📅 التاريخ: ${todayEgypt} (الفترة المسائية 04:30 م - 07:00 م ⚡)`,
-      '━━━━━━━━━━━━━━━━━━━',
-      '🤝 نطمئن جميع أعضاء القناة الخاصة VIP الكرام ونقول لكم: القادم غداً أفضل بإذن الله تعالى.',
-      'تم اختتام الجلسة المسائية وإيقاف البث لليوم حفاظاً على رأس المال.',
-      '',
-      `📊 نتائج الجلسة المسائية:`,
-      `✅ عدد الصفقات الرابحة: ${wins}`,
-      `❌ عدد الصفقات الخاسرة: ${losses}`,
-      `🎯 نسبة النجاح المحققة: ${winRate}%`,
-      ...(livePairHighlights ? [livePairHighlights] : []),
-      '━━━━━━━━━━━━━━━━━━━',
-      'شكراً لكم، نكتفي بهذا القدر ولنا لقاء غداً بإذن الله في الساعة 10:30 صباحاً 🤝🛡️',
-      '━━━━━━━━━━━━━━━━━━━━',
-      `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
-    ].join('\n');
-  }
-
-  // Send closing report strictly to VIP Private Channel ONLY
-  const eveningLockKey = `evening_closing_${todayEgypt}`;
-  let sentOk = false;
-  if (vipToken && vipChat) {
-    try {
-      const tgRes = await sendTelegramMessage(vipToken, vipChat, msg);
-      if (tgRes.ok) {
-        sentOk = true;
+    if (!isManualAdmin) {
+      if (isTargetReachedReason && wins + losses === 0 && todayAnyLiveSignals.length === 0) {
+        return;
+      }
+      if (!isTargetReachedReason && !hasEveningActivityToday) {
+        // Session never opened/traded today (e.g. Sunday weekend) -> silently mark closed without sending empty 0/0/0% report
         liveBroadcastSession.closingReportSentDate = todayEgypt;
         autoPilot.vipClosingReportSentDate = todayEgypt;
-        liveBroadcastSession.status = _reason === 'target_reached' ? 'STOPPED_TARGET_REACHED' : 'STOPPED_SESSION_COMPLETED';
-        console.log(`[Live Broadcast 🔴] Closing report sent to VIP channel (${todayEgypt}, reason=${_reason || 'end'}, wins=${wins}, losses=${losses}, winRate=${winRate}%).`);
-      } else {
-        console.warn('[Live Broadcast 🔴] Failed to send VIP closing report:', tgRes.description);
+        liveBroadcastSession.status = 'STOPPED_SESSION_COMPLETED';
+        await saveState({ forceCloud: true });
+        return;
       }
-    } catch (_e) {}
-  }
-  if (!sentOk) {
-    await releaseTelegramDailyNoticeLock(eveningLockKey);
-  } else {
-    await saveState();
+    }
+
+    const eveningLockKey = `evening_closing_${todayEgypt}`;
+    if (!(await claimTelegramDailyNoticeLock(eveningLockKey))) {
+      liveBroadcastSession.closingReportSentDate = todayEgypt;
+      autoPilot.vipClosingReportSentDate = todayEgypt;
+      return;
+    }
+
+    // Persist sent flags before async Telegram call so concurrent disk reloads cannot wipe them
+    const prevClosingDate = liveBroadcastSession.closingReportSentDate;
+    const prevVipClosingDate = autoPilot.vipClosingReportSentDate;
+    const prevStatus = liveBroadcastSession.status;
+    liveBroadcastSession.closingReportSentDate = todayEgypt;
+    autoPilot.vipClosingReportSentDate = todayEgypt;
+    liveBroadcastSession.status = isTargetReachedReason ? 'STOPPED_TARGET_REACHED' : 'STOPPED_SESSION_COMPLETED';
+    await saveState({ forceCloud: true });
+
+    const vipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
+    const vipChat = (autoPilot.vipChatId || DEFAULT_VIP_CHAT_ID).trim();
+
+    const totalDecisive = wins + losses;
+    const winRate = totalDecisive > 0 ? Math.round((wins / totalDecisive) * 100) : (liveBroadcastSession.winRate || 0);
+    const isWin = totalDecisive > 0 && (winRate >= 60 || wins > losses);
+    const livePairHighlights = buildSessionPairHighlightsText(todayCompletedLiveSignals);
+
+    let msg = '';
+    if (isWin) {
+      msg = [
+        '🔴 التقرير الختامي لجلسة القناة الخاصة VIP وروبوت كيوتكس | ZAD FX 🔴',
+        `📅 التاريخ: ${todayEgypt} (الفترة المسائية 04:30 م - 07:00 م ⚡)`,
+        '━━━━━━━━━━━━━━━━━━━',
+        '🎉 ألف مبروك لجميع أعضاء القناة الخاصة VIP وروبوت كيوتكس تحقيق مستهدف الجلسة (60%+) بنجاح! 🏆💰',
+        '',
+        `📊 نتائج الجلسة المسائية:`,
+        `✅ عدد الصفقات الرابحة: ${wins}`,
+        `❌ عدد الصفقات الخاسرة: ${losses}`,
+        `🎯 نسبة النجاح المحققة: ${winRate}%`,
+        ...(livePairHighlights ? [livePairHighlights] : []),
+        '━━━━━━━━━━━━━━━━━━━',
+        '🛑 تم الاكتفاء بهذا القدر وإغلاق إشارات القناة الخاصة لليوم لحماية رأس المال والأرباح (لن يُعاد بث الإشارات اليوم).',
+        'نلتقي غداً في تمام الساعة 10:30 صباحاً بتوقيت مصر في القناة العامة 🤝💎',
+        '━━━━━━━━━━━━━━━━━━━',
+        `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
+      ].join('\n');
+    } else {
+      msg = [
+        '🔴 التقرير الختامي لجلسة القناة الخاصة VIP وروبوت كيوتكس | ZAD FX 🔴',
+        `📅 التاريخ: ${todayEgypt} (الفترة المسائية 04:30 م - 07:00 م ⚡)`,
+        '━━━━━━━━━━━━━━━━━━━',
+        '🤝 نطمئن جميع أعضاء القناة الخاصة VIP الكرام ونقول لكم: القادم غداً أفضل بإذن الله تعالى.',
+        'تم اختتام الجلسة المسائية وإيقاف البث لليوم حفاظاً على رأس المال.',
+        '',
+        `📊 نتائج الجلسة المسائية:`,
+        `✅ عدد الصفقات الرابحة: ${wins}`,
+        `❌ عدد الصفقات الخاسرة: ${losses}`,
+        `🎯 نسبة النجاح المحققة: ${winRate}%`,
+        ...(livePairHighlights ? [livePairHighlights] : []),
+        '━━━━━━━━━━━━━━━━━━━',
+        'شكراً لكم، نكتفي بهذا القدر ولنا لقاء غداً بإذن الله في الساعة 10:30 صباحاً 🤝🛡️',
+        '━━━━━━━━━━━━━━━━━━━━',
+        `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
+      ].join('\n');
+    }
+
+    // Send closing report strictly to VIP Private Channel ONLY
+    let sentOk = false;
+    if (vipToken && vipChat) {
+      try {
+        const tgRes = await sendTelegramMessage(vipToken, vipChat, msg);
+        if (tgRes.ok) {
+          sentOk = true;
+          console.log(`[Live Broadcast 🔴] Closing report sent to VIP channel (${todayEgypt}, reason=${_reason || 'end'}, wins=${wins}, losses=${losses}, winRate=${winRate}%).`);
+        } else {
+          console.warn('[Live Broadcast 🔴] Failed to send VIP closing report:', tgRes.description);
+        }
+      } catch (_e) {}
+    }
+    if (!sentOk) {
+      liveBroadcastSession.closingReportSentDate = prevClosingDate || '';
+      autoPilot.vipClosingReportSentDate = prevVipClosingDate || '';
+      liveBroadcastSession.status = prevStatus || 'IDLE';
+      await releaseTelegramDailyNoticeLock(eveningLockKey);
+      await saveState();
+    }
+  } finally {
+    isSendingEveningClosingReport = false;
   }
 }
 
@@ -7615,25 +8508,39 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
   const todayEgypt = getCurrentEgyptDateString(new Date());
   const cairoMins = getCairoMinutesOfDay();
 
-  // Never send welcome if evening session already closed or finished
-  if (
-    liveBroadcastSession.closingReportSentDate === todayEgypt ||
-    autoPilot.vipClosingReportSentDate === todayEgypt ||
-    liveBroadcastSession.status === 'STOPPED_TARGET_REACHED' ||
-    liveBroadcastSession.status === 'STOPPED_BAD_MARKET' ||
-    liveBroadcastSession.status === 'STOPPED_SESSION_COMPLETED' ||
-    getEveningLiveSessionStatus().isSessionFinished
-  ) {
-    return false;
-  }
-
-  // Only auto-send welcome during the first 90 minutes of the evening session (16:30 - 18:00 Cairo)
-  if (cairoMins < EVENING_START_MIN || cairoMins >= EVENING_START_MIN + 90) {
+  // Only auto-send evening welcome strictly within the first 5 minutes (04:30 PM - 04:35 PM Cairo) so mid-session restarts never re-send
+  if (cairoMins < EVENING_START_MIN || cairoMins >= EVENING_START_MIN + 5) {
     return false;
   }
 
   isCheckingEveningGreeting = true;
   try {
+    await loadStateFromCloudAndDisk(true);
+
+    // Never send welcome if evening session already closed, finished, or already traded today
+    const eveningLiveSignalsToday = signalsStore.some(s => {
+      if (!s.createdAt) return false;
+      const d = new Date(s.createdAt);
+      if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
+      return Boolean(s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي')) || (s.vipTelegramMessageId && isCairoInEveningSession(d)));
+    });
+
+    if (
+      liveBroadcastSession.closingReportSentDate === todayEgypt ||
+      autoPilot.vipClosingReportSentDate === todayEgypt ||
+      liveBroadcastSession.status === 'STOPPED_TARGET_REACHED' ||
+      liveBroadcastSession.status === 'STOPPED_BAD_MARKET' ||
+      liveBroadcastSession.status === 'STOPPED_SESSION_COMPLETED' ||
+      getEveningLiveSessionStatus().isSessionFinished ||
+      liveBroadcastSession.initialNoticeSentDate === todayEgypt ||
+      (liveBroadcastSession.totalTrades || 0) > 0 ||
+      (liveBroadcastSession.wins || 0) > 0 ||
+      (liveBroadcastSession.losses || 0) > 0 ||
+      eveningLiveSignalsToday
+    ) {
+      return false;
+    }
+
     const lockKey = `evening_intro_confirmed_${todayEgypt}`;
     const noticeMap = await readTelegramDailyNoticeMap();
     if (noticeMap[lockKey]) {
@@ -7643,16 +8550,22 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       return false;
     }
 
-    // Never re-send if evening welcome was already sent today (regardless of whether live trades exist yet)
-    if (liveBroadcastSession.initialNoticeSentDate === todayEgypt) {
-      return false;
-    }
-
     const claimed = await claimTelegramDailyNoticeLock(lockKey);
     if (!claimed) {
       liveBroadcastSession.initialNoticeSentDate = todayEgypt;
       return false;
     }
+
+    // Persist initialNoticeSentDate right away before async Telegram delivery
+    const prevInitialDate = liveBroadcastSession.initialNoticeSentDate;
+    liveBroadcastSession.activeDate = todayEgypt;
+    liveBroadcastSession.initialNoticeSentDate = todayEgypt;
+    if (cairoMins < EVENING_ACTIVE_MIN) {
+      liveBroadcastSession.status = 'PRE_SCANNING';
+    } else if (liveBroadcastSession.status === 'IDLE') {
+      liveBroadcastSession.status = 'ACTIVE_BROADCAST';
+    }
+    await saveState({ forceCloud: true });
 
     const minsLeft = Math.max(1, EVENING_ACTIVE_MIN - cairoMins);
     const introMsg = cairoMins < EVENING_ACTIVE_MIN
@@ -7714,17 +8627,11 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
     }
 
     if (sentOk) {
-      liveBroadcastSession.activeDate = todayEgypt;
-      liveBroadcastSession.initialNoticeSentDate = todayEgypt;
-      if (cairoMins < EVENING_ACTIVE_MIN) {
-        liveBroadcastSession.status = 'PRE_SCANNING';
-      } else if (liveBroadcastSession.status === 'IDLE') {
-        liveBroadcastSession.status = 'ACTIVE_BROADCAST';
-      }
-      await saveState();
       return true;
     } else {
+      liveBroadcastSession.initialNoticeSentDate = prevInitialDate || '';
       await releaseTelegramDailyNoticeLock(lockKey);
+      await saveState();
       return false;
     }
   } catch (err) {
@@ -7823,12 +8730,17 @@ async function checkLiveBroadcastEveningSession(): Promise<void> {
     liveBroadcastSession.status === 'STOPPED_SESSION_COMPLETED' ||
     vipAlreadyClosed
   ) {
+    const inEveningClosingWindow = cairoMins >= EVENING_END_MIN && cairoMins < EVENING_END_MIN + 35;
+    const inEveningActiveWindow = cairoMins >= EVENING_START_MIN && cairoMins < EVENING_END_MIN + 35;
     if (
       liveBroadcastSession.closingReportSentDate !== todayEgypt &&
       autoPilot.vipClosingReportSentDate !== todayEgypt &&
-      (liveBroadcastSession.status !== 'STOPPED_BAD_MARKET' || cairoMins >= EVENING_END_MIN)
+      ((liveBroadcastSession.status === 'STOPPED_TARGET_REACHED' && inEveningActiveWindow) ||
+        (liveBroadcastSession.status !== 'STOPPED_BAD_MARKET' && inEveningClosingWindow))
     ) {
-      await sendLiveBroadcastClosingReport('ensure_closing_report');
+      await sendLiveBroadcastClosingReport(
+        liveBroadcastSession.status === 'STOPPED_TARGET_REACHED' ? 'target_reached' : 'ensure_closing_report'
+      );
     }
     return;
   }
@@ -7840,15 +8752,22 @@ async function checkLiveBroadcastEveningSession(): Promise<void> {
     return;
   }
 
-  // At 19:00 (07:00 PM Egypt Time): Strictly conclude evening VIP session and send closing report
+  // At 19:00 (07:00 PM Egypt Time): Strictly conclude evening VIP session and send closing report inside 07:00 - 07:35 PM window ONLY
   if (cairoMins >= EVENING_END_MIN) {
     if (
       liveBroadcastSession.closingReportSentDate !== todayEgypt &&
       autoPilot.vipClosingReportSentDate !== todayEgypt
     ) {
       liveBroadcastSession.status = 'STOPPED_SESSION_COMPLETED';
-      liveBroadcastSession.statusNote = '🛑 تم اختتام جلسة القناة الخاصة VIP (الساعة 07:00 م) وإرسال تقرير الختام للأعضاء.';
-      await sendLiveBroadcastClosingReport('session_time_ended_19');
+      liveBroadcastSession.statusNote = '🛑 تم اختتام جلسة القناة الخاصة VIP (الساعة 07:00 م) لليوم.';
+      if (cairoMins < EVENING_END_MIN + 35) {
+        await sendLiveBroadcastClosingReport('session_time_ended_19');
+      } else {
+        // Late market reopen / cold boot well after 07:35 PM (e.g. Sunday 11 PM) -> mark closed silently
+        liveBroadcastSession.closingReportSentDate = todayEgypt;
+        autoPilot.vipClosingReportSentDate = todayEgypt;
+        await saveState();
+      }
     }
     return;
   }
@@ -8165,181 +9084,269 @@ async function dispatchEndOfDayReportToTelegram(
 /**
  * Dispatches the 10:30 AM Morning Opening Greeting & Readiness Notice once per day strictly to the Public/Free Channel:
  */
+let isCheckingMorningGreeting = false;
+
+/**
+ * Dispatches the 10:30 AM Morning Opening Greeting & Readiness Notice once per day strictly to the Public/Free Channel:
+ * - Only runs inside the strict 10:30 AM - 10:50 AM Cairo window so mid-day restarts never re-send it.
+ */
 async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
+  if (isCheckingMorningGreeting) return false;
   if (!isGlobalForexMarketOpen()) return false;
   if (!isCairoInMorningSession()) return false;
+  if (autoPilot.freeBotEnabled === false || autoPilot.freeScheduleEnabled === false) return false;
+
+  const cairoMins = getCairoMinutesOfDay();
+  if (cairoMins < MORNING_START_MIN || cairoMins >= MORNING_START_MIN + 5) {
+    return false;
+  }
 
   const todayEgypt = getCurrentEgyptDateString(new Date());
-  if (autoPilot.morningGreetingSentDate === todayEgypt) {
+  if (
+    autoPilot.morningGreetingSentDate === todayEgypt ||
+    autoPilot.freeBot12ReportSentDate === todayEgypt ||
+    autoPilot.freeBotStoppedForToday === true
+  ) {
     return false;
   }
 
-  await loadStateFromCloudAndDisk();
-  if (autoPilot.morningGreetingSentDate === todayEgypt) {
-    return false;
-  }
-  const lockKey = `morning_greeting_${todayEgypt}`;
-  if (!(await claimTelegramDailyNoticeLock(lockKey))) {
-    autoPilot.morningGreetingSentDate = todayEgypt;
-    return false;
-  }
+  isCheckingMorningGreeting = true;
+  try {
+    await loadStateFromCloudAndDisk(true);
+    const refreshedAutoPilot = autoPilot as AutoPilotConfig;
+    if (
+      refreshedAutoPilot.freeBotEnabled === false ||
+      refreshedAutoPilot.freeScheduleEnabled === false ||
+      refreshedAutoPilot.morningGreetingSentDate === todayEgypt ||
+      refreshedAutoPilot.freeBot12ReportSentDate === todayEgypt ||
+      Boolean(refreshedAutoPilot.freeBotStoppedForToday)
+    ) {
+      return false;
+    }
 
-  const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
-  const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
+    const morningSignalsExisting = signalsStore.some(s => {
+      if (!s.createdAt) return false;
+      if (s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي'))) return false;
+      const d = new Date(s.createdAt);
+      if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
+      return isCairoInMorningSession(d);
+    });
+    if (morningSignalsExisting) {
+      autoPilot.morningGreetingSentDate = todayEgypt;
+      await saveState({ forceCloud: true });
+      return false;
+    }
 
-  const greetingText = [
-    `☀️ صباح الخير، يوم جميل بإذن الله 🌹✨`,
-    `━━━━━━━━━━━━━━━━━━━━`,
-    `🚀 نستعد الآن لانطلاق الجلسة الصباحية للقناة العامة (10:30 ص - 01:00 ظهراً بتوقيت مصر).`,
-    `🔍 يتم الآن مسح السوق وفحص السيولة في الأزواج الستة المعتمدة:`,
-    `📊 EUR/USD • EUR/JPY • GBP/USD • AUD/USD • USD/CAD • GBP/JPY`,
-    `⏳ فترة الاستعداد: 5 إلى 8 دقائق قبل صدور أول إشارة بإذن الله لضمان أعلى دقة.`,
-    `━━━━━━━━━━━━━━━━━━━━`,
-    `💡 جهزوا الأزواج الستة مفتوحة على منصة كيوتكس والتزموا بإدارة رأس المال.`
-  ].join('\n');
+    const lockKey = `morning_greeting_${todayEgypt}`;
+    if (!(await claimTelegramDailyNoticeLock(lockKey))) {
+      autoPilot.morningGreetingSentDate = todayEgypt;
+      return false;
+    }
 
-  let anySentOk = false;
-  if (freeToken && freeChat && autoPilot.freeBotEnabled !== false) {
-    try {
-      const r = await sendTelegramMessage(freeToken, freeChat, greetingText);
-      if (r.ok) {
-        anySentOk = true;
-        console.log(`[Morning Greeting ☀️] Sent 10:30 AM greeting to Public/Free channel (${todayEgypt}).`);
-      }
-    } catch (_e) {}
-  }
-
-  if (anySentOk) {
+    // Persist sent flag before async Telegram request
+    const prevGreetingDate = autoPilot.morningGreetingSentDate;
     autoPilot.morningGreetingSentDate = todayEgypt;
     autoPilot.freeBotDailyTargetReached = false;
     autoPilot.freeBotStoppedForToday = false;
     autoPilot.freeBotCelebrationSentDate = '';
     autoPilot.freeBot12ReportSentDate = '';
     autoPilot.vipMorningReportSentDate = '';
-    await saveState();
-    return true;
-  } else {
-    await releaseTelegramDailyNoticeLock(lockKey);
-    return false;
+    await saveState({ forceCloud: true });
+
+    const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
+    const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
+
+    const greetingText = [
+      `☀️ صباح الخير، يوم جميل بإذن الله 🌹✨`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `🚀 نستعد الآن لانطلاق الجلسة الصباحية للقناة العامة (10:30 ص - 01:00 ظهراً بتوقيت مصر).`,
+      `🔍 يتم الآن مسح السوق وفحص السيولة في الأزواج الستة المعتمدة:`,
+      `📊 EUR/USD • EUR/JPY • GBP/USD • AUD/USD • USD/CAD • GBP/JPY`,
+      `⏳ فترة الاستعداد: 5 إلى 8 دقائق قبل صدور أول إشارة بإذن الله لضمان أعلى دقة.`,
+      `━━━━━━━━━━━━━━━━━━━━`,
+      `💡 جهزوا الأزواج الستة مفتوحة على منصة كيوتكس والتزموا بإدارة رأس المال.`
+    ].join('\n');
+
+    let anySentOk = false;
+    if (freeToken && freeChat) {
+      try {
+        const r = await sendTelegramMessage(freeToken, freeChat, greetingText);
+        if (r.ok) {
+          anySentOk = true;
+          console.log(`[Morning Greeting ☀️] Sent 10:30 AM greeting to Public/Free channel (${todayEgypt}).`);
+        }
+      } catch (_e) {}
+    }
+
+    if (anySentOk) {
+      return true;
+    } else {
+      autoPilot.morningGreetingSentDate = prevGreetingDate || '';
+      await releaseTelegramDailyNoticeLock(lockKey);
+      await saveState();
+      return false;
+    }
+  } finally {
+    isCheckingMorningGreeting = false;
   }
 }
 
+let isSendingMorningClosingReport = false;
+let lastMorningClosingReportAttemptMs = 0;
+
 /**
- * Morning Public/Free Channel Closing Report (strictly 01:00 PM Cairo Time):
+ * Morning Public/Free Channel Closing Report (strictly 01:00 PM - 01:35 PM Cairo Time):
  * - Public channel runs the entire 10:30 AM - 01:00 PM session WITHOUT win/rate caps.
- * - Sends report at 01:00 PM strictly to Free/Public Channel ONLY (never VIP!).
- * - Once sent, blocks any further signals or trade analyses for the rest of the day on Free Channel.
+ * - Sends report at 01:00 PM strictly to Free/Public Channel ONLY (never VIP!) and ONLY if morning session ran today.
+ * - Never sends an empty 0/0/0% report outside 01:00-01:35 PM (e.g., Sunday 11:00 PM global market open).
  */
 async function checkAndSendMorningSessionClosingReport(forceClose = false): Promise<boolean> {
-  const todayEgypt = getCurrentEgyptDateString(new Date());
-  const freeAlreadySent = autoPilot.freeBot12ReportSentDate === todayEgypt;
+  if (isSendingMorningClosingReport) return false;
 
-  if (freeAlreadySent) {
+  const todayEgypt = getCurrentEgyptDateString(new Date());
+  if (autoPilot.freeBot12ReportSentDate === todayEgypt) {
     return false;
   }
 
   const currentCairoMins = getCairoMinutesOfDay();
-  // Never close morning Public channel early for win rate — only close at >= 01:00 PM (13:00) or explicit admin forceClose
-  if (!forceClose && currentCairoMins < MORNING_END_MIN) {
-    return false;
+  if (!forceClose) {
+    if (!isGlobalForexMarketOpen()) return false;
+    if (currentCairoMins < MORNING_END_MIN || currentCairoMins >= MORNING_END_MIN + 35) {
+      return false;
+    }
+    if (Date.now() - lastMorningClosingReportAttemptMs < 45_000) return false;
   }
 
-  const morningLockKey = `morning_closing_${todayEgypt}`;
-  if (!(await claimTelegramDailyNoticeLock(morningLockKey))) {
+  isSendingMorningClosingReport = true;
+  lastMorningClosingReportAttemptMs = Date.now();
+  try {
+    // Force-sync full state from cloud before computing final session stats so zero signals are missed
+    await loadStateFromCloudAndDisk(true);
+    if (autoPilot.freeBot12ReportSentDate === todayEgypt) {
+      return false;
+    }
+
+    const morningAnySignalsToday = signalsStore.filter(s => {
+      if (!s.createdAt) return false;
+      if (s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي'))) return false;
+      const d = new Date(s.createdAt);
+      if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
+      return isCairoInMorningSession(d);
+    });
+
+    const hasMorningActivityToday =
+      autoPilot.morningGreetingSentDate === todayEgypt ||
+      morningAnySignalsToday.length > 0;
+
+    if (!forceClose && !hasMorningActivityToday) {
+      // No morning session opened or traded today -> close silently without sending an empty 0/0/0% report
+      autoPilot.freeBot12ReportSentDate = todayEgypt;
+      autoPilot.freeBotDailyTargetReached = true;
+      autoPilot.freeBotStoppedForToday = true;
+      await saveState({ forceCloud: true });
+      return false;
+    }
+
+    const morningLockKey = `morning_closing_${todayEgypt}`;
+    if (!(await claimTelegramDailyNoticeLock(morningLockKey))) {
+      autoPilot.freeBotCelebrationSentDate = todayEgypt;
+      autoPilot.freeBot12ReportSentDate = todayEgypt;
+      autoPilot.freeBotDailyTargetReached = true;
+      autoPilot.freeBotStoppedForToday = true;
+      return false;
+    }
+
+    // Persist flags before async Telegram call
+    const prevCelDate = autoPilot.freeBotCelebrationSentDate;
+    const prev12Date = autoPilot.freeBot12ReportSentDate;
+    const prevTarget = autoPilot.freeBotDailyTargetReached;
+    const prevStopped = autoPilot.freeBotStoppedForToday;
     autoPilot.freeBotCelebrationSentDate = todayEgypt;
     autoPilot.freeBot12ReportSentDate = todayEgypt;
     autoPilot.freeBotDailyTargetReached = true;
     autoPilot.freeBotStoppedForToday = true;
-    return false;
-  }
+    await saveState({ forceCloud: true });
 
-  const status = getFreeBotTargetStatus();
-  const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
-  const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
+    const status = getFreeBotTargetStatus();
+    const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
+    const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
 
-  const wins = status.todayWins;
-  const losses = status.todayLosses;
-  const winRate = status.winRate;
-  const isWin = status.totalCompleted > 0 && (winRate >= 50 || wins >= losses);
+    const wins = status.todayWins;
+    const losses = status.todayLosses;
+    const winRate = status.winRate;
+    const isWin = status.totalCompleted > 0 && (winRate >= 50 || wins >= losses);
 
-  const morningSignalsToday = signalsStore.filter(s => {
-    if (!s.createdAt || s.status === 'PENDING') return false;
-    if (s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي'))) return false;
-    if (!s.telegramMessageId) return false;
-    const d = new Date(s.createdAt);
-    if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
-    return isCairoInMorningSession(d);
-  });
-  const morningPairHighlights = buildSessionPairHighlightsText(morningSignalsToday);
+    const morningSignalsToday = morningAnySignalsToday.filter(s => s.status !== 'PENDING' && Boolean(s.telegramMessageId));
+    const morningPairHighlights = buildSessionPairHighlightsText(morningSignalsToday);
 
-  const reportText = isWin
-    ? [
-        `🎯 التقرير الختامي للجلسة الصباحية | القناة العامة ZAD FX 🎯`,
-        `📅 التاريخ: ${todayEgypt} (من 10:30 ص حتى 01:00 ظهراً بتوقيت مصر ⚡)`,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `📊 ملخص نتائج إشارات القناة العامة اليوم:`,
-        `✅ عدد الصفقات الرابحة: ${wins}`,
-        `❌ عدد الصفقات الخاسرة: ${losses}`,
-        `📈 نسبة النجاح المحققة: ${winRate}%`,
-        ...(morningPairHighlights ? [morningPairHighlights] : []),
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `🛑 انتهى وقت الجلسة الصباحية للقناة العامة عند الساعة 01:00 ظهراً، ولن يتم بث أي إشارات أو تحليلات أخرى في القناة العامة لليوم.`,
-        `👑 القناة الخاصة VIP وروبوت كيوتكس ينطلقان في الفترة المسائية من الساعة 04:30 عصراً حتى 07:00 مساءً بتوقيت مصر 🔴⚡`,
-        `نلتقي في القناة العامة غداً الساعة 10:30 صباحاً بإذن الله 🤝`,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
-      ].join('\n')
-    : [
-        `🎯 التقرير الختامي للجلسة الصباحية | القناة العامة ZAD FX 🎯`,
-        `📅 التاريخ: ${todayEgypt} (من 10:30 ص حتى 01:00 ظهراً بتوقيت مصر ⚡)`,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `🤝 نطمئن جميع متابعينا الأعزاء بأن القادم غداً أفضل بإذن الله تعالى.`,
-        `📊 نتائج الجلسة الصباحية للقناة العامة:`,
-        `✅ عدد الصفقات الرابحة: ${wins}`,
-        `❌ عدد الصفقات الخاسرة: ${losses}`,
-        `🎯 نسبة النجاح: ${winRate}%`,
-        ...(morningPairHighlights ? [morningPairHighlights] : []),
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `🛑 انتهى وقت الجلسة الصباحية للقناة العامة لليوم، ولن يتم إرسال أي إشارات أو تحليلات أخرى في القناة العامة حتى غداً الساعة 10:30 صباحاً 🤝`,
-        `👑 القناة الخاصة VIP وروبوت كيوتكس يعملان في الفترة المسائية (04:30 عصراً - 07:00 مساءً) بتوقيت مصر 🔴⚡`,
-        `━━━━━━━━━━━━━━━━━━━━`,
-        `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
-      ].join('\n');
+    const reportText = isWin
+      ? [
+          `🎯 التقرير الختامي للجلسة الصباحية | القناة العامة ZAD FX 🎯`,
+          `📅 التاريخ: ${todayEgypt} (من 10:30 ص حتى 01:00 ظهراً بتوقيت مصر ⚡)`,
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `📊 ملخص نتائج إشارات القناة العامة اليوم:`,
+          `✅ عدد الصفقات الرابحة: ${wins}`,
+          `❌ عدد الصفقات الخاسرة: ${losses}`,
+          `📈 نسبة النجاح المحققة: ${winRate}%`,
+          ...(morningPairHighlights ? [morningPairHighlights] : []),
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `🛑 انتهى وقت الجلسة الصباحية للقناة العامة عند الساعة 01:00 ظهراً، ولن يتم بث أي إشارات أو تحليلات أخرى في القناة العامة لليوم.`,
+          `👑 القناة الخاصة VIP وروبوت كيوتكس ينطلقان في الفترة المسائية من الساعة 04:30 عصراً حتى 07:00 مساءً بتوقيت مصر 🔴⚡`,
+          `نلتقي في القناة العامة غداً الساعة 10:30 صباحاً بإذن الله 🤝`,
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
+        ].join('\n')
+      : [
+          `🎯 التقرير الختامي للجلسة الصباحية | القناة العامة ZAD FX 🎯`,
+          `📅 التاريخ: ${todayEgypt} (من 10:30 ص حتى 01:00 ظهراً بتوقيت مصر ⚡)`,
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `🤝 نطمئن جميع متابعينا الأعزاء بأن القادم غداً أفضل بإذن الله تعالى.`,
+          `📊 نتائج الجلسة الصباحية للقناة العامة:`,
+          `✅ عدد الصفقات الرابحة: ${wins}`,
+          `❌ عدد الصفقات الخاسرة: ${losses}`,
+          `🎯 نسبة النجاح: ${winRate}%`,
+          ...(morningPairHighlights ? [morningPairHighlights] : []),
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `🛑 انتهى وقت الجلسة الصباحية للقناة العامة لليوم، ولن يتم إرسال أي إشارات أو تحليلات أخرى في القناة العامة حتى غداً الساعة 10:30 صباحاً 🤝`,
+          `👑 القناة الخاصة VIP وروبوت كيوتكس يعملان في الفترة المسائية (04:30 عصراً - 07:00 مساءً) بتوقيت مصر 🔴⚡`,
+          `━━━━━━━━━━━━━━━━━━━━`,
+          `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
+        ].join('\n');
 
-  let sentOk = false;
-  if (freeToken && freeChat) {
-    try {
-      const res = await sendTelegramMessage(freeToken, freeChat, reportText);
-      if (res.ok) {
-        sentOk = true;
-        autoPilot.freeBotCelebrationSentDate = todayEgypt;
-        autoPilot.freeBot12ReportSentDate = todayEgypt;
-        autoPilot.freeBotDailyTargetReached = true;
-        autoPilot.freeBotStoppedForToday = true;
-        console.log(`[Morning Report ✅] Sent 01:00 PM Public/Free Channel closing report (${todayEgypt}).`);
-      }
-    } catch (_e) {}
-  }
-
-  if (!sentOk) {
-    await releaseTelegramDailyNoticeLock(morningLockKey);
-    if (currentCairoMins >= MORNING_END_MIN) {
-      autoPilot.freeBotStoppedForToday = true;
+    let sentOk = false;
+    if (freeToken && freeChat) {
+      try {
+        const res = await sendTelegramMessage(freeToken, freeChat, reportText);
+        if (res.ok) {
+          sentOk = true;
+          console.log(`[Morning Report ✅] Sent 01:00 PM Public/Free Channel closing report (${todayEgypt}).`);
+        }
+      } catch (_e) {}
     }
-    return false;
-  }
 
-  await saveState();
-  return true;
+    if (!sentOk) {
+      autoPilot.freeBotCelebrationSentDate = prevCelDate || '';
+      autoPilot.freeBot12ReportSentDate = prev12Date || '';
+      autoPilot.freeBotDailyTargetReached = Boolean(prevTarget);
+      autoPilot.freeBotStoppedForToday = currentCairoMins >= MORNING_END_MIN ? true : Boolean(prevStopped);
+      await releaseTelegramDailyNoticeLock(morningLockKey);
+      await saveState();
+      return false;
+    }
+
+    return true;
+  } finally {
+    isSendingMorningClosingReport = false;
+  }
 }
 
 /**
- * Dispatches Free/Public Channel 01:00 PM (13:00) closing report:
+ * Dispatches Free/Public Channel 01:00 PM (13:00 - 13:35 Cairo) closing report:
  */
 async function checkAndSendFreeBot12Report(): Promise<void> {
   const currentCairoMins = getCairoMinutesOfDay();
-  if (currentCairoMins >= MORNING_END_MIN) {
-    await checkAndSendMorningSessionClosingReport(true);
+  if (currentCairoMins >= MORNING_END_MIN && currentCairoMins < MORNING_END_MIN + 35) {
+    await checkAndSendMorningSessionClosingReport(false);
   }
 }
 
@@ -8399,7 +9406,7 @@ async function checkAndSendVipClosingReport(): Promise<void> {
   const todayEgypt = getCurrentEgyptDateString(new Date());
   if (autoPilot.vipClosingReportSentDate === todayEgypt || liveBroadcastSession.closingReportSentDate === todayEgypt) return;
   const currentCairoMins = getCairoMinutesOfDay();
-  if (currentCairoMins < EVENING_END_MIN) return; // Closes at 07:00 PM (19:00)
+  if (currentCairoMins < EVENING_END_MIN || currentCairoMins >= EVENING_END_MIN + 35) return; // Closes strictly in 07:00 - 07:35 PM Cairo window
   await sendLiveBroadcastClosingReport('session_time_ended_19');
 }
 
@@ -8409,8 +9416,11 @@ async function checkFocusedGlobalMarketAutoPilot() {
   isCheckingAutoPilot = true;
 
   try {
-    // Sync cloud state first so if another container (`ais-pre` or `ais-dev`) just sent a signal, we know immediately!
+    // Sync cloud state first so if another container (`ais-pre` or `ais-dev`) just sent a signal or report, we know immediately!
     await loadStateFromCloudAndDisk();
+    if (await isSecondaryContainerYieldingToPrimary()) {
+      return;
+    }
 
     const isMarketOpen = isGlobalForexMarketOpen();
     autoPilot.marketOpenStatus = isMarketOpen;
@@ -8462,6 +9472,7 @@ async function checkFocusedGlobalMarketAutoPilot() {
 
           sig.status = finalOutcome;
           sig.resultSent = true;
+          publishRobotLiveFeedDoc().catch(() => {});
           await updateTelegramSignalResult(
             autoPilot.botToken,
             autoPilot.chatId,
@@ -8490,6 +9501,17 @@ async function checkFocusedGlobalMarketAutoPilot() {
     }
     if (stateChanged) {
       await saveState();
+    }
+
+    // Keep Firestore robot_feed/live synchronized with current session/warmup/active signal state every ~20s
+    const liveFeedWorking = getRobotWorkingStatusForMode('VIP_WITH_MPB');
+    const liveFeedWarmup = getWarmupStatus();
+    const liveFeedSig = (liveFeedWorking.isActive && !liveFeedWarmup.isWarmup)
+      ? getLiveRobotActiveSignal('VIP_WITH_MPB')
+      : null;
+    const desiredFeedKey = `${liveFeedSig?.id || 'NONE'}:${liveFeedSig?.status || ''}:${liveFeedWorking.isActive}:${liveFeedWarmup.isWarmup}`;
+    if (desiredFeedKey !== lastFirestoreFeedSigKey || Date.now() - lastFirestoreFeedPushAtMs > 20_000) {
+      publishRobotLiveFeedDoc().catch(() => {});
     }
 
     // 0. 11:00 AM Morning Opening Greeting & 6-Pair Readiness Scan
@@ -8637,6 +9659,7 @@ async function pollTelegramBotIncomingForwards() {
             autoSent: true
           };
           signalsStore.unshift(newSignal);
+          publishRobotLiveFeedDoc().catch(() => {});
           saveState();
 
           await sendTelegramMessage(
@@ -8677,10 +9700,9 @@ setInterval(() => {
   pollOnboardingTelegramBotUpdates();
 }, 2500);
 
-// 24/7 Permanent Keep-Alive: Pings external Cloud Run URL + localhost every 45s so container never enters idle sleep
+// Keep-Alive: Pings localhost every 45s without waking external duplicate containers
 setInterval(() => {
   fetch('http://localhost:3000/api/health').catch(() => {});
-  fetch('https://ais-pre-vplsbzvt35dzg6l6qdryd4-317188159968.europe-west2.run.app/api/health').catch(() => {});
 }, 45 * 1000);
 
 async function startServer() {
@@ -9353,6 +10375,7 @@ async function startServer() {
   // Verify Google Firebase ID token server-side and exchange for Express Admin session token
   app.post('/api/admin/firebase-login', async (req, res) => {
     const idToken = String(req.body?.idToken || '').trim();
+    const refreshToken = String(req.body?.refreshToken || '').trim();
     if (!idToken || idToken.length < 40) {
       return res.status(400).json({ ok: false, error: 'رمز تحقق Google غير صالح.' });
     }
@@ -9360,63 +10383,44 @@ async function startServer() {
       return res.status(503).json({ ok: false, error: 'إعدادات التحقق من Firebase غير مكتملة على الخادم.' });
     }
     try {
-      const verifyResp = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ idToken })
-        }
-      );
-      const verifyData: any = await verifyResp.json().catch(() => ({}));
-      const userObj = Array.isArray(verifyData?.users) ? verifyData.users[0] : null;
-
-      let jwtClaims: any = null;
-      if (verifyResp.ok && userObj) {
-        try {
-          const parts = idToken.split('.');
-          if (parts.length === 3) {
-            jwtClaims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-          }
-        } catch (_e) {}
-      }
-
-      const providerUsers: any[] = Array.isArray(userObj?.providerUserInfo) ? userObj.providerUserInfo : [];
-      const googleProvider = providerUsers.find((p: any) => p?.providerId === 'google.com' && p?.email);
-      const identityEmails: any[] = Array.isArray(jwtClaims?.firebase?.identities?.email)
-        ? jwtClaims.firebase.identities.email
-        : [];
-      const candidates = Array.from(
-        new Set(
-          [
-            userObj?.email,
-            jwtClaims?.email,
-            identityEmails[0],
-            googleProvider?.email,
-            providerUsers.find((p: any) => p?.email)?.email
-          ]
-            .map((e: any) => String(e || '').trim().toLowerCase())
-            .filter(Boolean)
-        )
-      );
-
-      const email = candidates.find((e) => ADMIN_EMAILS.includes(e)) || '';
-      const emailVerified = Boolean(
-        userObj?.emailVerified ||
-          jwtClaims?.email_verified === true ||
-          (googleProvider && googleProvider.email)
-      );
-
-      if (!verifyResp.ok || !userObj || !email || !emailVerified) {
+      const verified = await verifyFirebaseIdTokenAsAdmin(idToken);
+      if (!verified.ok || !verified.email) {
         return res.status(403).json({ ok: false, error: 'حساب Google غير مصرح له بصلاحيات المشرف.' });
       }
 
-      const token = issueAdminSessionToken(email);
+      saveServerFirebaseAdminTokens({
+        idToken,
+        refreshToken,
+        email: verified.email
+      });
+      publishRobotLiveFeedDoc().catch(() => {});
+
+      const token = issueAdminSessionToken(verified.email);
       setAdminSessionCookie(req, res, token);
-      return res.json({ ok: true, token, email });
+      return res.json({ ok: true, token, email: verified.email });
     } catch (_err) {
       return res.status(502).json({ ok: false, error: 'تعذر التحقق من جلسة Google عبر الخادم.' });
     }
+  });
+
+  // Refresh server-side Firebase Admin token cache so 24/7 Firestore robot_feed/live pushes work even with no browser open
+  app.post('/api/admin/firebase-token-sync', requireAdminAuth, async (req, res) => {
+    const idToken = String(req.body?.idToken || '').trim();
+    const refreshToken = String(req.body?.refreshToken || '').trim();
+    if (!idToken || idToken.length < 40) {
+      return res.status(400).json({ ok: false, error: 'Invalid Firebase idToken' });
+    }
+    const verified = await verifyFirebaseIdTokenAsAdmin(idToken);
+    if (!verified.ok) {
+      return res.status(403).json({ ok: false, error: 'Forbidden' });
+    }
+    saveServerFirebaseAdminTokens({
+      idToken,
+      refreshToken,
+      email: verified.email
+    });
+    publishRobotLiveFeedDoc().catch(() => {});
+    return res.json({ ok: true, cloudPushReady: true });
   });
 
   app.post('/api/admin/logout', (req, res) => {
@@ -9592,14 +10596,14 @@ async function startServer() {
     res.json({
       ok: true,
       script,
-      version: 'v5.5',
+      version: 'v6.2',
       serverOrigin,
       fallbackOrigins,
       embeddedApiKey: embeddedApiKey || 'غير مضمّن'
     });
   });
 
-  // Quotex Floating Robot Live API Endpoint (Option A: Strictly verifies ACTIVE member in Express backend)
+  // Quotex Floating Robot Live API Endpoint (Strictly verifies ACTIVE member in Express or Firestore hashed license)
   app.options('/api/quotex-robot/feed', (_req, res) => {
     res.sendStatus(204);
   });
@@ -9618,13 +10622,16 @@ async function startServer() {
       });
     }
 
-    // Strict Registered ACTIVE Member Verification ONLY (No demo/master test keys allowed)
+    // Strict Registered ACTIVE Member Verification (Express cache OR Firestore robot_licenses fallback)
     const cleanKeyUpper = apiKey.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase();
-    const member = subscribersStore.find(
+    let member = subscribersStore.find(
       s =>
         (s.robotApiKey || '').replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase() === cleanKeyUpper ||
         (s.brokerAccountId && s.brokerAccountId.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase() === cleanKeyUpper)
     );
+    if (!member) {
+      member = (await lookupRobotLicenseInFirestore(cleanKeyUpper)) || undefined;
+    }
 
     if (!member) {
       return res.status(403).json({
@@ -10002,13 +11009,16 @@ async function startServer() {
     }
     const apiKey = String(req.query.apiKey || '').trim();
     const cleanKeyUpper = apiKey.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase();
-    const member = cleanKeyUpper
+    let member = cleanKeyUpper
       ? subscribersStore.find(
           s =>
             (s.robotApiKey || '').replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase() === cleanKeyUpper ||
             (s.brokerAccountId && s.brokerAccountId.replace(/[\s\u200B-\u200F\u202A-\u202E\uFEFF]+/g, '').toUpperCase() === cleanKeyUpper)
         )
       : undefined;
+    if (!member && cleanKeyUpper) {
+      member = (await lookupRobotLicenseInFirestore(cleanKeyUpper)) || undefined;
+    }
 
     const todayStr = getCurrentEgyptDateString(new Date());
     const todayTradingSignals = signalsStore.filter(s => {
@@ -10570,6 +11580,7 @@ async function startServer() {
     if (signalsStore.length > 50) {
       signalsStore.pop();
     }
+    publishRobotLiveFeedDoc().catch(() => {});
     saveState();
 
     res.json({
@@ -10711,6 +11722,7 @@ async function startServer() {
         // 1. Deliver to Floating Robot (App Store & Firestore)
         if (sendToFloating) {
           signalsStore = [newSignal, ...signalsStore.filter(s => s.id !== newSignal.id)].slice(0, 50);
+          publishRobotLiveFeedDoc().catch(() => {});
           try {
             await saveState();
           } catch (saveErr) {
@@ -10788,6 +11800,7 @@ async function startServer() {
           if (target.status !== 'PENDING' || target.resultSent) return;
           target.status = outcome === 'DRAW' ? 'DRAW' : outcome;
           target.resultSent = true;
+          publishRobotLiveFeedDoc().catch(() => {});
           target.formattedMessage = appendResultToSignalMessage(target.formattedMessage, target.status);
           await saveState();
 

@@ -165,6 +165,25 @@ export async function getCurrentFirebaseIdToken(): Promise<string | null> {
   }
 }
 
+export async function getCurrentFirebaseSessionTokens(): Promise<{
+  idToken: string;
+  refreshToken: string;
+} | null> {
+  if (!auth.currentUser) return null;
+  if (!isVerifiedAdminUser(auth.currentUser)) {
+    const resolved = await resolveUserAdminIdentityAsync(auth.currentUser, null, false);
+    if (!resolved.ok) return null;
+  }
+  try {
+    const idToken = await auth.currentUser.getIdToken();
+    const refreshToken = String(auth.currentUser.refreshToken || '').trim();
+    if (!idToken) return null;
+    return { idToken, refreshToken };
+  } catch (_e) {
+    return null;
+  }
+}
+
 export function subscribeFirebaseAdminAuth(callback: (isFbAdmin: boolean) => void): () => void {
   getRedirectResult(auth)
     .then(async (res) => {
@@ -956,12 +975,43 @@ function getCairoScheduleSnapshot() {
   const cairoHour = Number(map.hour) % 24;
   const cairoMinute = Number(map.minute);
   const totalMins = cairoHour * 60 + cairoMinute;
-  // VIP & Robot evening session: 16:30 (990) to 19:00 (1140) Cairo time
+  // Morning session: 10:30 (630) to 13:00 (780); Evening VIP session: 16:30 (990) to 19:00 (1140)
+  const inMorningWindow = totalMins >= 10 * 60 + 30 && totalMins < 13 * 60;
+  const inMorningWarmup = totalMins >= 10 * 60 + 30 && totalMins < 10 * 60 + 38;
   const inEveningVipWindow = totalMins >= 16 * 60 + 30 && totalMins < 19 * 60;
+  const inTradingWindow = inMorningWindow || inEveningVipWindow;
+
+  let sessionStatusMsg = 'ساعات التداول نشطة';
+  let sessionLockReason = '';
+  if (!inTradingWindow) {
+    if (totalMins < 10 * 60 + 30) {
+      sessionLockReason = 'تبدأ الجلسة الصباحية يومياً الساعة 10:30 صباحاً بتوقيت القاهرة.';
+      sessionStatusMsg = 'الروبوت بانتظار الجلسة الصباحية 10:30 ص بتوقيت القاهرة';
+    } else if (totalMins < 16 * 60 + 30) {
+      sessionLockReason = 'انتهت الجلسة الصباحية — تبدأ الجلسة المسائية VIP الساعة 04:30 عصراً بتوقيت القاهرة.';
+      sessionStatusMsg = 'الروبوت بانتظار موعد الجلسة المسائية 04:30 م بتوقيت القاهرة';
+    } else {
+      sessionLockReason = 'انتهت جلسات اليوم — تبدأ الجلسة الصباحية غداً الساعة 10:30 صباحاً بتوقيت القاهرة.';
+      sessionStatusMsg = 'انتهت جلسات اليوم — نلتقي غداً الساعة 10:30 ص بتوقيت القاهرة';
+    }
+  } else if (inMorningWarmup) {
+    const rem = Math.max(1, 10 * 60 + 38 - totalMins);
+    sessionStatusMsg = `جاري مسح الأزواج الستة (استعداد ${rem} د) — الجلسة الصباحية`;
+  } else if (inMorningWindow) {
+    sessionStatusMsg = 'الجلسة الصباحية نشطة (10:30 ص - 01:00 م)';
+  } else {
+    sessionStatusMsg = 'الجلسة المسائية VIP نشطة (04:30 م - 07:00 م)';
+  }
+
   return {
     todayStr,
     marketOpen,
-    inEveningVipWindow
+    inMorningWindow,
+    inMorningWarmup,
+    inEveningVipWindow,
+    inTradingWindow,
+    sessionStatusMsg,
+    sessionLockReason
   };
 }
 
@@ -983,28 +1033,79 @@ export async function syncRobotPublicFeedToFirestore(
     warmupMinutesRemaining?: number;
     warmupReason?: string;
     tradingHoursMessage?: string;
+    forceClear?: boolean;
   }
 ): Promise<boolean> {
   if (!isFirebaseAdminSignedIn()) return false;
-  const latest = Array.isArray(signalsList) ? signalsList[0] || null : null;
-  const sanitizedSignal = latest
+  const sched = getCairoScheduleSnapshot();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const rawList = Array.isArray(signalsList) ? signalsList : [];
+  const candidate =
+    rawList.find(s => s && s.status === 'PENDING' && s.asset !== 'USD/JPY') ||
+    rawList.find(s => {
+      if (!s || s.status === 'PENDING' || s.status === 'DRAW' || s.asset === 'USD/JPY') return false;
+      const targetSec = Number(s.targetEntryTimestamp || 0);
+      return targetSec > 0 && nowSec - (targetSec + 60) >= 0 && nowSec - (targetSec + 60) <= 15;
+    }) ||
+    null;
+
+  const normalizedStatus = candidate
+    ? (candidate.status === 'WIN'
+        ? 'WIN'
+        : candidate.status === 'WIN_GALE1' || candidate.status === 'LOSS'
+        ? 'LOSS'
+        : String(candidate.status || 'PENDING'))
+    : '';
+
+  let sanitizedSignal = candidate
     ? {
-        id: String(latest.id || ''),
-        asset: String(latest.asset || ''),
-        direction: String(latest.direction || ''),
-        status: String(latest.status || 'PENDING'),
-        timeframe: String(latest.timeframe || 'M1'),
-        entryTime: String(latest.entryTime || ''),
-        entryMinute: String(latest.entryMinute || ''),
-        targetEntryTimestamp: Number(latest.targetEntryTimestamp || 0),
-        livePrice: String(latest.livePrice || ''),
-        createdAt: String(latest.createdAt || '')
+        id: String(candidate.id || ''),
+        asset: String(candidate.asset || ''),
+        direction: String(candidate.direction || ''),
+        status: normalizedStatus,
+        timeframe: String(candidate.timeframe || 'M1'),
+        entryTime: String(candidate.entryTime || ''),
+        entryMinute: String(candidate.entryMinute || ''),
+        targetEntryTimestamp: Number(candidate.targetEntryTimestamp || 0),
+        livePrice: String(candidate.livePrice || ''),
+        createdAt: String(candidate.createdAt || '')
       }
     : null;
+
+  if (!sanitizedSignal && !meta?.forceClear) {
+    try {
+      const existingSnap = await getDoc(doc(db, 'robot_feed', 'live'));
+      if (existingSnap.exists()) {
+        const existingData: any = existingSnap.data();
+        let existingSig = existingData?.signal || null;
+        if (!existingSig && typeof existingData?.payload === 'string') {
+          try {
+            existingSig = JSON.parse(existingData.payload)?.activeSignal || null;
+          } catch (_e) {}
+        }
+        if (existingSig && existingSig.status === 'PENDING' && existingSig.id) {
+          const exTarget = Number(existingSig.targetEntryTimestamp || 0);
+          const exAgeSec = existingSig.createdAt
+            ? Math.floor((Date.now() - new Date(existingSig.createdAt).getTime()) / 1000)
+            : 0;
+          if (exAgeSec <= 150 && (!exTarget || (exTarget - nowSec >= -65 && exTarget - nowSec <= 180))) {
+            sanitizedSignal = existingSig;
+          }
+        }
+      }
+    } catch (_e) {}
+  }
 
   const updatedAt = new Date().toISOString();
   const payloadObj = {
     updatedAt,
+    marketOpen: meta?.marketOpen ?? sched.marketOpen,
+    isTradingHours: meta?.isTradingHours ?? sched.inTradingWindow,
+    isLockedOutsideHours: meta?.isLockedOutsideHours ?? !sched.inTradingWindow,
+    lockReason: meta?.lockReason ?? sched.sessionLockReason,
+    workingHoursText: meta?.workingHoursText || 'الصباحية: 10:30 ص - 01:00 م | المسائية VIP: 04:30 م - 07:00 م',
+    isWarmup: meta?.isWarmup ?? sched.inMorningWarmup,
+    tradingHoursMessage: meta?.tradingHoursMessage ?? sched.sessionStatusMsg,
     ...(meta || {}),
     activeSignal: sanitizedSignal
   };
@@ -1134,8 +1235,8 @@ export async function fetchRobotFeedFromFirestore(apiKey?: string): Promise<any>
 
   const feedAgeMs = feedDoc?.updatedAt ? Date.now() - new Date(feedDoc.updatedAt).getTime() : Infinity;
   const useFeedSession = feedAgeMs < 120000 && typeof feedMeta.isTradingHours === 'boolean';
-  const isTradingHours = useFeedSession ? Boolean(feedMeta.isTradingHours) : sched.inEveningVipWindow;
-  const isLockedOutsideHours = useFeedSession ? Boolean(feedMeta.isLockedOutsideHours) : !sched.inEveningVipWindow;
+  const isTradingHours = useFeedSession ? Boolean(feedMeta.isTradingHours) : sched.inTradingWindow;
+  const isLockedOutsideHours = useFeedSession ? Boolean(feedMeta.isLockedOutsideHours) : !sched.inTradingWindow;
 
   return {
     ok: true,
@@ -1149,14 +1250,10 @@ export async function fetchRobotFeedFromFirestore(apiKey?: string): Promise<any>
     isMarketOpen: sched.marketOpen,
     isTradingHours,
     isLockedOutsideHours,
-    lockReason: useFeedSession
-      ? (feedMeta.lockReason || '')
-      : (!sched.inEveningVipWindow ? 'جلسة VIP والروبوت تعمل يومياً من 04:30 عصراً حتى 07:00 مساءً بتوقيت القاهرة.' : ''),
-    workingHoursText: feedMeta.workingHoursText || '04:30 م - 07:00 م بتوقيت القاهرة',
-    isWarmup: useFeedSession ? Boolean(feedMeta.isWarmup) : false,
-    tradingHoursMessage: useFeedSession
-      ? (feedMeta.tradingHoursMessage || '')
-      : (sched.inEveningVipWindow ? 'ساعات التداول نشطة (04:30 م - 07:00 م)' : 'الروبوت بانتظار موعد الجلسة المسائية 04:30 م بتوقيت القاهرة'),
+    lockReason: useFeedSession ? (feedMeta.lockReason || '') : sched.sessionLockReason,
+    workingHoursText: feedMeta.workingHoursText || 'الصباحية: 10:30 ص - 01:00 م | المسائية VIP: 04:30 م - 07:00 م',
+    isWarmup: useFeedSession ? Boolean(feedMeta.isWarmup) : sched.inMorningWarmup,
+    tradingHoursMessage: useFeedSession ? (feedMeta.tradingHoursMessage || '') : sched.sessionStatusMsg,
     member: {
       name: licenseDoc.memberLabel || 'عضو ZAD FX',
       status: licenseDoc.status,

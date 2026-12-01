@@ -84,6 +84,7 @@ import {
   signOutFirebaseAdmin,
   canWriteFirestoreAsAdmin,
   getCurrentFirebaseIdToken,
+  getCurrentFirebaseSessionTokens,
   loadCloudPlans,
   loadCloudContactLinks,
   loadCloudRobotSettings,
@@ -448,22 +449,56 @@ export default function App() {
     setActiveView('visitor');
   };
 
+  const lastServerFirebaseSyncRef = React.useRef<number>(0);
+
+  const syncFirebaseTokensToServer = async (expressTok: string, force = false): Promise<void> => {
+    if (!expressTok || !canWriteFirestoreAsAdmin()) return;
+    if (!force && Date.now() - lastServerFirebaseSyncRef.current < 20 * 60 * 1000) return;
+    const tokens = await getCurrentFirebaseSessionTokens();
+    if (!tokens?.idToken) return;
+    try {
+      const res = await fetch('/api/admin/firebase-token-sync', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${expressTok}`
+        },
+        body: JSON.stringify({
+          idToken: tokens.idToken,
+          refreshToken: tokens.refreshToken
+        })
+      });
+      if (res.ok) {
+        lastServerFirebaseSyncRef.current = Date.now();
+      }
+    } catch (_e) {}
+  };
+
   const ensureExpressAdminToken = async (forceRefresh = false): Promise<string> => {
-    if (!forceRefresh && adminTokenRef.current) return adminTokenRef.current;
-    const idToken = await getCurrentFirebaseIdToken();
+    if (!forceRefresh && adminTokenRef.current) {
+      syncFirebaseTokensToServer(adminTokenRef.current).catch(() => {});
+      return adminTokenRef.current;
+    }
+    const tokens = await getCurrentFirebaseSessionTokens();
+    const idToken = tokens?.idToken || (await getCurrentFirebaseIdToken());
     if (!idToken) return '';
     try {
       const res = await fetch('/api/admin/firebase-login', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken })
+        body: JSON.stringify({
+          idToken,
+          refreshToken: tokens?.refreshToken || ''
+        })
       });
       const ct = res.headers.get('content-type') || '';
       if (res.ok && ct.includes('application/json')) {
         const data = await res.json().catch(() => ({}));
         if (data?.ok && data.token) {
           adminTokenRef.current = data.token;
+          lastServerFirebaseSyncRef.current = Date.now();
           setAdminToken(data.token);
           setIsAdminAuthenticated(true);
           return data.token;
@@ -1128,20 +1163,25 @@ export default function App() {
         }));
       }
 
-      // Mirror live active signal & session state to Firestore robot_feed/live on signal change or every 30s
-      if (canWriteFirestoreAsAdmin() && Array.isArray(data.signals)) {
+      // Mirror live active signal & session state to Firestore robot_feed/live on signal change or every 15s (only from verified admin session)
+      if (data.isAdmin && canWriteFirestoreAsAdmin() && Array.isArray(data.signals)) {
         const topSig = data.signals[0];
         const sigKey = topSig ? `${topSig.id}:${topSig.status}:${topSig.targetEntryTimestamp || 0}` : 'NONE';
         if (
           sigKey !== lastRobotFeedMirrorRef.current.sigKey ||
-          Date.now() - lastRobotFeedMirrorRef.current.ts > 30000
+          (topSig?.status === 'PENDING' && Date.now() - lastRobotFeedMirrorRef.current.ts > 15000) ||
+          Date.now() - lastRobotFeedMirrorRef.current.ts > 60000
         ) {
           lastRobotFeedMirrorRef.current = { sigKey, ts: Date.now() };
           syncRobotPublicFeedToFirestore(data.signals, {
             marketOpen: Boolean(data.autopilot?.marketOpenStatus ?? true),
-            workingHoursText: '04:30 م - 07:00 م بتوقيت القاهرة'
+            workingHoursText: 'الصباحية: 10:30 ص - 01:00 م | المسائية VIP: 04:30 م - 07:00 م'
           }).catch(() => {});
         }
+      }
+
+      if (data.isAdmin && activeToken && canWriteFirestoreAsAdmin()) {
+        syncFirebaseTokensToServer(activeToken).catch(() => {});
       }
 
       // Mirror live server state into Firestore periodically when signed in as Firebase Admin
@@ -1167,7 +1207,7 @@ export default function App() {
 
   useEffect(() => {
     fetchSignals();
-    const pollMs = effectiveIsAdmin ? 4000 : 10000;
+    const pollMs = effectiveIsAdmin ? 2500 : 10000;
     const timer = setInterval(() => fetchSignals(), pollMs);
     return () => clearInterval(timer);
   }, [adminToken, isFirebaseAdmin, isAdminAuthenticated]);
@@ -2724,7 +2764,7 @@ export default function App() {
       setSignals(remaining);
       if (canWriteFirestoreAsAdmin()) {
         await deleteSignalFromFirestore(id);
-        await syncRobotPublicFeedToFirestore(remaining);
+        await syncRobotPublicFeedToFirestore(remaining, { forceClear: true });
       }
     } catch (_e) {
       // Ignore
