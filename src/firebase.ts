@@ -431,15 +431,18 @@ export const SYSTEM_STATE_DOC_PATH = 'system_state';
 export const SYSTEM_STATE_DOC_ID = 'zad_main_state_v1';
 export const PLATFORM_PLANS_DOC_ID = 'platform_plans';
 export const PLATFORM_LINKS_DOC_ID = 'platform_contact_links';
+export const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
 export const PLATFORM_SUBSCRIBERS_DOC_ID = 'platform_subscribers';
 export const TELEGRAM_BOT_STATE_DOC_ID = 'telegram_bot_state';
 
 let inMemoryCachedPlans: any[] | null = null;
 let inMemoryCachedLinks: any | null = null;
+let inMemoryCachedForexNews: any[] | null = null;
 let inMemoryCachedSubscribers: any[] | null = null;
 let lastSyncedAdminMirrorSig = '';
 let lastSyncedPlansSig = '';
 let lastSyncedLinksSig = '';
+let lastSyncedForexNewsSig = '';
 let lastSyncedSubscribersSig = '';
 let lastSyncedRobotFeedSig = '';
 
@@ -591,6 +594,65 @@ export async function loadCloudContactLinks<T = any>(): Promise<T | null> {
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, fullPath);
     return inMemoryCachedLinks as T | null;
+  }
+}
+
+export async function saveCloudForexNews(newsList: any[], skipMainMirror = false): Promise<boolean> {
+  if (!Array.isArray(newsList)) return false;
+  inMemoryCachedForexNews = newsList;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
+
+  const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_FOREX_NEWS_DOC_ID}`;
+  try {
+    const nowIso = new Date().toISOString();
+    const serialized = JSON.stringify(newsList.slice(0, 120));
+    if (serialized.length > 495000) return false;
+    if (serialized !== lastSyncedForexNewsSig) {
+      await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_FOREX_NEWS_DOC_ID), {
+        updatedAt: nowIso,
+        payload: serialized,
+      });
+      lastSyncedForexNewsSig = serialized;
+    }
+
+    if (!skipMainMirror) {
+      try {
+        const mainState = await readMainStateDoc();
+        if (mainState) {
+          mainState.forexNews = newsList.slice(0, 120);
+          await writeMainStateDoc(mainState);
+        }
+      } catch (_ignore) {}
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, fullPath);
+    return false;
+  }
+}
+
+export async function loadCloudForexNews<T = any[]>(): Promise<T | null> {
+  const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_FOREX_NEWS_DOC_ID}`;
+  try {
+    const publicDoc = await fetchFirestoreDocRestOrSdk(SYSTEM_STATE_DOC_PATH, PLATFORM_FOREX_NEWS_DOC_ID);
+    if (publicDoc && typeof publicDoc.payload === 'string') {
+      const parsed = JSON.parse(publicDoc.payload);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        inMemoryCachedForexNews = parsed;
+        return parsed as T;
+      }
+    }
+    if (isFirebaseAdminSignedIn()) {
+      const parsedMain = await readMainStateDoc();
+      if (parsedMain && Array.isArray(parsedMain.forexNews) && parsedMain.forexNews.length > 0) {
+        inMemoryCachedForexNews = parsedMain.forexNews;
+        return parsedMain.forexNews as T;
+      }
+    }
+    return inMemoryCachedForexNews as T | null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, fullPath);
+    return inMemoryCachedForexNews as T | null;
   }
 }
 

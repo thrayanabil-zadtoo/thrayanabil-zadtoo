@@ -30,7 +30,7 @@ import {
   DEFAULT_VIP_BOT_TOKEN,
   DEFAULT_VIP_CHAT_ID
 } from './ZadtooAdminLiveBroadcast';
-import { db, isFirebaseAdminSignedIn } from '../firebase';
+import { db, isFirebaseAdminSignedIn, loadCloudForexNews, saveCloudForexNews } from '../firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 interface ZadtooForexNewsPageProps {
@@ -105,10 +105,10 @@ export const ZadtooForexNewsPage: React.FC<ZadtooForexNewsPageProps> = ({
     return () => clearInterval(timer);
   }, []);
 
-  // Fetch news from auto-purging server API first, then Firestore / active fallback
+  // Fetch news from auto-purging server API first, then Firestore / local cache
   const fetchNews = async () => {
     setIsLoading(true);
-    let loaded = false;
+    let activeLoaded: ForexNewsItem[] = [];
 
     // 1. Server API first (auto-purges expired news & syncs upcoming calendar)
     try {
@@ -117,48 +117,53 @@ export const ZadtooForexNewsPage: React.FC<ZadtooForexNewsPageProps> = ({
       if (res.ok && contentType.includes('application/json')) {
         const data = await res.json();
         if (data.ok && Array.isArray(data.news) && data.news.length > 0) {
-          setNews(filterActiveForexNews(data.news));
-          loaded = true;
+          activeLoaded = filterActiveForexNews(data.news, 0);
         }
       }
     } catch (_serverErr) {
-      // fallback
+      // fallback to Firestore
     }
 
-    // 2. Fallback to persistent Firestore if server is unreachable and admin is signed in
-    if (!loaded && isFirebaseAdminSignedIn()) {
+    // 2. Fallback to persistent Firestore (public platform_forex_news + Admin zad_main_state_v1)
+    if (activeLoaded.length === 0) {
       try {
-        const docRef = doc(db, 'system_state', 'zad_main_state_v1');
-        const snap = await getDoc(docRef);
-        if (snap.exists()) {
-          const d = snap.data();
-          if (d?.payload) {
-            const parsed = JSON.parse(d.payload);
-            if (Array.isArray(parsed.forexNews) && parsed.forexNews.length > 0) {
-              setNews(filterActiveForexNews(parsed.forexNews));
-              loaded = true;
-            }
+        const cloudNews = await loadCloudForexNews<ForexNewsItem[]>();
+        if (Array.isArray(cloudNews) && cloudNews.length > 0) {
+          activeLoaded = filterActiveForexNews(cloudNews, 0);
+        }
+      } catch (_firestoreErr) {}
+    }
+
+    // 3. Fallback to cached active items in localStorage if server and Firestore returned nothing
+    if (activeLoaded.length === 0) {
+      try {
+        const cachedRaw = localStorage.getItem('cached_forex_news');
+        if (cachedRaw) {
+          const parsedCache = JSON.parse(cachedRaw);
+          if (Array.isArray(parsedCache)) {
+            activeLoaded = filterActiveForexNews(parsedCache, 0);
           }
         }
-      } catch (_firestoreErr) {
-        // fallback
-      }
+      } catch (_e) {}
     }
 
-    // 3. Ensure upcoming events exist; fallback to active weekly schedule
-    setNews(prev => {
-      const cleaned = filterActiveForexNews(prev);
-      if (cleaned.length === 0) {
-        return filterActiveForexNews(INITIAL_WEEKLY_FOREX_NEWS);
-      }
-      return cleaned;
-    });
+    if (activeLoaded.length > 0) {
+      setNews(activeLoaded);
+      try {
+        localStorage.setItem('cached_forex_news', JSON.stringify(activeLoaded));
+      } catch (_e) {}
+    } else {
+      setNews(prev => filterActiveForexNews(prev, 0));
+    }
 
     setIsLoading(false);
   };
 
   useEffect(() => {
     fetchNews();
+  }, [isAdmin]);
+
+  useEffect(() => {
     const refreshTimer = setInterval(() => {
       setNews(prev => {
         const activeOnly = filterActiveForexNews(prev, 0);
@@ -403,11 +408,12 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
           const parsed = d?.payload ? JSON.parse(d.payload) : {};
           const currentList = Array.isArray(parsed.forexNews) && parsed.forexNews.length > 0
             ? parsed.forexNews
-            : [...INITIAL_WEEKLY_FOREX_NEWS];
+            : [...news];
           const exists = currentList.some((n: any) => n.id === item.id);
-          parsed.forexNews = exists
+          const updatedCloudNews = exists
             ? currentList.map((n: any) => (n.id === item.id ? updatedItem : n))
             : [updatedItem, ...currentList];
+          parsed.forexNews = updatedCloudNews;
           const serialized = JSON.stringify(parsed);
           if (serialized.length <= 495000) {
             await setDoc(docRef, {
@@ -415,6 +421,7 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
               payload: serialized
             });
           }
+          await saveCloudForexNews(updatedCloudNews, true).catch(() => false);
         } catch (_e) {}
       }
 
@@ -521,7 +528,7 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
         return nextList;
       });
 
-      // 3. Sync to persistent Firestore (doc: zad_main_state_v1) when signed in as admin
+      // 3. Sync to persistent Firestore (public platform_forex_news + zad_main_state_v1) when signed in as admin
       if (isFirebaseAdminSignedIn()) {
         try {
           const docRef = doc(db, 'system_state', 'zad_main_state_v1');
@@ -530,7 +537,7 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
           const parsed = d?.payload ? JSON.parse(d.payload) : {};
           const currentList: any[] = Array.isArray(parsed.forexNews) && parsed.forexNews.length > 0
             ? parsed.forexNews
-            : [...INITIAL_WEEKLY_FOREX_NEWS];
+            : [...news];
           const existsInDb = currentList.some((n: any) => n.id === savedItem!.id);
           const updatedList = existsInDb
             ? currentList.map((n: any) => (n.id === savedItem!.id ? savedItem : n))
@@ -543,6 +550,7 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
               payload: serialized
             });
           }
+          await saveCloudForexNews(updatedList, true).catch(() => false);
         } catch (_e) {}
       }
 
@@ -599,8 +607,9 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
         const parsed = d?.payload ? JSON.parse(d.payload) : {};
         const currentList: any[] = Array.isArray(parsed.forexNews) && parsed.forexNews.length > 0
           ? parsed.forexNews
-          : [...INITIAL_WEEKLY_FOREX_NEWS];
-        parsed.forexNews = currentList.filter((n: any) => n.id !== id);
+          : [...news];
+        const filteredCloud = currentList.filter((n: any) => n.id !== id);
+        parsed.forexNews = filteredCloud;
         const serialized = JSON.stringify(parsed);
         if (serialized.length <= 495000) {
           await setDoc(docRef, {
@@ -608,6 +617,7 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
             payload: serialized
           });
         }
+        await saveCloudForexNews(filteredCloud, true).catch(() => false);
       } catch (_e) {}
     }
 
@@ -622,99 +632,129 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
   // Handle Seed Weekly
   const handleSeedWeekly = async () => {
     if (!isAdmin) return;
-    if (!window.confirm('هل تريد إعادة تعيين الأجندة وتحميل جدول الأخبار القياسية الأسبوعية المحدثة؟')) return;
-
-    setNews(INITIAL_WEEKLY_FOREX_NEWS);
-    try {
-      localStorage.setItem('cached_forex_news', JSON.stringify(INITIAL_WEEKLY_FOREX_NEWS));
-    } catch (_e) {}
+    if (!window.confirm('هل تريد إعادة تحميل وتحديث جدول الأخبار الاقتصادية القادمة؟')) return;
 
     try {
-      fetch('/api/forex-news/seed-weekly', {
+      const res = await fetch('/api/forex-news/seed-weekly', {
         method: 'POST',
         credentials: 'include',
         headers: getAuthHeaders(false)
-      }).catch(() => {});
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = await res.json();
+        if (data?.ok && Array.isArray(data.news)) {
+          const active = filterActiveForexNews(data.news, 0);
+          setNews(active);
+          try {
+            localStorage.setItem('cached_forex_news', JSON.stringify(active));
+          } catch (_e) {}
+          if (isFirebaseAdminSignedIn()) {
+            await saveCloudForexNews(active, false).catch(() => false);
+          }
+          setBroadcastFeedback({
+            id: 'seed',
+            success: true,
+            msg: `✅ تم تحديث وتحميل ${active.length} خبراً اقتصادياً قادماً بنجاح!`
+          });
+          setTimeout(() => setBroadcastFeedback(null), 5000);
+          return;
+        }
+      }
     } catch (_e) {}
 
-    if (isFirebaseAdminSignedIn()) {
-      try {
-        const docRef = doc(db, 'system_state', 'zad_main_state_v1');
-        const snap = await getDoc(docRef);
-        const d = snap.exists() ? snap.data() : null;
-        const parsed = d?.payload ? JSON.parse(d.payload) : {};
-        parsed.forexNews = INITIAL_WEEKLY_FOREX_NEWS;
-        const serialized = JSON.stringify(parsed);
-        if (serialized.length <= 495000) {
-          await setDoc(docRef, {
-            updatedAt: new Date().toISOString(),
-            payload: serialized
-          });
-        }
-      } catch (_e) {}
-    }
-
-    setBroadcastFeedback({
-      id: 'seed',
-      success: true,
-      msg: '✅ تمت استعادة وتحميل جدول الأخبار القياسية الأسبوعية بنجاح!'
-    });
-    setTimeout(() => setBroadcastFeedback(null), 5000);
+    // On static hosting (fx.zadtoo.com), fall back to live cloud/cache refresh instead of expired static seed
+    await handleAutoFetchNews(false);
   };
 
   // Auto-fetch breaking news and high-impact economic calendar releases automatically
   const handleAutoFetchNews = async (silent = false) => {
     setIsAutoFetching(true);
     try {
-      const res = await fetch('/api/forex-news/auto-fetch', {
-        method: 'POST',
-        credentials: 'include',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ forceRefresh: true })
-      });
-      const data = await res.json();
-      if (data.ok && Array.isArray(data.news)) {
-        setNews(data.news);
-        localStorage.setItem('cached_forex_news', JSON.stringify(data.news));
+      let fetchedList: ForexNewsItem[] = [];
+      let fetchedFrom = '';
 
-        // Sync directly to Firestore when signed in as admin
-        if (isFirebaseAdminSignedIn()) {
-          try {
-            const docRef = doc(db, 'system_state', 'zad_main_state_v1');
-            const snap = await getDoc(docRef);
-            const d = snap.exists() ? snap.data() : null;
-            const parsed = d?.payload ? JSON.parse(d.payload) : {};
-            parsed.forexNews = data.news;
-            const serialized = JSON.stringify(parsed);
-            if (serialized.length <= 495000) {
-              await setDoc(docRef, {
-                updatedAt: new Date().toISOString(),
-                payload: serialized
-              });
+      // 1. Try Express Backend API first (POST auto-fetch for Admin, GET /api/forex-news for Visitor)
+      try {
+        const res = isAdmin
+          ? await fetch('/api/forex-news/auto-fetch', {
+              method: 'POST',
+              credentials: 'include',
+              headers: getAuthHeaders(),
+              body: JSON.stringify({ forceRefresh: true })
+            })
+          : await fetch('/api/forex-news');
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = await res.json();
+          if (data.ok && Array.isArray(data.news)) {
+            fetchedList = filterActiveForexNews(data.news, 0);
+            fetchedFrom = 'server';
+          }
+        }
+      } catch (_apiErr) {}
+
+      // 2. Fallback on static hosting (fx.zadtoo.com) -> read live upcoming news directly from Firestore
+      if (fetchedList.length === 0) {
+        const cloudNews = await loadCloudForexNews<ForexNewsItem[]>().catch(() => null);
+        if (Array.isArray(cloudNews) && cloudNews.length > 0) {
+          fetchedList = filterActiveForexNews(cloudNews, 0);
+          if (fetchedList.length > 0) {
+            fetchedFrom = 'cloud';
+            // Also keep public platform_forex_news mirrored if signed in as admin
+            if (isFirebaseAdminSignedIn()) {
+              saveCloudForexNews(fetchedList, true).catch(() => false);
             }
-          } catch (_fErr) {}
+          }
+        }
+      }
+
+      // 3. Fallback to active cached news if server & Firestore yielded empty
+      if (fetchedList.length === 0) {
+        try {
+          const cachedRaw = localStorage.getItem('cached_forex_news');
+          if (cachedRaw) {
+            const parsed = JSON.parse(cachedRaw);
+            if (Array.isArray(parsed)) {
+              fetchedList = filterActiveForexNews(parsed, 0);
+              if (fetchedList.length > 0) fetchedFrom = 'cache';
+            }
+          }
+        } catch (_e) {}
+      }
+
+      if (fetchedList.length > 0) {
+        setNews(fetchedList);
+        try {
+          localStorage.setItem('cached_forex_news', JSON.stringify(fetchedList));
+        } catch (_e) {}
+
+        if (fetchedFrom === 'server' && isFirebaseAdminSignedIn()) {
+          saveCloudForexNews(fetchedList, true).catch(() => false);
         }
 
         if (!silent) {
           setBroadcastFeedback({
             id: 'autofetch-success',
             success: true,
-            msg: `⚡ تم فحص وجلب وتحديث ${data.count} من الأخبار الاقتصادية العاجلة بدقة التواقيت (القاهرة 🇪🇬 ومكة 🕋 وغرينتش 🌍)!`
+            msg: `⚡ تم فحص وجلب وتحديث ${fetchedList.length} من الأخبار الاقتصادية العاجلة بدقة التواقيت (القاهرة 🇪🇬 ومكة 🕋 وغرينتش 🌍)!`
           });
           setTimeout(() => setBroadcastFeedback(null), 6000);
         }
-      } else {
-        throw new Error(data.error || 'فشل جلب الأخبار');
+      } else if (!silent) {
+        setBroadcastFeedback({
+          id: 'autofetch-empty',
+          success: false,
+          msg: '⚠️ لا توجد أخبار اقتصادية قادمة متاحة في السحابة حالياً أو لم يتم مزامنة الخادم بعد — تأكد من فتح الخادم أو أضف خبراً عاجلاً يدوياً.'
+        });
+        setTimeout(() => setBroadcastFeedback(null), 6000);
       }
     } catch (_err) {
-      // Fallback: load canonical initial weekly news
-      setNews(INITIAL_WEEKLY_FOREX_NEWS);
-      localStorage.setItem('cached_forex_news', JSON.stringify(INITIAL_WEEKLY_FOREX_NEWS));
       if (!silent) {
         setBroadcastFeedback({
-          id: 'autofetch-fallback',
-          success: true,
-          msg: '⚡ تم تحديث ومزامنة جدول الأخبار والتقويم الاقتصادي بنجاح!'
+          id: 'autofetch-error',
+          success: false,
+          msg: '⚠️ تعذر الاتصال بمصدر الأخبار حالياً، يرجى المحاولة بعد قليل.'
         });
         setTimeout(() => setBroadcastFeedback(null), 5000);
       }

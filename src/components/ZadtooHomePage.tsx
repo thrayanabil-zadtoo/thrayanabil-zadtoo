@@ -17,6 +17,7 @@ import {
   Flame
 } from 'lucide-react';
 import { ForexNewsItem, INITIAL_WEEKLY_FOREX_NEWS, filterActiveForexNews } from '../types/forexNews';
+import { loadCloudForexNews } from '../firebase';
 
 interface ZadtooHomePageProps {
   onStartNow: () => void;
@@ -50,20 +51,31 @@ export const ZadtooHomePage: React.FC<ZadtooHomePageProps> = ({
     let isMounted = true;
 
     const loadLatestNews = async () => {
+      let loadedActive: ForexNewsItem[] | null = null;
       try {
         const res = await fetch('/api/forex-news');
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();
           if (data.ok && Array.isArray(data.news)) {
-            const active = filterActiveForexNews(data.news, 0);
-            if (isMounted) {
-              setNewsList(active);
-            }
+            loadedActive = filterActiveForexNews(data.news, 0);
           }
         }
       } catch (_err) {
-        // Keep current active list
+        // Fallback to cloud Firestore below
+      }
+
+      if (!loadedActive || loadedActive.length === 0) {
+        try {
+          const cloudNews = await loadCloudForexNews<ForexNewsItem[]>();
+          if (Array.isArray(cloudNews) && cloudNews.length > 0) {
+            loadedActive = filterActiveForexNews(cloudNews, 0);
+          }
+        } catch (_cloudErr) {}
+      }
+
+      if (isMounted && loadedActive && loadedActive.length > 0) {
+        setNewsList(loadedActive);
       }
     };
 

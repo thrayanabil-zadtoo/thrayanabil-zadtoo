@@ -343,6 +343,7 @@ function decodeFirestoreRestFields(fields: Record<string, any> | undefined): Rec
 
 const SERVER_INSTANCE_ID = crypto.randomUUID().slice(0, 8);
 const MAIN_STATE_DOC_ID = 'zad_main_state_v1';
+const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
 const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
 let firestoreWriteBackoffUntilMs = 0;
 let lastFirestoreQuotaWarnAtMs = 0;
@@ -2204,6 +2205,9 @@ async function cleanupAndAutoUpdateForexNews(options?: {
     console.log(`[Forex News 🗞️] Auto-sync complete: purged=${purged} expired, added=${added}, updated=${updated}, active=${forexNewsStore.length}.`);
     await saveState();
   }
+  if (purged > 0 || added > 0 || updated > 0 || !lastCloudSyncedForexNewsHash) {
+    syncForexNewsToFirestoreCloud(forexNewsStore).catch(() => {});
+  }
 
   return { added, updated, purged };
 }
@@ -2949,6 +2953,7 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
       if (resp.ok) {
         lastCloudStateSaveAtMs = Date.now();
         lastCloudSyncedContentHash = contentFingerprint;
+        syncForexNewsToFirestoreCloud(state.forexNews || forexNewsStore).catch(() => {});
       } else {
         const errTxt = await resp.text().catch(() => '');
         handleServerFirestoreWriteStatus('syncStateToFirestoreCloud', resp.status, errTxt);
@@ -2961,6 +2966,89 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
   })();
 
   return cloudStateSaveInFlight;
+}
+
+let lastCloudForexNewsSaveAtMs = 0;
+let lastCloudSyncedForexNewsHash = '';
+let cloudForexNewsSaveInFlight: Promise<void> | null = null;
+
+async function syncForexNewsToFirestoreCloud(newsList: ForexNewsItem[], force = false): Promise<void> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return;
+  if (!force && Date.now() - lastCloudForexNewsSaveAtMs < 60_000 && lastCloudSyncedForexNewsHash) return;
+  if (cloudForexNewsSaveInFlight) return cloudForexNewsSaveInFlight;
+
+  cloudForexNewsSaveInFlight = (async () => {
+    try {
+      const idToken = await getServerAdminFirebaseIdToken();
+      if (!idToken) return;
+
+      const activeList = filterActiveForexNews(Array.isArray(newsList) ? newsList : [], 0)
+        .sort((a, b) => (a.targetEpochMs || 0) - (b.targetEpochMs || 0))
+        .slice(0, 120);
+
+      const contentFingerprint = crypto
+        .createHash('sha1')
+        .update(
+          JSON.stringify(
+            activeList.map(item => ({
+              id: item.id,
+              title: item.title,
+              currency: item.currency,
+              impact: item.impact,
+              eventDate: item.eventDate,
+              timeGmt: item.timeGmt,
+              targetEpochMs: item.targetEpochMs,
+              previous: item.previous || '',
+              forecast: item.forecast || '',
+              actual: item.actual || '',
+              expectedImpact: item.expectedImpact,
+              isBroadcasted: Boolean(item.isBroadcasted)
+            }))
+          )
+        )
+        .digest('hex');
+
+      if (contentFingerprint === lastCloudSyncedForexNewsHash && lastCloudForexNewsSaveAtMs > 0) {
+        return;
+      }
+
+      const payloadStr = JSON.stringify(activeList);
+      if (payloadStr.length > 490_000) return;
+
+      const nowIso = new Date().toISOString();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 3500);
+      const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${PLATFORM_FOREX_NEWS_DOC_ID}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          fields: {
+            updatedAt: toFirestoreRestValue(nowIso),
+            payload: toFirestoreRestValue(payloadStr)
+          }
+        }),
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+
+      if (resp.ok) {
+        lastCloudForexNewsSaveAtMs = Date.now();
+        lastCloudSyncedForexNewsHash = contentFingerprint;
+      } else {
+        const errTxt = await resp.text().catch(() => '');
+        handleServerFirestoreWriteStatus('syncForexNewsToFirestoreCloud', resp.status, errTxt);
+      }
+    } catch (_e) {
+      // Best-effort public news mirror
+    } finally {
+      cloudForexNewsSaveInFlight = null;
+    }
+  })();
+
+  return cloudForexNewsSaveInFlight;
 }
 
 async function saveState(opts?: { forceCloud?: boolean; skipCloud?: boolean }): Promise<boolean> {
@@ -12280,6 +12368,7 @@ async function startServer() {
     };
     forexNewsStore.unshift(newItem);
     await saveState();
+    syncForexNewsToFirestoreCloud(forexNewsStore, true).catch(() => {});
     res.json({ ok: true, item: newItem });
   });
 
@@ -12328,6 +12417,7 @@ async function startServer() {
       }
 
       await saveState();
+      syncForexNewsToFirestoreCloud(forexNewsStore, true).catch(() => {});
       res.json({ ok: true, item: updatedItem });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err.message || 'خطأ أثناء حفظ وتعديل الخبر' });
@@ -12342,6 +12432,7 @@ async function startServer() {
     if (idx !== -1) {
       forexNewsStore.splice(idx, 1);
       await saveState();
+      syncForexNewsToFirestoreCloud(forexNewsStore, true).catch(() => {});
     }
     res.json({ ok: true });
   });
@@ -12378,6 +12469,7 @@ async function startServer() {
   app.post('/api/forex-news/seed-weekly', requireAdminAuth, async (_req, res) => {
     forexNewsStore = filterActiveForexNews(INITIAL_WEEKLY_FOREX_NEWS);
     await cleanupAndAutoUpdateForexNews({ forceRemote: true });
+    syncForexNewsToFirestoreCloud(forexNewsStore, true).catch(() => {});
     res.json({ ok: true, count: forexNewsStore.length, news: forexNewsStore });
   });
 

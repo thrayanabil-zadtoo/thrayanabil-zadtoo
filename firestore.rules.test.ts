@@ -24,7 +24,7 @@ assertRulePresent(/match \/robot_licenses\/\{licenseHash\}[\s\S]*allow create:[\
 assertRulePresent(/match \/robot_licenses\/\{licenseHash\}[\s\S]*allow update:[\s\S]*isAdmin\(\)/, 'Admin-only update on robot_licenses');
 assertRulePresent(/match \/robot_licenses\/\{licenseHash\}[\s\S]*allow delete:[\s\S]*isAdmin\(\)/, 'Admin-only delete on robot_licenses');
 // 4. PII Isolation & SHA-256 hash enforcement
-assertRulePresent(/allow get: if isValidId\(docId\) && \(isAdmin\(\) \|\| docId in \['platform_plans', 'platform_contact_links'\]\);/, 'PII isolation on system_state');
+assertRulePresent(/allow get: if isValidId\(docId\) && \(isAdmin\(\) \|\| docId in \['platform_plans', 'platform_contact_links', 'platform_forex_news'\]\);/, 'PII isolation on system_state');
 assertRulePresent(/function isValidLicenseHash\(hash\)[\s\S]*\^\[\da-f\]\{64\}\$|\[a-f0-9\]\{64\}/, '64-hex SHA-256 license hash guard');
 assertRulePresent(/allow list: if false;/, 'List queries disabled');
 // 5. Validation helpers and affectedKeys().hasOnly guards

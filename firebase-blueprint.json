@@ -116,7 +116,7 @@
   "firestore": {
     "/system_state/{docId}": {
       "schema": "AppState",
-      "description": "Platform state storage (public plans/links vs admin-restricted bot tokens, user PII, and system state)"
+      "description": "Platform state storage (public plans/links/forex news vs admin-restricted bot tokens, user PII, and system state)"
     },
     "/robot_feed/{docId}": {
       "schema": "RobotFeed",
