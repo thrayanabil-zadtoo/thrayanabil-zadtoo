@@ -4553,8 +4553,8 @@ export function evaluateFourIndicatorConfluence(
       (rsi >= 68 || Boolean(srContext?.isBearishReversal)) &&
       lastCandle.close < lastCandle.open;
 
-    // Guard 1: ADX (14) Sideways Chop Filter (>= 19 normal, >= 22 late Friday) + Mandatory DI Bias
-    const minAdxRequired = isFridayLateThinSession ? 22 : 19;
+    // Guard 1: ADX (14) Sideways Chop Filter (>= 19 WITH_MPB, >= 22 WITHOUT_MPB or late Friday) + Mandatory DI Bias
+    const minAdxRequired = isFridayLateThinSession || !hasMpbInDir ? 22 : 19;
     if (!adxData.insufficientData && adxData.adx < minAdxRequired) {
       return {
         ok: false,
@@ -4580,7 +4580,30 @@ export function evaluateFourIndicatorConfluence(
       }
     }
 
-    // Guard 2: Strict EMA 50 (M1) + Higher-Timeframe M5 Trend Alignment (NO && loophole)
+    // Guard 1.5: Strict RSI Overbought/Oversold Chase Protection (no CALL chasing above 65, no PUT chasing below 35)
+    if (dir === 'CALL' && !isVerifiedExtremeSupportBounce && rsi > 65) {
+      return {
+        ok: false,
+        blockReason: `حماية تشبّع RSI: الشراء محظور عند تشبّع شرائي (${rsi.toFixed(1)} > 65)`,
+        bonuses
+      };
+    }
+    if (dir === 'PUT' && !isVerifiedExtremeResistanceBounce && rsi < 35) {
+      return {
+        ok: false,
+        blockReason: `حماية تشبّع RSI: البيع محظور عند تشبّع بيعي (${rsi.toFixed(1)} < 35)`,
+        bonuses
+      };
+    }
+
+    // Guard 2: Strict EMA 50 (M1) + Higher-Timeframe M5 Trend Alignment (strictly block WITHOUT_MPB on NEUTRAL M5)
+    if (!hasMpbInDir && htfData.htfM5Trend === 'NEUTRAL') {
+      return {
+        ok: false,
+        blockReason: `حماية بدون MPB: اتجاه 5 دقائق (M5) محايد — يشترط ترند صاعد أو هابط واضح`,
+        bonuses
+      };
+    }
     if (dir === 'CALL' && !isVerifiedExtremeSupportBounce) {
       if (htfData.htfM5Trend === 'BEARISH') {
         return {
@@ -4596,10 +4619,10 @@ export function evaluateFourIndicatorConfluence(
           bonuses
         };
       }
-      if (htfData.htfM5Trend === 'NEUTRAL' && !hasMpbInDir && !srContext?.isTestingSupport) {
+      if (htfData.htfM5Trend === 'NEUTRAL' && !hasMpbInDir) {
         return {
           ok: false,
-          blockReason: `اتجاه 5 دقائق محايد بدون اختراق MPB أو ارتداد دعم مؤكد`,
+          blockReason: `اتجاه 5 دقائق محايد بدون اختراق MPB مؤكد`,
           bonuses
         };
       }
@@ -4618,10 +4641,10 @@ export function evaluateFourIndicatorConfluence(
           bonuses
         };
       }
-      if (htfData.htfM5Trend === 'NEUTRAL' && !hasMpbInDir && !srContext?.isTestingResistance) {
+      if (htfData.htfM5Trend === 'NEUTRAL' && !hasMpbInDir) {
         return {
           ok: false,
-          blockReason: `اتجاه 5 دقائق محايد بدون كسر MPB أو ارتداد مقاومة مؤكدة`,
+          blockReason: `اتجاه 5 دقائق محايد بدون كسر MPB مؤكد`,
           bonuses
         };
       }
@@ -4724,10 +4747,10 @@ export function evaluateFourIndicatorConfluence(
       matchedList.push(`مؤشر ATR (${atr.toFixed(5)} سيولة وزخم نشط)`);
     }
 
-    // Pillar 3: RSI (14) Momentum Alignment (strictly excludes overextended extremes & neutral chop)
+    // Pillar 3: RSI (14) Momentum Alignment (strictly blocks overbought >65 CALL & oversold <35 PUT)
     const rsiMatched = testDirection === 'CALL'
-      ? ((rsi >= 52 && rsi <= 72) || (rsi <= 38 && rsi >= 18 && Boolean(srContext?.isTestingSupport)))
-      : ((rsi <= 48 && rsi >= 28) || (rsi >= 62 && rsi <= 82 && Boolean(srContext?.isTestingResistance)));
+      ? ((rsi >= 52 && rsi <= 65) || (rsi <= 35 && rsi >= 18 && Boolean(srContext?.isTestingSupport) && Boolean(srContext?.isBullishReversal)))
+      : ((rsi <= 48 && rsi >= 35) || (rsi >= 65 && rsi <= 82 && Boolean(srContext?.isTestingResistance) && Boolean(srContext?.isBearishReversal)));
     if (rsiMatched) {
       additionalCount += 1;
       matchedList.push(`مؤشر RSI (${rsi.toFixed(1)} ${testDirection === 'CALL' ? 'ميل صعودي' : 'ميل هبوطي'})`);
@@ -4790,7 +4813,7 @@ export function evaluateFourIndicatorConfluence(
     const callHasMpb = momentumPause.isDetected && momentumPause.direction === 'CALL';
     const callHasSrTrigger =
       Boolean(srContext?.isTestingSupport) &&
-      (Boolean(srContext?.isBullishReversal) || rsi <= 38);
+      (Boolean(srContext?.isBullishReversal) || rsi <= 35);
     const callHasTrigger = callHasMpb || callHasSrTrigger;
 
     if (callHasMpb) {
@@ -4802,8 +4825,8 @@ export function evaluateFourIndicatorConfluence(
       callMatched.push(`مؤشر ATR (${atr.toFixed(5)} سيولة نشطة)`);
     }
     const rsiCall =
-      (rsi >= 52 && rsi <= 72) ||
-      (rsi <= 38 && rsi >= 18 && Boolean(srContext?.isTestingSupport));
+      (rsi >= 52 && rsi <= 65) ||
+      (rsi <= 35 && rsi >= 18 && Boolean(srContext?.isTestingSupport) && Boolean(srContext?.isBullishReversal));
     if (rsiCall) {
       callMatched.push(`مؤشر RSI (${rsi.toFixed(1)} ميل صعودي)`);
     }
@@ -4816,7 +4839,7 @@ export function evaluateFourIndicatorConfluence(
     const putHasMpb = momentumPause.isDetected && momentumPause.direction === 'PUT';
     const putHasSrTrigger =
       Boolean(srContext?.isTestingResistance) &&
-      (Boolean(srContext?.isBearishReversal) || rsi >= 62);
+      (Boolean(srContext?.isBearishReversal) || rsi >= 65);
     const putHasTrigger = putHasMpb || putHasSrTrigger;
 
     if (putHasMpb) {
@@ -4828,8 +4851,8 @@ export function evaluateFourIndicatorConfluence(
       putMatched.push(`مؤشر ATR (${atr.toFixed(5)} سيولة نشطة)`);
     }
     const rsiPut =
-      (rsi <= 48 && rsi >= 28) ||
-      (rsi >= 62 && rsi <= 82 && Boolean(srContext?.isTestingResistance));
+      (rsi <= 48 && rsi >= 35) ||
+      (rsi >= 65 && rsi <= 82 && Boolean(srContext?.isTestingResistance) && Boolean(srContext?.isBearishReversal));
     if (rsiPut) {
       putMatched.push(`مؤشر RSI (${rsi.toFixed(1)} ميل هبوطي)`);
     }
@@ -4846,10 +4869,10 @@ export function evaluateFourIndicatorConfluence(
     // Require MPB (>=3/4), OR full 4/4 S/R confluence, OR extreme oversold/overbought S/R bounce (eliminates weak 3/4 S/R noise)
     const callCoreEligible =
       (callHasMpb && callMatched.length >= 3) ||
-      (callHasSrTrigger && (callMatched.length >= 4 || (callMatched.length >= 3 && rsi <= 38)));
+      (callHasSrTrigger && (callMatched.length >= 4 || (callMatched.length >= 3 && rsi <= 35)));
     const putCoreEligible =
       (putHasMpb && putMatched.length >= 3) ||
-      (putHasSrTrigger && (putMatched.length >= 4 || (putMatched.length >= 3 && rsi >= 62)));
+      (putHasSrTrigger && (putMatched.length >= 4 || (putMatched.length >= 3 && rsi >= 65)));
 
     if (callCoreEligible && (!putCoreEligible || callMatched.length >= putMatched.length)) {
       guardResult = evaluateInstitutionalGuard('CALL', callHasMpb);
@@ -8238,8 +8261,8 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     const currentMinuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}:${now.getUTCMinutes()}`;
     if (lastVipDispatchedMinute === currentMinuteKey) return;
 
-    // 0. Strict Mutex Guard: Never allow consecutive signals within 170s
-    if (lastVipSignalDispatchedAtMs > 0 && Date.now() - lastVipSignalDispatchedAtMs < 170_000) {
+    // 0. Strict Mutex Guard: Never allow consecutive signals within 240s (4 mins)
+    if (lastVipSignalDispatchedAtMs > 0 && Date.now() - lastVipSignalDispatchedAtMs < 240_000) {
       return;
     }
 
@@ -8251,8 +8274,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     }
 
     // 2. Strict Post-Trade Cooldown Guard:
-    // Must wait at least 2 full minutes (120 seconds) AFTER the currently open trade has closed!
-    // Prevents consecutive minute 2, 3, 4 signal spamming.
+    // Wait at least 3.5 full minutes (210 seconds) AFTER trade close to focus on 6-10 selective high-quality trades per session.
     const latestVip = signalsStore.find(
       s => s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || Boolean(s.vipTelegramMessageId)
     );
@@ -8262,8 +8284,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
         ? (latestVip.targetEntryTimestamp + 60) * 1000
         : (latestVip.createdAt ? new Date(latestVip.createdAt).getTime() + 60 * 1000 : 0);
 
-      // If the trade candle is still open or within 2 minutes after close, never dispatch another signal
-      if (Date.now() < tradeCloseTimeMs + 120 * 1000) {
+      if (Date.now() < tradeCloseTimeMs + 210 * 1000) {
         return;
       }
     }
@@ -8287,15 +8308,26 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       allowed.some(p => p === s.pair || p.replace('/', '') === s.pair.replace('/', ''))
     );
 
-    // Filter snapshots that strictly meet high-quality confluence & institutional rules (excluding news spikes, dead dojis, & sideways chop)
+    const nowMsForPairCooldown = Date.now();
+    // Filter snapshots that strictly meet high-quality confluence & institutional rules (plus 10-min per-pair cooldown)
     const qualifyingSnapshots = allowedSnapshots.filter(s => {
       if (s.isNewsSpike) return false;
-      if (s.adx14 !== undefined && s.adx14 < 19) return false;
       const conf = s.fourIndicatorConfluence;
       if (!conf || conf.institutionalFilterBlocked || !conf.isSignalTriggered || !conf.candidateDirection) return false;
+      const hasMpb = Boolean(conf.momentumPauseMatched && s.momentumPauseBreakout?.isDetected);
+      const minAdx = hasMpb ? 19 : 22;
+      if (s.adx14 !== undefined && s.adx14 < minAdx) return false;
+
+      // Per-pair 10-minute cooldown to avoid repeated revenge/chop re-entries on the same pair
+      const recentlyTradedSamePair = signalsStore.slice(0, 6).some(prev => {
+        if (prev.asset !== s.pair) return false;
+        const prevTs = prev.createdAt ? new Date(prev.createdAt).getTime() : 0;
+        return prevTs > 0 && nowMsForPairCooldown - prevTs < 10 * 60 * 1000;
+      });
+      if (recentlyTradedSamePair) return false;
+
       const count = conf.supportingCount || 0;
       if (count >= 4) return true;
-      // With hardened Option 3, 3/4 requires healthy ATR + either MPB breakout OR confirmed S/R bounce trigger (never bare ATR+ST+RSI!)
       const hasTrigger = Boolean(conf.momentumPauseMatched) || Boolean(s.supportResistance?.isConfirmed);
       return count === 3 && conf.atrMatched && hasTrigger;
     });
