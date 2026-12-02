@@ -1136,31 +1136,11 @@ function buildNewsTelegramMessage(item: ForexNewsItem): string {
               <span className="text-slate-400 text-[11px]">الأهمية:</span>
               <button
                 type="button"
-                onClick={() => setSelectedImpact('ALL')}
-                className={`px-2 py-0.5 rounded-md cursor-pointer ${
-                  selectedImpact === 'ALL' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                الكل
-              </button>
-              <button
-                type="button"
                 onClick={() => setSelectedImpact('high')}
-                className={`px-2 py-0.5 rounded-md cursor-pointer flex items-center gap-1 ${
-                  selectedImpact === 'high' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold' : 'text-slate-400 hover:text-rose-400'
-                }`}
+                className="px-2.5 py-0.5 rounded-md cursor-pointer flex items-center gap-1 bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold"
               >
                 <Flame className="w-3 h-3 text-rose-500" />
-                <span>عالي الأهمية فقط 🔴</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedImpact('medium')}
-                className={`px-2 py-0.5 rounded-md cursor-pointer ${
-                  selectedImpact === 'medium' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold' : 'text-slate-400 hover:text-amber-400'
-                }`}
-              >
-                متوسط 🟡
+                <span>الأخبار عالية الأهمية فقط 🔴</span>
               </button>
             </div>
 

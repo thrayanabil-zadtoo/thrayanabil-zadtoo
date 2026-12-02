@@ -92,7 +92,7 @@ export const ZadtooHomePage: React.FC<ZadtooHomePageProps> = ({
     if (!newsList || newsList.length === 0) return null;
 
     const upcoming = newsList
-      .filter(n => n && typeof n.targetEpochMs === 'number' && n.targetEpochMs > nowMs)
+      .filter(n => n && n.impact === 'high' && typeof n.targetEpochMs === 'number' && n.targetEpochMs > nowMs)
       .sort((a, b) => a.targetEpochMs - b.targetEpochMs);
 
     if (upcoming.length === 0) return null;
@@ -194,73 +194,69 @@ export const ZadtooHomePage: React.FC<ZadtooHomePageProps> = ({
                   onClick={onExploreNews}
                   role="button"
                   tabIndex={0}
-                  className="w-full mt-2 p-2 sm:px-3.5 sm:py-2.5 bg-gradient-to-r from-slate-950 via-slate-900 to-[#0F172A] border border-rose-500/40 hover:border-rose-400 rounded-xl shadow-md transition-all cursor-pointer group hover:scale-[1.01] active:scale-[0.99] select-none text-right"
+                  className="w-full mt-2 p-3 sm:px-4 sm:py-3 bg-gradient-to-r from-slate-950 via-slate-900 to-[#0F172A] border border-rose-500/40 hover:border-rose-400 rounded-2xl shadow-md transition-all cursor-pointer group hover:scale-[1.01] active:scale-[0.99] select-none text-right overflow-hidden"
                   title="انقر لعرض تفاصيل الخبر والتوصية والمفكرة الاقتصادية الكاملة"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    {/* Right side: Breaking badge + Recommendation Pair & Action */}
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[11px] font-black shrink-0">
-                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
-                        <span>توصية الخبر الحي ⚡</span>
-                      </span>
-
-                      {/* The recommendation pair & direction */}
-                      {activeNewsItem.recommendation ? (
-                        <div className="flex items-center gap-1.5 font-bold">
-                          <span className="text-white font-black font-mono-num text-xs sm:text-sm">
-                            {activeNewsItem.recommendation.pair}
-                          </span>
-                          {activeNewsItem.recommendation.action === 'BUY' ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-black shadow-xs">
-                              <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
-                              <span>صعود (BUY) 🟢</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-500/40 text-rose-300 text-[11px] font-black shadow-xs">
-                              <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
-                              <span>هبوط (SELL) 🔴</span>
-                            </span>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="text-white font-bold text-xs truncate max-w-[200px]">
-                          {activeNewsItem.title}
+                  <div className="flex flex-col gap-2 text-xs w-full">
+                    {/* Top Row: Breaking badge + Recommendation Pair & Action + Event Title */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[11px] font-black shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                          <span>توصية الخبر الحي ⚡</span>
                         </span>
-                      )}
 
-                      {/* News Event brief title */}
-                      <span className="hidden sm:inline-block text-[11px] text-slate-400 font-medium truncate max-w-[190px]">
-                        ({activeNewsItem.title})
-                      </span>
+                        {activeNewsItem.recommendation ? (
+                          <div className="flex items-center gap-1.5 font-bold">
+                            <span className="text-white font-black font-mono-num text-xs sm:text-sm">
+                              {activeNewsItem.recommendation.pair}
+                            </span>
+                            {activeNewsItem.expectedImpact === 'neutral' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[11px] font-black shadow-xs">
+                                <span>مراقبة الصدور ⚖️</span>
+                              </span>
+                            ) : activeNewsItem.recommendation.action === 'BUY' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-black shadow-xs">
+                                <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>صعود (BUY) 🟢</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-500/40 text-rose-300 text-[11px] font-black shadow-xs">
+                                <TrendingDown className="w-3.5 h-3.5 text-rose-400" />
+                                <span>هبوط (SELL) 🔴</span>
+                              </span>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <ArrowLeft className="w-3.5 h-3.5 text-slate-400 group-hover:text-rose-400 group-hover:-translate-x-0.5 transition-transform shrink-0" />
                     </div>
 
-                    {/* Left side: GMT Time + Status Badge (قادم / منتهي) + Live Countdown */}
-                    <div className="flex items-center gap-2 font-mono-num shrink-0 mr-auto">
-                      {/* GMT Time */}
-                      <span className="flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded-md font-bold">
-                        <Clock className="w-3 h-3 text-amber-400" />
-                        <span>{activeNewsItem.timeGmt} GMT</span>
+                    {/* Event brief title (visible clearly on mobile & desktop) */}
+                    <div className="text-[11px] text-slate-300 font-semibold truncate w-full">
+                      {activeNewsItem.title}
+                    </div>
+
+                    {/* Bottom Row: Day + Cairo & GMT Time + Status Badge + Live Countdown (wraps cleanly on mobile) */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-800/80 font-mono-num w-full">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded-md font-bold max-w-full">
+                        <Clock className="w-3 h-3 text-amber-400 shrink-0" />
+                        <span className="truncate">{activeNewsItem.eventDayArabic} · {activeNewsItem.timeCairo} مصر · {activeNewsItem.timeGmt} GMT</span>
                       </span>
 
-                      {/* Status Badge: قادم or منتهي */}
-                      {countdownInfo && (
+                      <div className="flex items-center gap-1.5 shrink-0 mr-auto">
                         <span className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold border ${countdownInfo.badgeColor}`}>
                           {countdownInfo.badgeText}
                         </span>
-                      )}
 
-                      {/* Live Countdown Timer based on local clock */}
-                      {countdownInfo && (
-                        <div className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 border border-slate-700 text-white font-black text-xs">
+                        <div className="flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-slate-800/90 border border-slate-700 text-white font-black text-xs whitespace-nowrap">
                           {!countdownInfo.isExpired && <span className="text-slate-400 text-[10px]">متبقي:</span>}
                           <span className={countdownInfo.isExpired ? 'text-slate-400 text-[11px]' : 'text-emerald-400 font-bold'}>
                             {countdownInfo.timerText}
                           </span>
                         </div>
-                      )}
-
-                      <ArrowLeft className="w-3.5 h-3.5 text-slate-400 group-hover:text-rose-400 group-hover:-translate-x-0.5 transition-transform" />
+                      </div>
                     </div>
                   </div>
                 </div>

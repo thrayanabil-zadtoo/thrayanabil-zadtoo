@@ -1989,15 +1989,16 @@ let contactLinksStore: PlatformContactLinks = { ...INITIAL_CONTACT_LINKS };
 let paymentMethodsStore: PaymentMethodConfig[] = [...INITIAL_PAYMENT_METHODS];
 
 let lastRemoteForexNewsFetchMs = 0;
+let lastForexFactoryFetchMs = 0;
 
 function translateEconomicTitleToArabic(rawTitle: string, currency: string): { titleAr: string; categoryAr: string } {
   const t = rawTitle.toLowerCase();
   let categoryAr = 'أخبار اقتصادية';
   if (t.includes('cpi') || t.includes('inflation') || t.includes('ppi') || t.includes('pce')) categoryAr = 'التضخم والأسعار';
-  else if (t.includes('rate') || t.includes('fomc') || t.includes('monetary') || t.includes('minutes') || t.includes('boe') || t.includes('ecb') || t.includes('rba') || t.includes('boc') || t.includes('boj')) categoryAr = 'السياسة النقدية والفائدة';
-  else if (t.includes('employment') || t.includes('unemployment') || t.includes('jobless') || t.includes('payroll') || t.includes('nfp') || t.includes('claims')) categoryAr = 'الوظائف والبطالة';
+  else if (t.includes('rate') || t.includes('fomc') || t.includes('monetary') || t.includes('minutes') || t.includes('boe') || t.includes('ecb') || t.includes('rba') || t.includes('boc') || t.includes('boj') || t.includes('lagarde') || t.includes('powell')) categoryAr = 'السياسة النقدية والفائدة';
+  else if (t.includes('employment') || t.includes('unemployment') || t.includes('jobless') || t.includes('payroll') || t.includes('nfp') || t.includes('claims') || t.includes('earnings') || t.includes('adp')) categoryAr = 'الوظائف والأجور';
   else if (t.includes('retail')) categoryAr = 'الإنفاق الاستهلاكي';
-  else if (t.includes('pmi') || t.includes('ism') || t.includes('manufacturing') || t.includes('services')) categoryAr = 'النشاط الاقتصادي';
+  else if (t.includes('pmi') || t.includes('ism') || t.includes('manufacturing') || t.includes('services') || t.includes('factory orders') || t.includes('durable') || t.includes('sentiment') || t.includes('confidence')) categoryAr = 'النشاط الاقتصادي';
   else if (t.includes('gdp')) categoryAr = 'الناتج المحلي الإجمالي';
   else if (t.includes('trade')) categoryAr = 'التجارة والميزان التجاري';
   else if (t.includes('speaks') || t.includes('speech') || t.includes('testif') || t.includes('press conference')) categoryAr = 'تصريحات ومؤتمرات';
@@ -2014,17 +2015,29 @@ function translateEconomicTitleToArabic(rawTitle: string, currency: string): { t
   };
   const adj = currLabel[currency] || currency;
   let titleAr = `${rawTitle} (${currency})`;
-  if (t.includes('unemployment claims') || t.includes('jobless claims')) titleAr = `طلبات إعانة البطالة ${adj} الأسبوعية (${rawTitle})`;
+
+  if (t.includes('adp') && t.includes('employment')) titleAr = `التغير في وظائف القطاع الخاص الأمريكي (${rawTitle})`;
+  else if (t.includes('initial jobless claims') || t.includes('unemployment claims') || t.includes('jobless claims')) titleAr = `طلبات إعانة البطالة ${adj} الأسبوعية (${rawTitle})`;
+  else if (t.includes('non farm payroll') || t.includes('non-farm employment') || t.includes('nonfarm payroll')) titleAr = `تقرير الوظائف غير الزراعية ${adj} NFP (${rawTitle})`;
+  else if (t.includes('unemployment rate')) titleAr = `معدل البطالة ${adj} (${rawTitle})`;
+  else if (t.includes('average hourly earnings')) titleAr = `متوسط الأجور في الساعة ${adj} (${rawTitle})`;
+  else if (t.includes('employment change')) titleAr = `التغير في التوظيف ${adj} (${rawTitle})`;
   else if (t.includes('retail sales')) titleAr = `مؤشر مبيعات التجزئة ${adj} (${rawTitle})`;
-  else if (t.includes('cpi')) titleAr = `مؤشر أسعار المستهلكين / التضخم ${adj} (${rawTitle})`;
+  else if (t.includes('cpi') || t.includes('inflation rate')) titleAr = `مؤشر أسعار المستهلكين / التضخم ${adj} (${rawTitle})`;
   else if (t.includes('ppi')) titleAr = `مؤشر أسعار المنتجين ${adj} (${rawTitle})`;
+  else if (t.includes('ism services pmi')) titleAr = `مؤشر مديري المشتريات الخدمي الأمريكي (${rawTitle})`;
+  else if (t.includes('ism manufacturing pmi')) titleAr = `مؤشر مديري المشتريات الصناعي الأمريكي (${rawTitle})`;
+  else if (t.includes('ivey pmi')) titleAr = `مؤشر مديري المشتريات الكندي Ivey (${rawTitle})`;
   else if (t.includes('flash manufacturing pmi') || t.includes('manufacturing pmi')) titleAr = `مؤشر مديري المشتريات الصناعي ${adj} (${rawTitle})`;
   else if (t.includes('flash services pmi') || t.includes('services pmi')) titleAr = `مؤشر مديري المشتريات الخدمي ${adj} (${rawTitle})`;
-  else if (t.includes('non-farm') || t.includes('employment change')) titleAr = `تقرير التوظيف والتغير في العمالة ${adj} (${rawTitle})`;
+  else if (t.includes('michigan consumer sentiment') || t.includes('uom consumer sentiment')) titleAr = `مؤشر ثقة المستهلك الأمريكي (جامعة ميشيغان) (${rawTitle})`;
+  else if (t.includes('factory orders')) titleAr = `مؤشر طلبيات المصانع ${adj} (${rawTitle})`;
+  else if (t.includes('durable goods')) titleAr = `طلبيات السلع المعمرة ${adj} (${rawTitle})`;
   else if (t.includes('monetary policy') || t.includes('meeting minutes')) titleAr = `محضر السياسة النقدية والمركزي ${adj} (${rawTitle})`;
   else if (t.includes('official bank rate') || t.includes('interest rate') || t.includes('federal funds')) titleAr = `قرار أسعار الفائدة ${adj} (${rawTitle})`;
   else if (t.includes('gdp')) titleAr = `معدل النمو والناتج المحلي الإجمالي ${adj} (${rawTitle})`;
-  else if (t.includes('trade balance')) titleAr = `بيانات الميزان التجاري ${adj} (${rawTitle})`;
+  else if (t.includes('balance of trade') || t.includes('trade balance')) titleAr = `بيانات الميزان التجاري ${adj} (${rawTitle})`;
+  else if (t.includes('lagarde') && t.includes('speak')) titleAr = `خطاب رئيسة المركزي الأوروبي لاغارد (${rawTitle})`;
 
   return { titleAr, categoryAr };
 }
@@ -2042,9 +2055,118 @@ function getSafePairForNewsCurrency(currency: string): string {
   }
 }
 
+function formatTradingViewEconomicValue(val: any, unit?: string | null, scale?: string | null): string {
+  if (val === null || val === undefined || val === '') return '';
+  const num = Number(val);
+  if (!Number.isFinite(num)) return String(val).trim();
+  const formatted = Number(num.toFixed(2)).toString();
+  if (scale) return `${formatted}${String(scale).trim()}`;
+  if (unit === '%') return `${formatted}%`;
+  if (unit && String(unit).trim() && String(unit).trim().length <= 3 && unit !== 'A$' && unit !== '$') {
+    return `${formatted} ${String(unit).trim()}`;
+  }
+  return formatted;
+}
+
+function parseEconomicNumericValue(raw: string): number | null {
+  if (!raw) return null;
+  const cleaned = String(raw).replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
+  if (!cleaned) return null;
+  const n = Number(cleaned[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function buildNewsDirectionAndSummary(
+  currency: string,
+  rawTitle: string,
+  impactLevel: 'high' | 'medium',
+  previousStr: string,
+  forecastStr: string
+): {
+  expectedImpact: ForexNewsItem['expectedImpact'];
+  expectedMoveSummary: string;
+  recommendation: NonNullable<ForexNewsItem['recommendation']>;
+} {
+  const t = rawTitle.toLowerCase();
+  const recPair = getSafePairForNewsCurrency(currency);
+  const higherIsBearishForCurrency =
+    t.includes('unemployment rate') ||
+    t.includes('jobless claims') ||
+    t.includes('initial jobless') ||
+    t.includes('unemployment change');
+
+  const prevNum = parseEconomicNumericValue(previousStr);
+  const fcstNum = parseEconomicNumericValue(forecastStr);
+
+  let currencyBias: 'bullish' | 'bearish' | 'neutral' = 'neutral';
+  if (prevNum !== null && fcstNum !== null && Math.abs(fcstNum - prevNum) > 1e-6) {
+    const isUp = fcstNum > prevNum;
+    currencyBias = higherIsBearishForCurrency
+      ? (isUp ? 'bearish' : 'bullish')
+      : (isUp ? 'bullish' : 'bearish');
+  }
+
+  let expectedImpact: ForexNewsItem['expectedImpact'] = 'neutral';
+  let recAction: 'BUY' | 'SELL' = 'BUY';
+
+  if (currency === 'USD') {
+    if (currencyBias === 'bullish') {
+      expectedImpact = 'usd_bullish';
+      recAction = 'SELL'; // EUR/USD moves inverse to USD strength
+    } else if (currencyBias === 'bearish') {
+      expectedImpact = 'usd_bearish';
+      recAction = 'BUY'; // EUR/USD moves up on USD weakness
+    } else {
+      expectedImpact = 'neutral';
+      recAction = 'BUY';
+    }
+  } else {
+    const isQuotedInversePair = currency === 'CAD' || currency === 'CHF' || currency === 'JPY';
+    if (currencyBias === 'bullish') {
+      expectedImpact = 'currency_bullish';
+      recAction = isQuotedInversePair ? 'SELL' : 'BUY';
+    } else if (currencyBias === 'bearish') {
+      expectedImpact = 'currency_bearish';
+      recAction = isQuotedInversePair ? 'BUY' : 'SELL';
+    } else {
+      expectedImpact = 'neutral';
+      recAction = 'BUY';
+    }
+  }
+
+  const impactTag = impactLevel === 'high' ? 'عالي التأثير 🔴' : 'متوسط التأثير 🟡';
+  const biasText =
+    currencyBias === 'bullish'
+      ? `التقديرات (${forecastStr}) تشير لاحتمال دعم عملة ${currency} إذا جاءت النتيجة عند التوقعات أو أفضل.`
+      : currencyBias === 'bearish'
+      ? `التقديرات (${forecastStr} مقارنة بالسابق ${previousStr}) تميل نسبياً للضغط على ${currency} ما لم تفاجئ القراءة الفعلية.`
+      : `التوقعات متقاربة أو بدون تغيير جوهري عن السابق؛ الاتجاه الحاسم يتحدد بلحظة صدور الرقم الفعلي.`;
+
+  return {
+    expectedImpact,
+    expectedMoveSummary: `حدث اقتصادي ${impactTag} على عملة (${currency}). ${biasText}`,
+    recommendation: {
+      pair: recPair,
+      action: recAction,
+      entryStrategy: forecastStr
+        ? `مراقبة ${recPair} فور صدور النتيجة الفعلية ومقارنتها بالتوقع (${forecastStr}) والسابق (${previousStr || '-'})`
+        : `مراقبة ${recPair} فور صدور التصريح أو البيانات الفعلية`
+    }
+  };
+}
+
+function classifyTradingViewEventImpact(title: string, importance: number): 'high' | null {
+  const t = title.toLowerCase().trim();
+  const noiseRe = /4-week|8-week|17-week|bill auction|bond auction|mortgage|mba |ethanol|pork|rig count|car registration|foreign exchange reserves|4-week average|u6 |part time|full time|participation rate|ex transp|new orders|business activity|services prices|prices paid|inflation expectations|current conditions|consumer expectations|s\.a\.?$|all-sector|construction pmi|redbook|api crude|api gasoline|monthly unemployment|gov budget/i;
+  if (noiseRe.test(t)) return null;
+
+  return importance >= 1 ? 'high' : null;
+}
+
 /**
  * Automatically purges finished/expired economic news and fetches/updates upcoming economic events.
- * Runs cleanly on boot, every 5 minutes in background, and on demand via /api/forex-news & /api/forex-news/auto-fetch.
+ * Uses TradingView Economic Calendar API (no strict Cloudflare rate limits + accurate previous/forecast/scale)
+ * with ForexFactory JSON feed as secondary fallback, preventing same-timestamp event collisions.
  */
 async function cleanupAndAutoUpdateForexNews(options?: {
   forceRemote?: boolean;
@@ -2063,36 +2185,42 @@ async function cleanupAndAutoUpdateForexNews(options?: {
   let updated = 0;
 
   const candidateEvents: ForexNewsItem[] = [];
+  const candidateKeySet = new Set<string>();
+  const allowedCurrencies = new Set(['USD', 'EUR', 'GBP', 'AUD', 'CAD', 'CHF', 'JPY', 'XAU']);
 
-  const shouldFetchRemote = forceRemote || nowMs - lastRemoteForexNewsFetchMs > 20 * 60 * 1000;
+  const shouldFetchRemote = forceRemote || nowMs - lastRemoteForexNewsFetchMs > 15 * 60 * 1000;
   if (shouldFetchRemote) {
     lastRemoteForexNewsFetchMs = nowMs;
-    const feedUrls = [
-      'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
-      'https://nfs.faireconomy.media/ff_calendar_nextweek.json'
-    ];
-    const allowedCurrencies = new Set(['USD', 'EUR', 'GBP', 'AUD', 'CAD', 'CHF', 'JPY', 'XAU']);
 
-    for (const url of feedUrls) {
-      try {
-        const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 5500);
-        const resp = await fetch(url, {
-          signal: ctrl.signal,
-          headers: { Accept: 'application/json', 'User-Agent': 'ZADFX-CalendarSync/1.0' }
-        });
-        clearTimeout(tid);
-        if (!resp.ok) continue;
-        const rows = (await resp.json()) as any[];
-        if (!Array.isArray(rows)) continue;
-
+    // 1. Primary Source: TradingView Global Economic Calendar
+    try {
+      const fromIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
+      const toIso = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const tvUrl = `https://economic-calendar.tradingview.com/events?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}&countries=US,EU,GB,CA,AU,CH,JP`;
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 7000);
+      const resp = await fetch(tvUrl, {
+        signal: ctrl.signal,
+        headers: {
+          Accept: 'application/json',
+          Origin: 'https://www.tradingview.com',
+          Referer: 'https://www.tradingview.com/',
+          'User-Agent': 'Mozilla/5.0'
+        }
+      });
+      clearTimeout(tid);
+      if (resp.ok) {
+        const json: any = await resp.json().catch(() => null);
+        const rows = Array.isArray(json?.result) ? json.result : [];
         for (const row of rows) {
-          const rawCurr = String(row?.country || row?.currency || '').toUpperCase().trim();
-          const rawImpact = String(row?.impact || '').toLowerCase().trim();
+          const rawCurr = String(row?.currency || '').toUpperCase().trim();
           const rawTitle = String(row?.title || '').trim();
           const rawDate = String(row?.date || '').trim();
+          const impNum = Number(row?.importance);
           if (!rawCurr || !allowedCurrencies.has(rawCurr) || !rawTitle || !rawDate) continue;
-          if (rawImpact !== 'high' && rawImpact !== 'medium') continue;
+
+          const impactLevel = classifyTradingViewEventImpact(rawTitle, Number.isFinite(impNum) ? impNum : -1);
+          if (!impactLevel) continue;
 
           const parsedMs = Date.parse(rawDate);
           if (isNaN(parsedMs) || parsedMs + graceMs <= nowMs) continue;
@@ -2102,9 +2230,16 @@ async function cleanupAndAutoUpdateForexNews(options?: {
           const timeGmt = `${String(dtUtc.getUTCHours()).padStart(2, '0')}:${String(dtUtc.getUTCMinutes()).padStart(2, '0')}`;
           const tData = calculateEventTimes(eventDate, timeGmt);
           const { titleAr, categoryAr } = translateEconomicTitleToArabic(rawTitle, rawCurr);
-          const safeId = `ff-${rawCurr.toLowerCase()}-${eventDate}-${timeGmt.replace(':', '')}-${rawTitle.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 18)}`;
-          const recPair = getSafePairForNewsCurrency(rawCurr);
-          const impactLevel: 'high' | 'medium' = rawImpact === 'high' ? 'high' : 'medium';
+          const titleSlug = rawTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const dedupKey = `${rawCurr}_${eventDate}_${timeGmt}_${titleSlug}`;
+          if (candidateKeySet.has(dedupKey)) continue;
+          candidateKeySet.add(dedupKey);
+
+          const safeId = `tv-${rawCurr.toLowerCase()}-${eventDate}-${timeGmt.replace(':', '')}-${titleSlug.slice(0, 22)}`;
+          const prevStr = formatTradingViewEconomicValue(row?.previous, row?.unit, row?.scale);
+          const fcstStr = formatTradingViewEconomicValue(row?.forecast, row?.unit, row?.scale);
+          const actStr = formatTradingViewEconomicValue(row?.actual, row?.unit, row?.scale);
+          const dir = buildNewsDirectionAndSummary(rawCurr, rawTitle, impactLevel, prevStr, fcstStr);
 
           candidateEvents.push({
             id: safeId,
@@ -2118,16 +2253,12 @@ async function cleanupAndAutoUpdateForexNews(options?: {
             timeCairo: tData.timeCairo,
             timeMecca: tData.timeMecca,
             targetEpochMs: tData.targetEpochMs,
-            previous: String(row?.previous || '').trim(),
-            forecast: String(row?.forecast || '').trim(),
-            actual: String(row?.actual || '').trim(),
-            expectedImpact: rawCurr === 'USD' ? 'usd_bullish' : 'currency_bullish',
-            expectedMoveSummary: `حدث اقتصادي ${impactLevel === 'high' ? 'عالي التأثير 🔴' : 'متوسط التأثير 🟡'} على عملة (${rawCurr}) يرفع السيولة والتقلبات السعرية وقت الصدور.`,
-            recommendation: {
-              pair: recPair,
-              action: 'BUY',
-              entryStrategy: `متابعة حركة ${recPair} فور صدور النتيجة الفعلية ومقارنتها بالتوقعات (${row?.forecast || 'المعلنة'})`
-            },
+            previous: prevStr,
+            forecast: fcstStr,
+            actual: actStr,
+            expectedImpact: dir.expectedImpact,
+            expectedMoveSummary: dir.expectedMoveSummary,
+            recommendation: dir.recommendation,
             isBroadcasted: false,
             autoFetched: true,
             source: 'التقويم الاقتصادي العالمي المباشر',
@@ -2135,8 +2266,86 @@ async function cleanupAndAutoUpdateForexNews(options?: {
             updatedAt: new Date().toISOString()
           });
         }
-      } catch (_e) {
-        // Fallback smoothly to canonical active weekly events
+      }
+    } catch (_tvErr) {
+      // Fall through to secondary feed if TradingView is unavailable
+    }
+
+    // 2. Secondary Fallback: ForexFactory JSON feed (only if TradingView yielded nothing, respecting rate limits)
+    if (candidateEvents.length === 0 && nowMs - lastForexFactoryFetchMs > 10 * 60 * 1000) {
+      lastForexFactoryFetchMs = nowMs;
+      const feedUrls = ['https://nfs.faireconomy.media/ff_calendar_thisweek.json'];
+      for (const url of feedUrls) {
+        try {
+          const ctrl = new AbortController();
+          const tid = setTimeout(() => ctrl.abort(), 5500);
+          const resp = await fetch(url, {
+            signal: ctrl.signal,
+            headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' }
+          });
+          clearTimeout(tid);
+          if (!resp.ok) continue;
+          const ct = resp.headers.get('content-type') || '';
+          if (!ct.includes('json')) continue;
+          const rows = (await resp.json()) as any[];
+          if (!Array.isArray(rows)) continue;
+
+          for (const row of rows) {
+            const rawCurr = String(row?.country || row?.currency || '').toUpperCase().trim();
+            const rawImpact = String(row?.impact || '').toLowerCase().trim();
+            const rawTitle = String(row?.title || '').trim();
+            const rawDate = String(row?.date || '').trim();
+            if (!rawCurr || !allowedCurrencies.has(rawCurr) || !rawTitle || !rawDate) continue;
+            if (rawImpact !== 'high') continue;
+
+            const parsedMs = Date.parse(rawDate);
+            if (isNaN(parsedMs) || parsedMs + graceMs <= nowMs) continue;
+
+            const dtUtc = new Date(parsedMs);
+            const eventDate = dtUtc.toISOString().slice(0, 10);
+            const timeGmt = `${String(dtUtc.getUTCHours()).padStart(2, '0')}:${String(dtUtc.getUTCMinutes()).padStart(2, '0')}`;
+            const tData = calculateEventTimes(eventDate, timeGmt);
+            const { titleAr, categoryAr } = translateEconomicTitleToArabic(rawTitle, rawCurr);
+            const titleSlug = rawTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const dedupKey = `${rawCurr}_${eventDate}_${timeGmt}_${titleSlug}`;
+            if (candidateKeySet.has(dedupKey)) continue;
+            candidateKeySet.add(dedupKey);
+
+            const safeId = `ff-${rawCurr.toLowerCase()}-${eventDate}-${timeGmt.replace(':', '')}-${titleSlug.slice(0, 22)}`;
+            const impactLevel: 'high' | 'medium' = rawImpact === 'high' ? 'high' : 'medium';
+            const prevStr = String(row?.previous || '').trim();
+            const fcstStr = String(row?.forecast || '').trim();
+            const actStr = String(row?.actual || '').trim();
+            const dir = buildNewsDirectionAndSummary(rawCurr, rawTitle, impactLevel, prevStr, fcstStr);
+
+            candidateEvents.push({
+              id: safeId,
+              title: titleAr,
+              currency: rawCurr as ForexNewsItem['currency'],
+              impact: impactLevel,
+              category: categoryAr,
+              eventDate,
+              eventDayArabic: tData.eventDayArabic,
+              timeGmt,
+              timeCairo: tData.timeCairo,
+              timeMecca: tData.timeMecca,
+              targetEpochMs: tData.targetEpochMs,
+              previous: prevStr,
+              forecast: fcstStr,
+              actual: actStr,
+              expectedImpact: dir.expectedImpact,
+              expectedMoveSummary: dir.expectedMoveSummary,
+              recommendation: dir.recommendation,
+              isBroadcasted: false,
+              autoFetched: true,
+              source: 'التقويم الاقتصادي العالمي المباشر',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            });
+          }
+        } catch (_e) {
+          // Ignore network error on secondary feed
+        }
       }
     }
   }
@@ -2145,67 +2354,114 @@ async function cleanupAndAutoUpdateForexNews(options?: {
     candidateEvents.push(initItem);
   }
 
-  for (const candidate of candidateEvents) {
-    if (!candidate.targetEpochMs || candidate.targetEpochMs + graceMs <= nowMs) continue;
-    if (currencyFilter && candidate.currency !== currencyFilter) continue;
-
-    const existingIdx = forexNewsStore.findIndex(
-      n =>
-        n.id === candidate.id ||
-        (n.currency === candidate.currency && n.eventDate === candidate.eventDate && n.timeGmt === candidate.timeGmt)
+  let rebuiltFromFeed = false;
+  if (candidateEvents.length > 0 && !currencyFilter) {
+    // Cleanly replace old auto-fetched items so stale/corrupted entries never persist,
+    // while keeping manual admin-added items and preserving broadcast state on matching IDs.
+    const previousBroadcastMap = new Map<string, { isBroadcasted?: boolean; broadcastedAt?: string }>();
+    for (const oldItem of forexNewsStore) {
+      if (oldItem.isBroadcasted) {
+        previousBroadcastMap.set(oldItem.id, {
+          isBroadcasted: oldItem.isBroadcasted,
+          broadcastedAt: oldItem.broadcastedAt
+        });
+      }
+    }
+    const manualItems = forexNewsStore.filter(n => !n.autoFetched);
+    const oldAutoCount = forexNewsStore.filter(n => n.autoFetched).length;
+    const oldSignature = JSON.stringify(
+      forexNewsStore.map(i => [i.id, i.title, i.previous || '', i.forecast || '', i.actual || '', i.targetEpochMs])
     );
-    const timeData = calculateEventTimes(candidate.eventDate, candidate.timeGmt);
 
-    if (existingIdx !== -1) {
-      const existing = forexNewsStore[existingIdx];
-      const changed =
-        existing.timeGmt !== candidate.timeGmt ||
-        (candidate.actual && candidate.actual !== existing.actual) ||
-        (candidate.forecast && candidate.forecast !== existing.forecast) ||
-        (candidate.previous && candidate.previous !== existing.previous);
-      if (changed || forceRemote) {
-        forexNewsStore[existingIdx] = {
+    const freshAutoItems: ForexNewsItem[] = [];
+    for (const candidate of candidateEvents) {
+      if (!candidate.targetEpochMs || candidate.targetEpochMs + graceMs <= nowMs) continue;
+      const bState = previousBroadcastMap.get(candidate.id);
+      freshAutoItems.push({
+        ...candidate,
+        ...(bState ? bState : {})
+      });
+    }
+
+    const combined = [...manualItems, ...freshAutoItems];
+    const seenKeys = new Set<string>();
+    forexNewsStore = filterActiveForexNews(combined, graceMs).filter(item => {
+      const titleNorm = (item.id || item.title).toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]/g, '');
+      const key = `${item.currency}_${item.eventDate}_${item.timeGmt}_${titleNorm}`;
+      if (seenKeys.has(key)) return false;
+      seenKeys.add(key);
+      return true;
+    });
+
+    const newSignature = JSON.stringify(
+      forexNewsStore.map(i => [i.id, i.title, i.previous || '', i.forecast || '', i.actual || '', i.targetEpochMs])
+    );
+    if (newSignature !== oldSignature) {
+      added = Math.max(0, freshAutoItems.length - oldAutoCount);
+      updated = freshAutoItems.length;
+      rebuiltFromFeed = true;
+    }
+  } else {
+    for (const candidate of candidateEvents) {
+      if (!candidate.targetEpochMs || candidate.targetEpochMs + graceMs <= nowMs) continue;
+      if (currencyFilter && candidate.currency !== currencyFilter) continue;
+
+      const existingIdx = forexNewsStore.findIndex(n => n.id === candidate.id);
+      const timeData = calculateEventTimes(candidate.eventDate, candidate.timeGmt);
+
+      if (existingIdx !== -1) {
+        const existing = forexNewsStore[existingIdx];
+        const changed =
+          existing.timeGmt !== candidate.timeGmt ||
+          (candidate.actual && candidate.actual !== existing.actual) ||
+          (candidate.forecast && candidate.forecast !== existing.forecast) ||
+          (candidate.previous && candidate.previous !== existing.previous);
+        if (changed || forceRemote) {
+          forexNewsStore[existingIdx] = {
+            ...candidate,
+            ...existing,
+            title: candidate.title,
+            timeGmt: candidate.timeGmt,
+            timeCairo: timeData.timeCairo,
+            timeMecca: timeData.timeMecca,
+            targetEpochMs: timeData.targetEpochMs,
+            eventDayArabic: timeData.eventDayArabic,
+            previous: candidate.previous || existing.previous,
+            forecast: candidate.forecast || existing.forecast,
+            actual: candidate.actual || existing.actual,
+            updatedAt: new Date().toISOString()
+          };
+          updated++;
+        }
+      } else {
+        forexNewsStore.push({
           ...candidate,
-          ...existing,
-          timeGmt: candidate.timeGmt,
           timeCairo: timeData.timeCairo,
           timeMecca: timeData.timeMecca,
           targetEpochMs: timeData.targetEpochMs,
           eventDayArabic: timeData.eventDayArabic,
-          previous: candidate.previous || existing.previous,
-          forecast: candidate.forecast || existing.forecast,
-          actual: candidate.actual || existing.actual,
+          autoFetched: true,
           updatedAt: new Date().toISOString()
-        };
-        updated++;
+        });
+        added++;
       }
-    } else {
-      forexNewsStore.push({
-        ...candidate,
-        timeCairo: timeData.timeCairo,
-        timeMecca: timeData.timeMecca,
-        targetEpochMs: timeData.targetEpochMs,
-        eventDayArabic: timeData.eventDayArabic,
-        autoFetched: true,
-        updatedAt: new Date().toISOString()
-      });
-      added++;
     }
+
+    const seen = new Set<string>();
+    forexNewsStore = filterActiveForexNews(forexNewsStore, graceMs).filter(item => {
+      const titleNorm = (item.id || item.title).toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]/g, '');
+      const key = `${item.currency}_${item.eventDate}_${item.timeGmt}_${titleNorm}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
-  const seen = new Set<string>();
-  forexNewsStore = filterActiveForexNews(forexNewsStore, graceMs).filter(item => {
-    const key = `${item.currency}_${item.eventDate}_${item.timeGmt}_${item.title.slice(0, 18)}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
-
-  if (purged > 0 || added > 0 || updated > 0) {
+  if (purged > 0 || added > 0 || updated > 0 || rebuiltFromFeed) {
     console.log(`[Forex News 🗞️] Auto-sync complete: purged=${purged} expired, added=${added}, updated=${updated}, active=${forexNewsStore.length}.`);
     await saveState();
   }
-  if (purged > 0 || added > 0 || updated > 0 || !lastCloudSyncedForexNewsHash) {
+  if (purged > 0 || added > 0 || updated > 0 || rebuiltFromFeed || !lastCloudSyncedForexNewsHash) {
     syncForexNewsToFirestoreCloud(forexNewsStore).catch(() => {});
   }
 
@@ -2809,7 +3065,16 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
             if (cloudIsNewer || cloudHasMoreSignalsOnColdBoot || !diskHasState) {
               const savedFreeToken = autoPilot.botToken;
               const savedVipToken = autoPilot.vipBotToken;
+              const preservedTvNews = forexNewsStore.some(n => String(n?.id || '').startsWith('tv-'))
+                ? [...forexNewsStore]
+                : null;
               applyParsedState(cloudParsed);
+              if (
+                preservedTvNews &&
+                !forexNewsStore.some(n => String(n?.id || '').startsWith('tv-'))
+              ) {
+                forexNewsStore = filterActiveForexNews(preservedTvNews);
+              }
               if (savedFreeToken && !autoPilot.botToken) autoPilot.botToken = savedFreeToken;
               if (savedVipToken && !autoPilot.vipBotToken) autoPilot.vipBotToken = savedVipToken;
               signalsStore = mergeSignalLists(localSignalsSnapshot, signalsStore);
@@ -3209,7 +3474,8 @@ async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
 
 loadStateFromCloudAndDisk(true).then(async () => {
   await cleanupAndAutoUpdateForexNews({ forceRemote: true }).catch(() => {});
-  await saveState({ skipCloud: !hasCloudStateHydrated });
+  await saveState({ forceCloud: hasCloudStateHydrated, skipCloud: !hasCloudStateHydrated });
+  syncForexNewsToFirestoreCloud(forexNewsStore, true).catch(() => {});
   publishRobotLiveFeedDoc().catch(() => {});
 });
 
@@ -12324,8 +12590,11 @@ async function startServer() {
     }
     const now = Date.now();
     const hasExpired = forexNewsStore.some(item => !item.targetEpochMs || now >= item.targetEpochMs);
-    if (hasExpired || forexNewsStore.length === 0) {
-      await cleanupAndAutoUpdateForexNews({ forceRemote: forexNewsStore.length === 0 });
+    const hasLegacyOrNonHigh = forexNewsStore.some(
+      item => item.impact !== 'high' || String(item.id || '').startsWith('ff-')
+    );
+    if (hasExpired || hasLegacyOrNonHigh || forexNewsStore.length === 0) {
+      await cleanupAndAutoUpdateForexNews({ forceRemote: hasLegacyOrNonHigh || forexNewsStore.length === 0 });
     }
     const freshNow = Date.now();
     const mapped = filterActiveForexNews(forexNewsStore, 0)

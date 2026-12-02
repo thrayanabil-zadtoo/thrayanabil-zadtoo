@@ -81,7 +81,13 @@ export function calculateEventTimes(eventDate: string, timeGmt: string) {
 export function filterActiveForexNews(items: ForexNewsItem[], graceMs = 0): ForexNewsItem[] {
   const nowMs = Date.now();
   return items
-    .filter(item => item && typeof item.targetEpochMs === 'number' && nowMs < item.targetEpochMs + graceMs)
+    .filter(
+      item =>
+        item &&
+        item.impact === 'high' &&
+        typeof item.targetEpochMs === 'number' &&
+        nowMs < item.targetEpochMs + graceMs
+    )
     .map(item => {
       if (item.recommendation?.pair && (item.recommendation.pair.includes('USD/JPY') || item.recommendation.pair.includes('USDJPY'))) {
         return {
