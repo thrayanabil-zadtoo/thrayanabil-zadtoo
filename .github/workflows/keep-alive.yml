@@ -1,0 +1,35 @@
+name: ZAD FX Server Keep-Alive & Signal Tick
+
+on:
+  schedule:
+    - cron: '*/5 7-19 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: zadfx-keep-alive
+  cancel-in-progress: true
+
+jobs:
+  ping_server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Wake & Tick ZAD FX Autopilot Server
+        env:
+          APP_URL: ${{ secrets.ZADFX_APP_URL }}
+          CRON_SECRET: ${{ secrets.ZADFX_CRON_SECRET }}
+        run: |
+          BASE_URL="${APP_URL:-https://ais-pre-vplsbzvt35dzg6l6qdryd4-317188159968.europe-west2.run.app}"
+          BASE_URL="${BASE_URL%/}"
+          echo "Pinging $BASE_URL/api/cron-tick ..."
+          if [ -n "$CRON_SECRET" ]; then
+            RESPONSE=$(curl -sS --max-time 25 -w "\nHTTP_STATUS:%{http_code}" -H "x-zad-cron-secret: $CRON_SECRET" "$BASE_URL/api/cron-tick")
+          else
+            RESPONSE=$(curl -sS --max-time 25 -w "\nHTTP_STATUS:%{http_code}" "$BASE_URL/api/cron-tick")
+          fi
+          echo "$RESPONSE"
+          STATUS=$(echo "$RESPONSE" | tail -n1 | cut -d: -f2)
+          if [ "$STATUS" != "200" ]; then
+            echo "Warning: Received HTTP $STATUS from $BASE_URL/api/cron-tick, retrying /api/health..."
+            curl -sfS --max-time 15 "$BASE_URL/api/health"
+          fi
