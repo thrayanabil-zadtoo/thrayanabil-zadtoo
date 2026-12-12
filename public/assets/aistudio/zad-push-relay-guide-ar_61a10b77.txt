@@ -1,0 +1,656 @@
+﻿================================================================================
+دليل تنفيذ نظام إيقاظ وإشعارات الخلفية (Web Push Relay) عبر GitHub + Vercel
+الملفات الثلاثة كاملة + خطوات الإنشاء والنشر والتركيب على أي موقع آخر
+================================================================================
+
+أولاً: الفكرة الهندسية باختصار (كيف يعمل النظام ولماذا نستخدمه؟)
+--------------------------------------------------------------------------------
+عند استضافة موقع أو تطبيق ويب (PWA) على استضافة ساكنة (Static Hosting) مثل
+Firebase Hosting المجاني أو Netlify أو Cloudflare Pages أو أي استضافة أخرى:
+- لا يوجد خادم Node.js دائم في الخلفية لتوقيع وإرسال إشعارات Web Push باستخدام
+  المفتاح الخاص (VAPID Private Key) وإيقاظ الهاتف والتطبيق مغلق.
+- كما أن خدمات مثل Firebase Cloud Functions تتطلب الترقية لخطة مدفوعة (Blaze).
+
+الحل الذي اعتمدناه:
+نشر خدمة خفيفة جداً "عديمة الحالة" (Stateless Serverless Function) على منصة
+Vercel المجانية (خطة Hobby) مرتبطة بمستودع على GitHub وتتكون من 3 ملفات فقط.
+
+آلية العمل خطوة بخطوة:
+1. يقرأ المتصفح (Frontend) رابط الخدمة على Vercel ويحصل منها على المفتاح العام
+   (VAPID_PUBLIC_KEY) عبر طلب GET.
+2. يقوم متصفح المستخدم (موبايل أو كمبيوتر) بتسجيل اشتراك إشعارات عبر
+   Service Worker (sw.js) باستخدام نفس المفتاح العام (applicationServerKey)،
+   ويحفظ بيانات الاشتراك (endpoint + keys.p256dh + keys.auth) في قاعدة بيانات
+   الموقع (مثل Firestore أو MySQL أو أي قاعدة بيانات).
+3. عند إرسال رسالة أو مكالمة أو تنبيه لمستخدم آخر والتطبيق مغلق لديه:
+   يرسل الموقع طلب POST إلى رابط الخدمة على Vercel يحتوي على:
+   - قائمة اشتراكات الأجهزة المستقبِلة (subscriptions)
+   - محتوى الإشعار (payload: title, body, url, type, ...)
+4. تقوم دالة Vercel (api/notify.js) بتوقيع الطلب لحظياً بمفتاح VAPID_PRIVATE_KEY
+   المحفوظ سراً في متغيرات البيئة على Vercel، وترسل الإشعار مباشرة عبر بروتوكول
+   Web Push إلى خوادم المتصفحات (Google FCM / Mozilla / Apple Push) لإيقاظ الجهاز.
+5. تُرجع الدالة تقريراً بنتيجة الإرسال والاشتراكات التالفة أو المنتهية
+   (404 / 410 / 403 VAPID mismatch) ليقوم الموقع بحذفها من قاعدة البيانات.
+6. لا تخزن Vercel أي رسائل أو بيانات مستخدمين نهائياً (Stateless 100%).
+
+
+================================================================================
+ثانياً: الخطوة 1 — إنشاء حساب على GitHub ورفع الملفات الثلاثة
+================================================================================
+
+1. إنشاء حساب GitHub (إن لم يكن لديك حساب):
+   - افتح الموقع: https://github.com
+   - اضغط على زر "Sign up" في أعلى الصفحة.
+   - أدخل بريدك الإلكتروني، ثم كلمة المرور، ثم اسم المستخدم (Username).
+   - أكمل التحقق وأدخل رمز التأكيد المرسل إلى بريدك الإلكتروني.
+
+2. إنشاء مستودع جديد (Repository):
+   - بعد تسجيل الدخول، اضغط على علامة (+) في الأعلى ثم اختر "New repository".
+   - في حقل "Repository name" اكتب مثلاً: zad-push-relay
+   - اختر "Private" (أو Public — لا توجد أسرار داخل الأكواد لأن المفاتيح تُوضع
+     لاحقاً في إعدادات Vercel وليس داخل الكود).
+   - اضغط "Create repository".
+
+3. هيكل الملفات المطلوب داخل المستودع (3 ملفات فقط):
+   /
+   ├── package.json
+   ├── vercel.json
+   └── api/
+       └── notify.js
+
+4. طريقة رفع الملفات على GitHub من المتصفح مباشرة (بدون برامج):
+   - داخل صفحة المستودع الجديد، اضغط على رابط "creating a new file".
+   - أنشئ الملف الأول باسم: package.json
+     الصق محتواه الموجود في القسم (ثالثاً) أدناه، ثم اضغط "Commit changes...".
+   - اضغط "Add file" -> "Create new file".
+   - أنشئ الملف الثاني باسم: vercel.json
+     الصق محتواه الموجود في القسم (ثالثاً) أدناه، ثم اضغط "Commit changes...".
+   - اضغط "Add file" -> "Create new file".
+   - في خانة اسم الملف اكتب: api/notify.js
+     (بمجرد كتابة الشرطة المائلة / سيقوم GitHub بإنشاء مجلد api تلقائياً).
+   - الصق كود api/notify.js الكامل من القسم (ثالثاً)، ثم اضغط "Commit changes...".
+
+   (بديل للمطورين عبر سطر الأوامر Git CLI):
+   mkdir zad-push-relay && cd zad-push-relay
+   mkdir api
+   # ضع الملفات الثلاثة: package.json, vercel.json, api/notify.js
+   git init
+   git add .
+   git commit -m "Initial stateless Web Push relay"
+   git branch -M main
+   git remote add origin https://github.com/<USERNAME>/zad-push-relay.git
+   git push -u origin main
+
+
+================================================================================
+ثالثاً: الأكواد الكاملة للملفات الثلاثة (النسخة المحدثة جاهزة للنسخ)
+================================================================================
+
+--------------------------------------------------------------------------------
+1) الملف الأول: package.json
+--------------------------------------------------------------------------------
+{
+  "name": "zad-push-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Stateless Web Push relay for WhatsApp Zad on Vercel + GitHub",
+  "dependencies": {
+    "web-push": "^4.0.0"
+  }
+}
+
+--------------------------------------------------------------------------------
+2) الملف الثاني: vercel.json
+--------------------------------------------------------------------------------
+{
+  "rewrites": [
+    {
+      "source": "/",
+      "destination": "/api/notify"
+    }
+  ]
+}
+
+--------------------------------------------------------------------------------
+3) الملف الثالث: api/notify.js
+--------------------------------------------------------------------------------
+const crypto = require('crypto');
+
+let _cachedWebPush = null;
+async function getWebPush() {
+  if (_cachedWebPush) return _cachedWebPush;
+  let mod = null;
+  try {
+    mod = require('web-push');
+  } catch {
+    mod = await import('web-push');
+  }
+  const resolved = mod && typeof mod.setVapidDetails === 'function'
+    ? mod
+    : (mod && mod.default && typeof mod.default.setVapidDetails === 'function' ? mod.default : mod);
+  if (!resolved || typeof resolved.setVapidDetails !== 'function' || typeof resolved.sendNotification !== 'function') {
+    throw new Error('تعذر تحميل مكتبة web-push');
+  }
+  _cachedWebPush = resolved;
+  return _cachedWebPush;
+}
+
+function setCorsHeaders(req, res) {
+  const origin = req.headers.origin || '*';
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, x-zad-relay-secret'
+  );
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function getVapidConfig() {
+  const publicKey = String(process.env.VAPID_PUBLIC_KEY || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/\s+/g, '');
+  const privateKey = String(process.env.VAPID_PRIVATE_KEY || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/\s+/g, '');
+  const subject = String(process.env.VAPID_SUBJECT || 'mailto:support@zadtoo.com').trim();
+  const relaySecret = String(process.env.RELAY_SECRET || '').trim();
+
+  let vapidReady = false;
+  if (publicKey.length >= 80 && privateKey.length >= 30) {
+    try {
+      const padding = '='.repeat((4 - (publicKey.length % 4)) % 4);
+      const b64 = (publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const raw = Buffer.from(b64, 'base64');
+      vapidReady = raw.length === 65 && raw[0] === 0x04;
+    } catch {
+      vapidReady = false;
+    }
+  }
+
+  return { publicKey, privateKey, subject, relaySecret, vapidReady };
+}
+
+function timingSafeMatch(expected, actual) {
+  if (!expected) return true;
+  if (!actual) return false;
+  const a = Buffer.from(String(expected));
+  const b = Buffer.from(String(actual));
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeSubscription(sub) {
+  if (!sub || typeof sub !== 'object') return null;
+  const endpoint = typeof sub.endpoint === 'string' ? sub.endpoint.trim() : '';
+  const p256dh = typeof sub.keys?.p256dh === 'string' ? sub.keys.p256dh.trim() : '';
+  const auth = typeof sub.keys?.auth === 'string' ? sub.keys.auth.trim() : '';
+  if (!endpoint.startsWith('https://') || !p256dh || !auth) return null;
+  return {
+    endpoint,
+    ...(sub.expirationTime !== undefined ? { expirationTime: sub.expirationTime } : {}),
+    keys: { p256dh, auth }
+  };
+}
+
+function maskEndpoint(endpoint) {
+  try {
+    const u = new URL(endpoint);
+    return {
+      host: u.hostname,
+      idSuffix: endpoint.length > 8 ? `...${endpoint.slice(-8)}` : '***'
+    };
+  } catch {
+    return { host: 'unknown', idSuffix: '***' };
+  }
+}
+
+module.exports = async function handler(req, res) {
+  setCorsHeaders(req, res);
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  const cfg = getVapidConfig();
+
+  if (req.method === 'GET') {
+    res.status(200).json({
+      ok: cfg.vapidReady,
+      service: 'zad-push-relay',
+      stateless: true,
+      vapidReady: cfg.vapidReady,
+      publicKey: cfg.vapidReady ? cfg.publicKey : '',
+      requiresSecret: Boolean(cfg.relaySecret),
+      message: cfg.vapidReady
+        ? 'حلقة وصل الإشعارات تعمل بنجاح دون تخزين'
+        : 'يرجى ضبط VAPID_PUBLIC_KEY و VAPID_PRIVATE_KEY في إعدادات Vercel'
+    });
+    return;
+  }
+
+  if (req.method !== 'POST') {
+    res.status(405).json({ ok: false, error: 'Method Not Allowed' });
+    return;
+  }
+
+  if (!cfg.vapidReady) {
+    res.status(503).json({
+      ok: false,
+      error: 'مفاتيح VAPID غير مضبوطة في متغيرات البيئة على Vercel'
+    });
+    return;
+  }
+
+  let body = {};
+  try {
+    body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
+  } catch {
+    res.status(400).json({ ok: false, error: 'صيغة JSON غير صالحة' });
+    return;
+  }
+  const providedSecret =
+    req.headers['x-zad-relay-secret'] ||
+    (typeof body.secret === 'string' ? body.secret : '');
+
+  if (cfg.relaySecret && !timingSafeMatch(cfg.relaySecret, providedSecret)) {
+    res.status(401).json({ ok: false, error: 'رمز التحقق غير صحيح (Unauthorized)' });
+    return;
+  }
+
+  const rawSubs = Array.isArray(body.subscriptions) ? body.subscriptions.slice(0, 25) : [];
+  const validSubs = rawSubs.map(sanitizeSubscription).filter(Boolean);
+
+  if (validSubs.length === 0) {
+    res.status(200).json({
+      ok: false,
+      sent: 0,
+      failed: 0,
+      expiredEndpoints: [],
+      results: [],
+      error: 'لا توجد اشتراكات متصفح صالحة للإرسال'
+    });
+    return;
+  }
+
+  const rawPayloadObj = body.payload && typeof body.payload === 'object' ? body.payload : {};
+  const safePhotoUrl = (val) => {
+    const s = String(val || '').trim();
+    return s && !s.startsWith('data:') ? s.slice(0, 300) : '';
+  };
+  const cleanSenderPhoto = safePhotoUrl(rawPayloadObj.senderPhoto);
+  const cleanCallerPhoto = safePhotoUrl(rawPayloadObj.callerPhoto);
+  const payloadObj = {
+    type: String(rawPayloadObj.type || 'new_message').slice(0, 40),
+    eventId: String(rawPayloadObj.eventId || `vrl_${Date.now()}`).slice(0, 80),
+    title: String(rawPayloadObj.title || 'إشعار جديد').slice(0, 120),
+    body: String(rawPayloadObj.body || 'لديك إشعار جديد').slice(0, 240),
+    url: String(rawPayloadObj.url || '/').slice(0, 300),
+    sentAt: String(rawPayloadObj.sentAt || Date.now()),
+    ...(rawPayloadObj.messageId ? { messageId: String(rawPayloadObj.messageId).slice(0, 90) } : {}),
+    ...(rawPayloadObj.requestId ? { requestId: String(rawPayloadObj.requestId).slice(0, 90) } : {}),
+    ...(rawPayloadObj.storyId ? { storyId: String(rawPayloadObj.storyId).slice(0, 90) } : {}),
+    ...(rawPayloadObj.conversationId ? { conversationId: String(rawPayloadObj.conversationId).slice(0, 90) } : {}),
+    ...(rawPayloadObj.groupId ? { groupId: String(rawPayloadObj.groupId).slice(0, 90) } : {}),
+    ...(rawPayloadObj.senderUid ? { senderUid: String(rawPayloadObj.senderUid).slice(0, 90) } : {}),
+    ...(rawPayloadObj.senderName ? { senderName: String(rawPayloadObj.senderName).slice(0, 80) } : {}),
+    ...(cleanSenderPhoto ? { senderPhoto: cleanSenderPhoto } : {}),
+    ...(rawPayloadObj.receiverUid ? { receiverUid: String(rawPayloadObj.receiverUid).slice(0, 90) } : {}),
+    ...(rawPayloadObj.callId ? { callId: String(rawPayloadObj.callId).slice(0, 90) } : {}),
+    ...(rawPayloadObj.callerUid ? { callerUid: String(rawPayloadObj.callerUid).slice(0, 90) } : {}),
+    ...(rawPayloadObj.callerName ? { callerName: String(rawPayloadObj.callerName).slice(0, 80) } : {}),
+    ...(cleanCallerPhoto ? { callerPhoto: cleanCallerPhoto } : {}),
+    ...(rawPayloadObj.status ? { status: String(rawPayloadObj.status).slice(0, 40) } : {})
+  };
+
+  let payloadStr = JSON.stringify(payloadObj);
+  if (Buffer.byteLength(payloadStr, 'utf8') > 3500) {
+    delete payloadObj.senderPhoto;
+    delete payloadObj.callerPhoto;
+    payloadObj.body = payloadObj.body.slice(0, 120);
+    payloadStr = JSON.stringify(payloadObj);
+  }
+
+  const opts = body.options && typeof body.options === 'object' ? body.options : {};
+  const defaultTtl = payloadObj.type === 'incoming_call' ? 45 : 86400;
+  const ttl = Math.max(10, Math.min(86400, Number(opts.TTL || defaultTtl) || defaultTtl));
+  const allowedUrgency = ['very-low', 'low', 'normal', 'high'];
+  const urgency = allowedUrgency.includes(opts.urgency) ? opts.urgency : 'high';
+
+  let webpush;
+  try {
+    webpush = await getWebPush();
+    webpush.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: `خطأ في إعداد مفاتيح VAPID: ${err?.message || 'غير معروف'}`
+    });
+    return;
+  }
+
+  let sent = 0;
+  let failed = 0;
+  const expiredEndpoints = [];
+  const results = [];
+
+  await Promise.all(
+    validSubs.map(async (sub) => {
+      const { host, idSuffix } = maskEndpoint(sub.endpoint);
+      try {
+        const pushRes = await webpush.sendNotification(sub, payloadStr, {
+          TTL: ttl,
+          urgency
+        });
+        sent++;
+        results.push({
+          channel: 'webpush',
+          hostOrSource: host,
+          idSuffix,
+          ok: true,
+          statusCode: Number(pushRes?.statusCode || 201)
+        });
+      } catch (err) {
+        failed++;
+        const statusCode = Number(err?.statusCode || err?.status || 0) || undefined;
+        const errMsg = String(err?.body || err?.message || 'Push send failed');
+        if (statusCode === 404 || statusCode === 410 || (statusCode === 403 && /vapid/i.test(errMsg))) {
+          expiredEndpoints.push(sub.endpoint);
+        }
+        results.push({
+          channel: 'webpush',
+          hostOrSource: host,
+          idSuffix,
+          ok: false,
+          statusCode,
+          errorCode: statusCode ? `HTTP_${statusCode}` : 'WEBPUSH_ERR',
+          errorReason: String(err?.body || err?.message || 'Push send failed').slice(0, 140)
+        });
+      }
+    })
+  );
+
+  res.status(200).json({
+    ok: sent > 0,
+    stateless: true,
+    sent,
+    failed,
+    expiredEndpoints,
+    results
+  });
+};
+
+
+================================================================================
+رابعاً: الخطوة 2 — توليد مفاتيح VAPID (مرة واحدة لكل موقع)
+================================================================================
+يجب توليد زوج مفاتيح P-256 ECDSA VAPID خاص بموقعك:
+- إما عبر سطر الأوامر على جهازك (يتطلب Node.js):
+
+  npx web-push generate-vapid-keys
+
+- أو من داخل إعدادات الإشعارات في واتساب زاد -> زر توليد مفاتيح VAPID.
+
+سيخرج لك مفتاحان:
+- Public Key  (طوله ~87 حرفاً يبدأ غالباً بحرف B)
+- Private Key (طوله ~43 حرفاً — سري تماماً ويُوضع فقط في إعدادات Vercel)
+
+
+================================================================================
+خامساً: الخطوة 3 — النشر على Vercel وضبط متغيرات البيئة
+================================================================================
+
+1. افتح https://vercel.com وسجل الدخول عبر "Continue with GitHub".
+2. اضغط "Add New..." -> "Project".
+3. اختر مستودع "zad-push-relay" من القائمة واضغط "Import".
+4. افتح قسم "Environment Variables" (أو بعد الإنشاء من Project -> Settings ->
+   Environment Variables) وأضف المتغيرات التالية على كل البيئات
+   (Production و Preview و Development):
+
+   - VAPID_PUBLIC_KEY  = <ضع المفتاح العام هنا>
+   - VAPID_PRIVATE_KEY = <ضع المفتاح الخاص هنا>
+   - VAPID_SUBJECT     = mailto:support@yourdomain.com
+   - RELAY_SECRET      = (اختياري: نص عشوائي قوي لحماية الطلبات عبر الهيدر x-zad-relay-secret)
+
+   ملاحظة مهمة جداً:
+   تأكد من عدم وجود مسافات زائدة أو علامات اقتباس قبل أو بعد المفاتيح.
+
+5. اضغط "Deploy" (أو من تبويب Deployments اضغط "..." -> "Redeploy" إذا أضفت
+   المتغيرات بعد أول نشر؛ لأن المتغيرات الجديدة لا تتفعل إلا بعد Redeploy).
+
+6. التحقق من جاهزية الخدمة:
+   افتح الرابط التالي في المتصفح:
+   https://<your-vercel-project>.vercel.app/api/notify
+
+   يجب أن يرد بـ JSON:
+   {
+     "ok": true,
+     "service": "zad-push-relay",
+     "stateless": true,
+     "vapidReady": true,
+     "publicKey": "<VAPID_PUBLIC_KEY>",
+     "requiresSecret": false,
+     "message": "حلقة وصل الإشعارات تعمل بنجاح دون تخزين"
+   }
+
+
+================================================================================
+سادساً: الخطوة 4 — خطوات التركيب والربط في أي موقع آخر (الكود الجاهز للتركيب)
+================================================================================
+
+لكي يستقبل الموقع الآخر الإشعارات ويوقظ الجهاز والتطبيق مغلق عبر هذه الخدمة،
+قم بتركيب الأجزاء الثلاثة التالية في موقعك:
+
+--------------------------------------------------------------------------------
+الجزء 1) ملف Service Worker في جذر الموقع: /public/sw.js (أو /sw.js)
+--------------------------------------------------------------------------------
+مهم جداً: اجعل الخادم يرسل الترويسة التالية مع sw.js حتى يتحدث دائماً:
+Cache-Control: no-cache, no-store, must-revalidate
+Service-Worker-Allowed: /
+
+ضع هذا الكود داخل ملف sw.js في موقعك الآخر:
+
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+// استقبال إشعارات الخلفية حتى عند إغلاق المتصفح أو التطبيق
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = { title: 'إشعار جديد', body: event.data ? event.data.text() : '' };
+  }
+
+  const title = data.title || 'إشعار جديد';
+  const options = {
+    body: data.body || 'لديك تنبيه جديد',
+    icon: data.senderPhoto || '/icon-192.png',
+    badge: '/icon-192.png',
+    tag: data.messageId || data.storyId || data.eventId || ('push_' + Date.now()),
+    renotify: true,
+    requireInteraction: data.type === 'incoming_call',
+    vibrate: data.type === 'incoming_call' ? [300, 150, 300, 150, 300] : [180, 80, 180],
+    data: { url: data.url || '/' }
+  };
+
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+// عند الضغط على الإشعار: فتح الصفحة المطلوبة أو التركيز عليها
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          client.navigate(targetUrl).catch(() => {});
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+    })
+  );
+});
+
+--------------------------------------------------------------------------------
+الجزء 2) كود تفعيل الاشتراك وحفظه في قاعدة بيانات الموقع الآخر (Frontend JS/TS)
+--------------------------------------------------------------------------------
+const RELAY_URL = 'https://<your-vercel-project>.vercel.app/api/notify';
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function uint8ArrayToBase64Url(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function registerPushForCurrentUser(currentUserId, saveSubscriptionToDb) {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    throw new Error('المتصفح لا يدعم إشعارات الخلفية');
+  }
+
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    throw new Error('لم يتم منح إذن الإشعارات');
+  }
+
+  // 1. جلب المفتاح العام من حلقة الوصل على Vercel
+  const healthRes = await fetch(RELAY_URL);
+  const health = await healthRes.json();
+  if (!health.ok || !health.publicKey) {
+    throw new Error('خدمة الإشعارات على Vercel غير جاهزة');
+  }
+
+  // 2. تسجيل Service Worker
+  const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  await navigator.serviceWorker.ready;
+
+  // 3. التحقق من تطابق مفتاح VAPID لتجنب خطأ 403
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && sub.options && sub.options.applicationServerKey) {
+    const existingKey = uint8ArrayToBase64Url(sub.options.applicationServerKey);
+    if (existingKey !== health.publicKey) {
+      await sub.unsubscribe();
+      sub = null;
+    }
+  }
+
+  // 4. إنشاء الاشتراك الجديد إذا لم يكن موجوداً
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(health.publicKey)
+    });
+  }
+
+  // 5. حفظ sub.toJSON() في قاعدة بيانات الموقع الآخر مرتبطاً بالمستخدم
+  await saveSubscriptionToDb(currentUserId, {
+    subscription: sub.toJSON(),
+    vapidPublicKey: health.publicKey,
+    updatedAt: new Date().toISOString()
+  });
+
+  return sub;
+}
+
+--------------------------------------------------------------------------------
+الجزء 3) كود استدعاء حلقة الوصل لإرسال إشعار وإيقاظ هاتف مستخدم آخر
+--------------------------------------------------------------------------------
+async function sendPushViaRelay({
+  subscriptions,
+  title,
+  body,
+  url = '/',
+  type = 'new_message',
+  eventId,
+  iconUrl,
+  relaySecret = '',
+  removeExpiredFromDb
+}) {
+  if (!Array.isArray(subscriptions) || subscriptions.length === 0) return;
+
+  const res = await fetch(RELAY_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(relaySecret ? { 'x-zad-relay-secret': relaySecret } : {})
+    },
+    body: JSON.stringify({
+      subscriptions,
+      payload: {
+        type,
+        eventId: eventId || ('evt_' + Date.now()),
+        title,
+        body,
+        url,
+        ...(iconUrl && !iconUrl.startsWith('data:') ? { senderPhoto: iconUrl } : {})
+      },
+      options: {
+        TTL: type === 'incoming_call' ? 45 : 86400,
+        urgency: 'high'
+      }
+    })
+  });
+
+  const data = await res.json();
+
+  // تنظيف الاشتراكات المنتهية أو التالفة تلقائياً من قاعدة البيانات
+  if (Array.isArray(data.expiredEndpoints) && data.expiredEndpoints.length > 0 && removeExpiredFromDb) {
+    await removeExpiredFromDb(data.expiredEndpoints);
+  }
+
+  return data;
+}
+
+
+================================================================================
+سابعاً: ملاحظات ذهبية لتفادي أشهر المشاكل عند التركيب على موقع آخر
+================================================================================
+
+1. مطابقة مفتاح VAPID (تجنب خطأ HTTP 403):
+   إذا تم تغيير VAPID_PUBLIC_KEY على Vercel، فإن أي اشتراك مسجل سابقاً بالمفتاح
+   القديم سيرفضه متصفح المستخدم بخطأ 403 VAPID mismatch. الكود أعلاه يفحص
+   applicationServerKey تلقائياً ويجدد الاشتراك عند اختلافه.
+
+2. حد حجم حمولة الإشعار (~4KB):
+   لا تضع أبداً صوراً مضمنة بصيغة data:image/...;base64 داخل حقل senderPhoto أو
+   callerPhoto في طلب الـ Push، لأن ذلك يُفشل الإرسال؛ استخدم روابط https قصيرة
+   فقط (والدالة api/notify.js تحذف data: تلقائياً كحماية إضافية).
+
+3. تجربة الإغلاق الكامل على الموبايل:
+   - أندرويد Chrome / PWA: يعمل في الخلفية حتى بعد إغلاق التبويب أو التطبيق
+     طالما إذن الإشعارات "سماح" ولم يفرض النظام تقييد البطارية الصارم.
+   - آيفون iOS (16.4+): يجب أولاً "إضافة التطبيق إلى الشاشة الرئيسية"
+     (Add to Home Screen) من Safari ثم فتح التطبيق من أيقونته وتفعيل الإشعارات.
+
+4. الترويسات والأمان و CORS:
+   - لا تضع RELAY_SECRET داخل كود المتصفح العام إذا كان الموقع مفتوحاً للجميع
+     وتخشى استغلاله (أو قيّد Access-Control-Allow-Origin في notify.js بنطاق
+     موقعك الرسمي فقط بدلاً من origin المفتوح).
+   - لا ترفع أبداً VAPID_PRIVATE_KEY داخل مستودع GitHub.
+   - جميع حقوق هذا الدليل محفوظة بترميز UTF-8 القياسي لضمان وضوح العربية.
+================================================================================

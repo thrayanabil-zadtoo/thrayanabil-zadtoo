@@ -39,6 +39,7 @@ import { ZadtooPlansAndLinksManager } from './ZadtooPlansAndLinksManager';
 import { ZadtooPaymentsManager } from './ZadtooPaymentsManager';
 import { ZadtooAdminLiveBroadcast } from './ZadtooAdminLiveBroadcast';
 import { TelegramBotManager } from './TelegramBotManager';
+import { TenSecondsOtcAdminSection } from './TenSecondsOtcAdminSection';
 import type { SubscriptionPlan, PlatformContactLinks } from '../types/platformConfig';
 import type { AutoPilotConfig } from '../App';
 
@@ -84,7 +85,7 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
   onConfigChanged
 }) => {
   const [activeAdminNav, setActiveAdminNav] = useState<
-    'overview' | 'pairs' | 'signals' | 'users' | 'subs' | 'reports' | 'settings' | 'plans_links' | 'payments' | 'admin_live' | 'telegram_bot'
+    'overview' | 'pairs' | 'signals' | 'users' | 'subs' | 'reports' | 'settings' | 'plans_links' | 'payments' | 'admin_live' | 'telegram_bot' | 'ten_seconds'
   >('overview');
 
   const [showAddSignalModal, setShowAddSignalModal] = useState(false);
@@ -99,17 +100,15 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
   // Fallback defaults for pairs if autoPilot is loading
   const currentMode = autoPilot?.pairSelectionMode || 'fixed_single';
   const fixedPair = autoPilot?.primaryFixedPair || 'EUR/JPY';
-  const allowedPairs = autoPilot?.allowedPairs || ['EUR/JPY'];
+  const allowedPairs = autoPilot?.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
   const customPairs = autoPilot?.customPairsList || [
     'EUR/JPY',
-    'EUR/USD',
-    'GBP/USD',
-    'USD/JPY',
     'GBP/JPY',
-    'AUD/USD',
-    'USD/CHF',
     'USD/CAD',
-    'EUR/GBP'
+    'USD/CHF',
+    'EUR/GBP',
+    'AUD/JPY',
+    'NZD/JPY'
   ];
 
   // Chart data for 7-day performance matching Screen 5
@@ -149,7 +148,7 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
     setTimeout(() => setBroadcastSuccessMessage(''), 4000);
   };
 
-  const PRIMARY_6_PAIRS = ['EUR/JPY', 'EUR/USD', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY'];
+  const PRIMARY_6_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
 
   const handleSelectMode = async (mode: 'fixed_single' | 'custom_list' | 'all_global') => {
     if (!onSaveAutoPilot) return;
@@ -179,9 +178,10 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
     try {
       await onSaveAutoPilot({
         allowedPairs: PRIMARY_6_PAIRS,
+        customPairsList: PRIMARY_6_PAIRS,
         pairSelectionMode: 'custom_list'
       });
-      setBroadcastSuccessMessage('⚡ تم تفعيل وتثبيت الـ 6 أزواج الأساسية بنجاح: (EUR/JPY, EUR/USD, GBP/USD, AUD/USD, USD/CAD, GBP/JPY)!');
+      setBroadcastSuccessMessage('⚡ تم تفعيل وتثبيت الـ 7 أزواج المعتمدة (شموع حقيقية) بنجاح: (EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY, NZD/JPY)!');
       setTimeout(() => setBroadcastSuccessMessage(''), 5000);
     } finally {
       setIsSavingPair(false);
@@ -580,6 +580,24 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
                 <span>الروبوت العائم السحابي</span>
               </button>
             )}
+
+            <div className="pt-2 mt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setActiveAdminNav('ten_seconds')}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl transition-all cursor-pointer text-right ${
+                  activeAdminNav === 'ten_seconds'
+                    ? 'bg-cyan-50 text-cyan-900 font-black border-2 border-cyan-400 shadow-xs'
+                    : 'text-slate-700 hover:bg-cyan-50/70 hover:text-cyan-900 border border-slate-200/80'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <Zap className="w-4 h-4 text-cyan-600" />
+                  <span className="font-extrabold">10 ثواني</span>
+                </div>
+                <span className="text-[10px] font-mono font-bold text-cyan-700">OTC</span>
+              </button>
+            </div>
           </nav>
         </div>
 
@@ -786,6 +804,26 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
             </div>
 
             <TelegramBotManager adminToken={adminToken} isAdmin={true} />
+          </div>
+        ) : activeAdminNav === 'ten_seconds' ? (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between bg-cyan-50 border border-cyan-200 p-3.5 rounded-2xl">
+              <div className="flex items-center gap-2">
+                <Zap className="w-5 h-5 text-cyan-600 shrink-0" />
+                <span className="text-xs sm:text-sm font-black text-cyan-950">
+                  قسم 10 ثواني المستقل — روبوت 10 seconds للمضاربة السريعة OTC من الشارت المفتوح (معزول تماماً عن التليجرام والروبوت الأساسي)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveAdminNav('overview')}
+                className="px-3.5 py-1.5 bg-white hover:bg-cyan-100/60 text-cyan-900 text-xs font-bold rounded-xl border border-cyan-300 transition-colors cursor-pointer"
+              >
+                ← العودة إلى لوحة التحكم الرئيسية
+              </button>
+            </div>
+
+            <TenSecondsOtcAdminSection variant="light" isAdmin={true} adminToken={adminToken} />
           </div>
         ) : (
           <>
@@ -1173,10 +1211,10 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
                   disabled={isSavingPair}
                   onClick={handleActivatePrimary6Pairs}
                   className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                  title="تفعيل الأزواج الستة الأساسية فوراً: EUR/JPY, EUR/USD, GBP/USD, AUD/USD, USD/CAD, GBP/JPY"
+                  title="تفعيل الأزواج السبعة المعتمدة فوراً (شموع مكتملة): EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY, NZD/JPY"
                 >
                   <Zap className="w-3.5 h-3.5" />
-                  <span>⚡ تفعيل الـ 6 أزواج الأساسية دفعة واحدة</span>
+                  <span>⚡ تفعيل الـ 7 أزواج المعتمدة دفعة واحدة</span>
                 </button>
                 <span className="text-[11px] text-slate-500 font-bold bg-white px-2 py-1 rounded-lg border border-slate-200">
                   المفعلة: {allowedPairs.length} من {customPairs.length}

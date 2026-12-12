@@ -23,6 +23,13 @@ import {
   Sparkles,
   RefreshCw
 } from 'lucide-react';
+import {
+  fetchPushRelayStatus,
+  getCurrentBrowserPushSubscription,
+  isWebPushSupported,
+  registerWebPushForDevice,
+  unregisterWebPushForDevice
+} from '../utils/pushRelay';
 
 export interface SignalItemView {
   id: string;
@@ -97,6 +104,44 @@ export const ZadtooSignalsPage: React.FC<ZadtooSignalsPageProps> = ({
     isScheduleActive: false,
     sessionNote: ''
   });
+  const [pushReady, setPushReady] = useState(false);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState('');
+
+  useEffect(() => {
+    if (!isWebPushSupported()) return;
+    Promise.all([fetchPushRelayStatus(), getCurrentBrowserPushSubscription()])
+      .then(([status, existing]) => {
+        if (status?.enabled && status?.relayReady) {
+          setPushReady(true);
+          setPushSubscribed(Boolean(existing));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleTogglePushSubscription = async () => {
+    setPushBusy(true);
+    setPushFeedback('');
+    try {
+      if (pushSubscribed) {
+        await unregisterWebPushForDevice();
+        setPushSubscribed(false);
+        setPushFeedback('تم إيقاف إشعارات الخلفية لهذا الجهاز');
+      } else {
+        const res = await registerWebPushForDevice('Signals Visitor Device');
+        if (res.ok) {
+          setPushSubscribed(true);
+          setPushFeedback('تم تفعيل تنبيهات الإشارات حتى والتطبيق مغلق!');
+        } else {
+          setPushFeedback(res.error || 'تعذر تفعيل الإشعارات');
+        }
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   // Keep liveSignals in sync if parent passes updated signals
   useEffect(() => {
@@ -311,6 +356,37 @@ export const ZadtooSignalsPage: React.FC<ZadtooSignalsPageProps> = ({
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
             </div>
+
+            {pushReady && (
+              <div className="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-xs space-y-2.5 text-center">
+                <div className="flex items-center justify-center gap-1.5 text-slate-900 font-extrabold text-xs">
+                  <Bell className="w-4 h-4 text-emerald-600" />
+                  <span>تنبيهات الخلفية للهاتف</span>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  استقبل إشعاراً فورياً عند صدور كل إشارة حتى أثناء إغلاق المتصفح.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleTogglePushSubscription}
+                  disabled={pushBusy}
+                  className={`w-full py-2 px-3 rounded-xl font-bold text-xs transition-all cursor-pointer disabled:opacity-60 ${
+                    pushSubscribed
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                      : 'bg-slate-900 text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {pushBusy
+                    ? 'جاري التنفيذ...'
+                    : pushSubscribed
+                    ? '✅ الإشعارات مفعلة (اضغط للإيقاف)'
+                    : '🔔 تفعيل إشعارات الخلفية'}
+                </button>
+                {pushFeedback && (
+                  <p className="text-[11px] text-slate-600 font-medium">{pushFeedback}</p>
+                )}
+              </div>
+            )}
 
             {/* 2. Stats Card (آخر الإشارات) */}
             <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs space-y-4">

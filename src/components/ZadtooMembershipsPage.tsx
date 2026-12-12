@@ -18,7 +18,13 @@ import {
   HelpCircle
 } from 'lucide-react';
 import type { SubscriptionPlan, PlatformContactLinks } from '../types/platformConfig';
-import { INITIAL_SUBSCRIPTION_PLANS, INITIAL_CONTACT_LINKS } from '../types/platformConfig';
+import {
+  INITIAL_SUBSCRIPTION_PLANS,
+  INITIAL_CONTACT_LINKS,
+  extractTelegramHandle,
+  normalizeTelegramSupportUrl,
+  sanitizeLegacyContactLinks
+} from '../types/platformConfig';
 import { loadCloudPlans, loadCloudContactLinks } from '../firebase';
 
 interface ZadtooMembershipsPageProps {
@@ -49,12 +55,12 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
   });
 
   const [contactLinks, setContactLinks] = useState<PlatformContactLinks>(() => {
-    if (propContactLinks) return propContactLinks;
+    if (propContactLinks) return sanitizeLegacyContactLinks(propContactLinks);
     try {
       const cached = localStorage.getItem('zad_platform_contact_links');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object') return sanitizeLegacyContactLinks(parsed);
       }
     } catch (_e) {}
     return INITIAL_CONTACT_LINKS;
@@ -100,9 +106,10 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
               } catch (_e) {}
             }
             if (data.contactLinks) {
-              setContactLinks(data.contactLinks);
+              const sanitized = sanitizeLegacyContactLinks(data.contactLinks);
+              setContactLinks(sanitized);
               try {
-                localStorage.setItem('zad_platform_contact_links', JSON.stringify(data.contactLinks));
+                localStorage.setItem('zad_platform_contact_links', JSON.stringify(sanitized));
               } catch (_e) {}
             }
             return;
@@ -122,9 +129,10 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
         } catch (_e) {}
       }
       if (cloudLinks) {
-        setContactLinks(cloudLinks);
+        const sanitized = sanitizeLegacyContactLinks(cloudLinks);
+        setContactLinks(sanitized);
         try {
-          localStorage.setItem('zad_platform_contact_links', JSON.stringify(cloudLinks));
+          localStorage.setItem('zad_platform_contact_links', JSON.stringify(sanitized));
         } catch (_e) {}
       }
     })();
@@ -134,7 +142,7 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
   }, [propPlans]);
 
   useEffect(() => {
-    if (propContactLinks) setContactLinks(propContactLinks);
+    if (propContactLinks) setContactLinks(sanitizeLegacyContactLinks(propContactLinks));
   }, [propContactLinks]);
 
   const activePlans = plans.filter(p => p.enabled !== false);
@@ -234,7 +242,8 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
 
   const priceInEgp = selectedPlanModal ? selectedPlanModal.price * 55 : 0;
   const activeTgLink = contactLinks.telegramChannelUrl || telegramLink;
-  const activeSupportTg = contactLinks.telegramSupportUrl || activeTgLink;
+  const activeSupportTg = normalizeTelegramSupportUrl(contactLinks.telegramSupportUrl);
+  const activeSupportHandle = extractTelegramHandle(activeSupportTg);
   const activeQxLink = contactLinks.quotexReferralLink || 'https://broker-qx.pro/?lid=2303934';
 
   const renderIcon = (iconName?: string) => {
@@ -474,7 +483,7 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
                   className="w-full py-3 px-4 bg-sky-600 hover:bg-sky-500 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-md"
                 >
                   <Send className="w-4 h-4" />
-                  <span>تأكيد التفعيل عبر تليجرام @ZadNBFX</span>
+                  <span>تأكيد التفعيل عبر تليجرام {activeSupportHandle}</span>
                 </a>
               </div>
             ) : (

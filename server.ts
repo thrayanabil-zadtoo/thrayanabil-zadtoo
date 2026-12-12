@@ -1,6 +1,7 @@
 import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import crypto from 'crypto';
+import JavaScriptObfuscator from 'javascript-obfuscator';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
@@ -16,6 +17,7 @@ import {
   ParsedSignal
 } from './src/utils/signalParser.ts';
 import { buildFloatingQuotexRobotScript } from './src/utils/robotScriptTemplate.ts';
+import { buildTenSecondsOtcRobotScript, type TenSecondsConfigOptions } from './src/utils/tenSecondsRobotTemplate.ts';
 import { ForexNewsItem, INITIAL_WEEKLY_FOREX_NEWS, calculateEventTimes, filterActiveForexNews } from './src/types/forexNews.ts';
 import {
   SubscriptionPlan,
@@ -24,8 +26,20 @@ import {
   INITIAL_CONTACT_LINKS,
   PaymentMethodConfig,
   PaymentTransactionRecord,
-  INITIAL_PAYMENT_METHODS
+  INITIAL_PAYMENT_METHODS,
+  DEFAULT_TELEGRAM_SUPPORT_HANDLE,
+  DEFAULT_TELEGRAM_SUPPORT_URL,
+  extractTelegramHandle,
+  normalizeTelegramSupportUrl,
+  sanitizeLegacyContactLinks
 } from './src/types/platformConfig.ts';
+import {
+  TEN_SECONDS_KEY_HASH_PREFIX,
+  TEN_SECONDS_MASTER_GATE_KEY,
+  cleanTenSecondsLicenseKey,
+  type TenSecondsLicenseItem,
+  type TenSecondsLicenseStorePayload
+} from './src/types/tenSecondsLicense.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -346,8 +360,11 @@ const MAIN_STATE_DOC_ID = 'zad_main_state_v1';
 const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
 const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
 let firestoreWriteBackoffUntilMs = 0;
+let firestoreReadBackoffUntilMs = 0;
 let lastFirestoreQuotaWarnAtMs = 0;
+let lastFirestoreReadQuotaWarnAtMs = 0;
 let lastPublicFeedProbeAtMs = 0;
+let lastPublicFeedProbeQuotaError = false;
 let cachedPublicFeedProbe: { updatedAtMs: number; dailyNoticeLocks: Record<string, string> } = {
   updatedAtMs: 0,
   dailyNoticeLocks: {}
@@ -369,9 +386,10 @@ function formatFirestoreErrorSummary(errTxt: string, status: number): string {
 function handleServerFirestoreWriteStatus(context: string, status: number, errTxt: string): void {
   if (status === 429 || errTxt.includes('RESOURCE_EXHAUSTED') || errTxt.includes('Quota')) {
     firestoreWriteBackoffUntilMs = Date.now() + 15 * 60_000;
+    firestoreReadBackoffUntilMs = Date.now() + 15 * 60_000;
     if (Date.now() - lastFirestoreQuotaWarnAtMs > 15 * 60_000) {
       lastFirestoreQuotaWarnAtMs = Date.now();
-      console.warn(`[${context}] Firestore daily write quota paused for 15m (${formatFirestoreErrorSummary(errTxt, status)})`);
+      console.warn(`[${context}] Firestore daily quota paused for 15m (${formatFirestoreErrorSummary(errTxt, status)})`);
     }
     return;
   }
@@ -381,8 +399,25 @@ function handleServerFirestoreWriteStatus(context: string, status: number, errTx
   console.warn(`[${context}] Firestore PATCH ${formatFirestoreErrorSummary(errTxt, status)}`);
 }
 
+function handleServerFirestoreReadStatus(context: string, status: number, errTxt: string): void {
+  if (status === 429 || errTxt.includes('RESOURCE_EXHAUSTED') || errTxt.includes('Quota')) {
+    firestoreReadBackoffUntilMs = Date.now() + 15 * 60_000;
+    if (Date.now() - lastFirestoreReadQuotaWarnAtMs > 15 * 60_000) {
+      lastFirestoreReadQuotaWarnAtMs = Date.now();
+      console.warn(`[${context}] Firestore daily read quota paused for 15m (${formatFirestoreErrorSummary(errTxt, status)})`);
+    }
+    return;
+  }
+  if (status === 401) {
+    serverFirebaseAuthState.expMs = 0;
+  }
+}
+
 async function readPublicRobotFeedHeartbeat(force = false): Promise<{ updatedAtMs: number; dailyNoticeLocks: Record<string, string> }> {
-  if (!force && Date.now() - lastPublicFeedProbeAtMs < 15_000) {
+  if (Date.now() < firestoreReadBackoffUntilMs) {
+    return cachedPublicFeedProbe;
+  }
+  if (!force && Date.now() - lastPublicFeedProbeAtMs < 60_000) {
     return cachedPublicFeedProbe;
   }
   lastPublicFeedProbeAtMs = Date.now();
@@ -391,7 +426,15 @@ async function readPublicRobotFeedHeartbeat(force = false): Promise<{ updatedAtM
     const timer = setTimeout(() => ctrl.abort(), 3000);
     const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_feed/live`, { signal: ctrl.signal });
     clearTimeout(timer);
-    if (!resp.ok) return cachedPublicFeedProbe;
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      if (resp.status === 429 || errTxt.includes('RESOURCE_EXHAUSTED')) {
+        lastPublicFeedProbeQuotaError = true;
+      }
+      handleServerFirestoreReadStatus('readPublicRobotFeedHeartbeat', resp.status, errTxt);
+      return cachedPublicFeedProbe;
+    }
+    lastPublicFeedProbeQuotaError = false;
     const docData: any = await resp.json().catch(() => null);
     const updatedAtStr = String(docData?.fields?.updatedAt?.stringValue || '');
     const updatedAtMs = updatedAtStr ? new Date(updatedAtStr).getTime() : 0;
@@ -416,13 +459,16 @@ async function readPublicRobotFeedHeartbeat(force = false): Promise<{ updatedAtM
 /**
  * If this container has no Admin Firebase refresh token (e.g., secondary preview/cloud container),
  * check whether an authenticated primary server recently updated `robot_feed/live`.
- * If so, yield Telegram/signal broadcasting so two containers never conflict.
+ * Also yields if Firestore read quota is temporarily exhausted so unauthenticated secondary containers never conflict.
  */
 async function isSecondaryContainerYieldingToPrimary(): Promise<boolean> {
   if (serverFirebaseAuthState.refreshToken && FIREBASE_WEB_API_KEY) {
     return false;
   }
   const hb = await readPublicRobotFeedHeartbeat(false);
+  if (lastPublicFeedProbeQuotaError || Date.now() < firestoreReadBackoffUntilMs) {
+    return true;
+  }
   return hb.updatedAtMs > 0 && Date.now() - hb.updatedAtMs < 180_000;
 }
 
@@ -437,6 +483,9 @@ async function readCloudLocksDoc(idToken: string): Promise<{
   updateTime: string;
   data: CloudLocksPayload;
 } | null> {
+  if (Date.now() < firestoreReadBackoffUntilMs) {
+    return null;
+  }
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 3500);
@@ -448,7 +497,11 @@ async function readCloudLocksDoc(idToken: string): Promise<{
     if (resp.status === 404) {
       return { exists: false, updateTime: '', data: { dailyNotices: {}, signalMinuteLocks: {}, sentSignalResults: {} } };
     }
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      handleServerFirestoreReadStatus('readCloudLocksDoc', resp.status, errTxt);
+      return null;
+    }
     const docJson: any = await resp.json().catch(() => null);
     const updateTime = String(docJson?.updateTime || '');
     const payloadStr = String(docJson?.fields?.payload?.stringValue || '');
@@ -599,8 +652,11 @@ const firestoreLicenseCache = new Map<string, { ts: number; member: VipSubscribe
 async function lookupRobotLicenseInFirestore(cleanKeyUpper: string): Promise<VipSubscriber | null> {
   if (!cleanKeyUpper || !FIREBASE_WEB_API_KEY) return null;
   const cached = firestoreLicenseCache.get(cleanKeyUpper);
-  if (cached && Date.now() - cached.ts < 8000) {
+  if (cached && Date.now() - cached.ts < 120_000) {
     return cached.member;
+  }
+  if (Date.now() < firestoreReadBackoffUntilMs) {
+    return cached?.member || null;
   }
   try {
     const hash = crypto.createHash('sha256').update(cleanKeyUpper, 'utf8').digest('hex');
@@ -610,6 +666,11 @@ async function lookupRobotLicenseInFirestore(cleanKeyUpper: string): Promise<Vip
     const resp = await fetch(url, { signal: ctrl.signal });
     clearTimeout(timer);
     if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      handleServerFirestoreReadStatus('lookupRobotLicenseInFirestore', resp.status, errTxt);
+      if (resp.status === 429) {
+        return cached?.member || null;
+      }
       firestoreLicenseCache.set(cleanKeyUpper, { ts: Date.now(), member: null });
       return null;
     }
@@ -986,6 +1047,7 @@ export interface LivePairSnapshot {
   ema50M1?: number;
   adx14?: number;
   bollingerPercentB?: number;
+  hasRealOhlc?: boolean;
 }
 
 export interface AutoPilotConfig {
@@ -1056,6 +1118,8 @@ export interface AutoPilotConfig {
   primaryFixedPair?: string; // الزوج الثابت اليومي (الافتراضي: EUR/JPY)
   allowedPairs?: string[]; // قائمة الأزواج النشطة
   customPairsList?: string[]; // كافة الأزواج المتاحة القابلة للإضافة والتعديل
+  realOhlcPairsMigratedV1?: boolean;
+  realOhlcPairsMigratedV2?: boolean;
 }
 
 export interface SubscriberMessage {
@@ -1242,6 +1306,26 @@ export interface TelegramBotConfig {
   };
 }
 
+interface WebPushSubscriptionRecord {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  vapidPublicKey?: string;
+  label?: string;
+  updatedAt: string;
+}
+
+interface PushRelayConfig {
+  enabled: boolean;
+  relayUrl: string;
+  relaySecret: string;
+  lastDispatchedAt?: string;
+  lastError?: string;
+}
+
 interface PersistedState {
   stateUpdatedAt?: string;
   signals: SignalItem[];
@@ -1252,6 +1336,8 @@ interface PersistedState {
   subscribers?: VipSubscriber[];
   telegramBotUsers?: TelegramBotUser[];
   telegramBotConfig?: TelegramBotConfig;
+  pushRelayConfig?: PushRelayConfig;
+  pushSubscriptions?: WebPushSubscriptionRecord[];
   quickNotes?: QuickNote[];
   dailyStats?: DailyStatRecord[];
   forexNews?: ForexNewsItem[];
@@ -1261,6 +1347,7 @@ interface PersistedState {
   paymentTransactions?: PaymentTransactionRecord[];
   lastDispatchedEpochMinute?: number;
   lastOnboardingBotUpdateId?: number;
+  tenSecondsLicenseStore?: TenSecondsLicenseStorePayload;
 }
 
 const defaultRobotSettings: QuotexRobotSettings = {
@@ -1356,8 +1443,10 @@ const defaultAutoPilot: AutoPilotConfig = {
   marketOpenStatus: true,
   pairSelectionMode: 'custom_list',
   primaryFixedPair: 'EUR/JPY',
-  allowedPairs: ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY'],
-  customPairsList: ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'GBP/JPY', 'AUD/USD', 'USD/CHF', 'USD/CAD', 'EUR/GBP']
+  allowedPairs: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+  customPairsList: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+  realOhlcPairsMigratedV1: true,
+  realOhlcPairsMigratedV2: true
 };
 
 /**
@@ -2552,7 +2641,7 @@ const defaultTelegramBotConfig: TelegramBotConfig = {
   isEnabled: true,
   botToken: '9229198517:AAH026I-mlMHGtCZakEwxQuQQ6P341wKnkY',
   botUsername: '@Zadfx_bot',
-  adminTelegramUsername: '@thrayanabil',
+  adminTelegramUsername: DEFAULT_TELEGRAM_SUPPORT_HANDLE,
   freeChannelLink: 'https://t.me/ZadNBFX',
   officialWebsiteUrl: 'https://fx.zadtoo.com',
   quotexReferralUrl: 'https://broker-qx.pro/sign-up/?lid=893976',
@@ -2662,9 +2751,335 @@ let telegramBotUsersStore: TelegramBotUser[] = [
   }
 ];
 
+let pushRelayConfigStore: PushRelayConfig = {
+  enabled: false,
+  relayUrl: '',
+  relaySecret: '',
+  lastDispatchedAt: '',
+  lastError: ''
+};
+let pushSubscriptionsStore: WebPushSubscriptionRecord[] = [];
+let lastKeepAlivePingAt = '';
+let lastKeepAliveSource = '';
+
+function sanitizeRelayHttpsUrl(rawUrl: string): string {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  try {
+    const u = new URL(clean);
+    if (u.protocol !== 'https:') return '';
+    const host = u.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return '';
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+let cachedRelayHealthAtMs = 0;
+let cachedRelayHealthValue: { ok: boolean; publicKey: string; requiresSecret: boolean; message?: string } = {
+  ok: false,
+  publicKey: '',
+  requiresSecret: false
+};
+
+async function fetchPushRelayHealth(force = false): Promise<{
+  ok: boolean;
+  publicKey: string;
+  requiresSecret: boolean;
+  message?: string;
+}> {
+  const cleanUrl = sanitizeRelayHttpsUrl(pushRelayConfigStore.relayUrl);
+  if (!cleanUrl) {
+    return { ok: false, publicKey: '', requiresSecret: false, message: 'رابط Vercel Relay غير مضبوط' };
+  }
+  if (!force && Date.now() - cachedRelayHealthAtMs < 30_000) {
+    return cachedRelayHealthValue;
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const resp = await fetch(cleanUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    const data: any = await resp.json().catch(() => null);
+    cachedRelayHealthAtMs = Date.now();
+    cachedRelayHealthValue = {
+      ok: Boolean(resp.ok && data?.ok && data?.vapidReady && data?.publicKey),
+      publicKey: typeof data?.publicKey === 'string' ? data.publicKey.trim() : '',
+      requiresSecret: Boolean(data?.requiresSecret),
+      message: typeof data?.message === 'string' ? data.message : (data?.error || '')
+    };
+    return cachedRelayHealthValue;
+  } catch (err: any) {
+    return {
+      ok: false,
+      publicKey: '',
+      requiresSecret: false,
+      message: err?.message || 'تعذر الاتصال بخدمة Vercel Relay'
+    };
+  }
+}
+
+async function dispatchWebPushViaRelay(opts: {
+  title: string;
+  body: string;
+  url?: string;
+  type?: 'new_signal' | 'signal_result' | 'system_test';
+  eventId?: string;
+}): Promise<{ ok: boolean; sent: number; failed: number; error?: string }> {
+  if (!pushRelayConfigStore.enabled) {
+    return { ok: false, sent: 0, failed: 0, error: 'Push Relay غير مفعّل' };
+  }
+  const cleanUrl = sanitizeRelayHttpsUrl(pushRelayConfigStore.relayUrl);
+  if (!cleanUrl) {
+    return { ok: false, sent: 0, failed: 0, error: 'رابط Vercel Relay غير صالح' };
+  }
+  if (pushSubscriptionsStore.length === 0) {
+    return { ok: false, sent: 0, failed: 0, error: 'لا توجد أجهزة مشتركة في الإشعارات بعد' };
+  }
+
+  const batchSubs = pushSubscriptionsStore.slice(0, 25).map(s => ({
+    endpoint: s.endpoint,
+    ...(s.expirationTime !== undefined ? { expirationTime: s.expirationTime } : {}),
+    keys: s.keys
+  }));
+
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (pushRelayConfigStore.relaySecret) {
+      headers['x-zad-relay-secret'] = pushRelayConfigStore.relaySecret;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const resp = await fetch(cleanUrl, {
+      method: 'POST',
+      headers,
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        subscriptions: batchSubs,
+        payload: {
+          type: opts.type || 'new_signal',
+          eventId: opts.eventId || `zadfx_${Date.now()}`,
+          title: opts.title,
+          body: opts.body,
+          url: opts.url || '/'
+        },
+        options: {
+          TTL: opts.type === 'new_signal' ? 90 : 3600,
+          urgency: 'high'
+        }
+      })
+    });
+    clearTimeout(timer);
+    const data: any = await resp.json().catch(() => null);
+
+    if (Array.isArray(data?.expiredEndpoints) && data.expiredEndpoints.length > 0) {
+      const expiredSet = new Set<string>(data.expiredEndpoints);
+      const beforeCount = pushSubscriptionsStore.length;
+      pushSubscriptionsStore = pushSubscriptionsStore.filter(s => !expiredSet.has(s.endpoint));
+      if (pushSubscriptionsStore.length !== beforeCount) {
+        saveState().catch(() => {});
+      }
+    }
+
+    if (!resp.ok || !data?.ok) {
+      const errMsg = String(data?.error || `HTTP ${resp.status}`);
+      pushRelayConfigStore.lastError = errMsg;
+      return { ok: false, sent: Number(data?.sent || 0), failed: Number(data?.failed || batchSubs.length), error: errMsg };
+    }
+
+    pushRelayConfigStore.lastDispatchedAt = new Date().toISOString();
+    pushRelayConfigStore.lastError = '';
+    saveState().catch(() => {});
+    return { ok: true, sent: Number(data.sent || 0), failed: Number(data.failed || 0) };
+  } catch (err: any) {
+    const errMsg = err?.message || 'Push Relay request failed';
+    pushRelayConfigStore.lastError = errMsg;
+    return { ok: false, sent: 0, failed: batchSubs.length, error: errMsg };
+  }
+}
+
 let liveMarketSnapshots: LivePairSnapshot[] = [];
 let isCloudStateLoaded = false;
 let currentStateUpdatedAt = '';
+let tenSecondsLicenseStore: TenSecondsLicenseStorePayload = {
+  globalEnabled: true,
+  updatedAt: '',
+  licenses: []
+};
+const firestoreTenSecHashCache = new Map<string, { ts: number; doc: Record<string, any> | null }>();
+
+function sanitizeTenSecondsLicenseStore(raw: any): TenSecondsLicenseStorePayload {
+  const nowIso = new Date().toISOString();
+  const listRaw: any[] = Array.isArray(raw?.licenses) ? raw.licenses : [];
+  const deduped = new Map<string, TenSecondsLicenseItem>();
+  for (const item of listRaw) {
+    if (!item || typeof item !== 'object') continue;
+    const key = cleanTenSecondsLicenseKey(String(item.key || ''));
+    if (!key || key.length < 4) continue;
+    const expRaw = String(item.expiryDate || '').trim();
+    const expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(expRaw) ? expRaw : '2099-12-31';
+    const status = item.status === 'PENDING' || item.status === 'BANNED' ? item.status : 'ACTIVE';
+    const cleanItem: TenSecondsLicenseItem = {
+      id: String(item.id || `lic-${crypto.randomUUID().slice(0, 8)}`).slice(0, 64),
+      key,
+      label: String(item.label || 'عضو 10 ثواني').trim().slice(0, 120) || 'عضو 10 ثواني',
+      active: Boolean(item.active) && status === 'ACTIVE',
+      status,
+      expiryDate,
+      deviceLockEnabled: Boolean(item.deviceLockEnabled),
+      boundDeviceId: String(item.boundDeviceId || '').trim().slice(0, 120),
+      boundDeviceSeenAt: String(item.boundDeviceSeenAt || '').trim().slice(0, 64),
+      notes: String(item.notes || '').trim().slice(0, 240),
+      createdAt: String(item.createdAt || nowIso).slice(0, 64),
+      updatedAt: String(item.updatedAt || nowIso).slice(0, 64)
+    };
+    deduped.set(key, cleanItem);
+  }
+  return {
+    globalEnabled: raw?.globalEnabled !== false,
+    updatedAt: String(raw?.updatedAt || nowIso).slice(0, 64),
+    licenses: Array.from(deduped.values()).slice(0, 200)
+  };
+}
+
+async function lookupTenSecondsLicenseHashInFirestore(rawString: string, bypassCache = false): Promise<Record<string, any> | null> {
+  if (!rawString || !FIREBASE_WEB_API_KEY) return null;
+  const hash = crypto.createHash('sha256').update(rawString, 'utf8').digest('hex');
+  const cached = firestoreTenSecHashCache.get(hash);
+  if (!bypassCache && cached && Date.now() - cached.ts < 45_000) {
+    return cached.doc;
+  }
+  if (Date.now() < firestoreReadBackoffUntilMs) {
+    return cached?.doc || null;
+  }
+  try {
+    const url = `${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${hash}?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (resp.status === 404) {
+      firestoreTenSecHashCache.set(hash, { ts: Date.now(), doc: null });
+      return null;
+    }
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      handleServerFirestoreReadStatus('lookupTenSecondsLicenseHashInFirestore', resp.status, errTxt);
+      return cached?.doc || null;
+    }
+    const json: any = await resp.json().catch(() => null);
+    const docData = decodeFirestoreRestFields(json?.fields);
+    firestoreTenSecHashCache.set(hash, { ts: Date.now(), doc: docData });
+    return docData;
+  } catch (_e) {
+    return cached?.doc || null;
+  }
+}
+
+async function syncTenSecondsLicensesToFirestoreServer(store: TenSecondsLicenseStorePayload): Promise<void> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return;
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (!idToken) return;
+  const nowIso = new Date().toISOString();
+  try {
+    await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/ten_seconds_licenses_v1`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        fields: {
+          updatedAt: toFirestoreRestValue(nowIso),
+          payload: toFirestoreRestValue(JSON.stringify(store))
+        }
+      })
+    });
+
+    const gateHash = crypto.createHash('sha256').update(TEN_SECONDS_MASTER_GATE_KEY, 'utf8').digest('hex');
+    const gateStatus = store.globalEnabled ? 'ACTIVE' : 'BANNED';
+    const gateDocFields = {
+      active: toFirestoreRestValue(store.globalEnabled),
+      status: toFirestoreRestValue(gateStatus),
+      expiryDate: toFirestoreRestValue('2099-12-31'),
+      defaultMode: toFirestoreRestValue('AUTO'),
+      tradeStake: toFirestoreRestValue(1),
+      memberLabel: toFirestoreRestValue('ZAD 10S GLOBAL GATE'),
+      updatedAt: toFirestoreRestValue(nowIso)
+    };
+    await fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${gateHash}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({ fields: gateDocFields })
+    });
+    firestoreTenSecHashCache.set(gateHash, {
+      ts: Date.now(),
+      doc: {
+        active: store.globalEnabled,
+        status: gateStatus,
+        expiryDate: '2099-12-31',
+        defaultMode: 'AUTO',
+        tradeStake: 1,
+        memberLabel: 'ZAD 10S GLOBAL GATE',
+        updatedAt: nowIso
+      }
+    });
+
+    for (const item of store.licenses) {
+      const hash = crypto.createHash('sha256').update(`${TEN_SECONDS_KEY_HASH_PREFIX}${item.key}`, 'utf8').digest('hex');
+      const docActive = store.globalEnabled && item.active && item.status === 'ACTIVE';
+      const docStatus = !store.globalEnabled && item.status === 'ACTIVE' ? 'BANNED' : item.status;
+      await fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${hash}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          fields: {
+            active: toFirestoreRestValue(docActive),
+            status: toFirestoreRestValue(docStatus),
+            expiryDate: toFirestoreRestValue(item.expiryDate),
+            defaultMode: toFirestoreRestValue('AUTO'),
+            tradeStake: toFirestoreRestValue(1),
+            memberLabel: toFirestoreRestValue(item.label.slice(0, 120)),
+            updatedAt: toFirestoreRestValue(nowIso)
+          }
+        })
+      });
+      firestoreTenSecHashCache.set(hash, {
+        ts: Date.now(),
+        doc: {
+          active: docActive,
+          status: docStatus,
+          expiryDate: item.expiryDate,
+          defaultMode: 'AUTO',
+          tradeStake: 1,
+          memberLabel: item.label.slice(0, 120),
+          updatedAt: nowIso
+        }
+      });
+    }
+  } catch (_e) {}
+}
 
 function applyParsedState(parsed: Partial<PersistedState>) {
   if (parsed.stateUpdatedAt && parsed.stateUpdatedAt > currentStateUpdatedAt) {
@@ -2675,6 +3090,37 @@ function applyParsedState(parsed: Partial<PersistedState>) {
       ...defaultTelegramBotConfig,
       ...parsed.telegramBotConfig
     };
+    telegramBotConfigStore.adminTelegramUsername = extractTelegramHandle(
+      telegramBotConfigStore.adminTelegramUsername,
+      DEFAULT_TELEGRAM_SUPPORT_HANDLE
+    );
+  }
+  if (parsed.pushRelayConfig && typeof parsed.pushRelayConfig === 'object') {
+    pushRelayConfigStore = {
+      ...pushRelayConfigStore,
+      ...parsed.pushRelayConfig,
+      relayUrl: sanitizeRelayHttpsUrl(parsed.pushRelayConfig.relayUrl || pushRelayConfigStore.relayUrl),
+      relaySecret:
+        typeof parsed.pushRelayConfig.relaySecret === 'string'
+          ? parsed.pushRelayConfig.relaySecret
+          : pushRelayConfigStore.relaySecret
+    };
+  }
+  if (parsed.pushSubscriptions && Array.isArray(parsed.pushSubscriptions)) {
+    const byEndpoint = new Map<string, WebPushSubscriptionRecord>();
+    for (const sub of [...pushSubscriptionsStore, ...parsed.pushSubscriptions]) {
+      if (
+        sub &&
+        typeof sub.endpoint === 'string' &&
+        sub.endpoint.startsWith('https://') &&
+        sub.keys &&
+        typeof sub.keys.p256dh === 'string' &&
+        typeof sub.keys.auth === 'string'
+      ) {
+        byEndpoint.set(sub.endpoint, sub);
+      }
+    }
+    pushSubscriptionsStore = Array.from(byEndpoint.values()).slice(0, 200);
   }
   if (parsed.telegramBotUsers && Array.isArray(parsed.telegramBotUsers) && parsed.telegramBotUsers.length > 0) {
     const existingChatIds = new Set(telegramBotUsersStore.map(u => u.telegramChatId));
@@ -2724,6 +3170,12 @@ function applyParsedState(parsed: Partial<PersistedState>) {
       ...parsed.robotSettings,
       noMartingaleStrict: true // Always strictly no martingale as requested
     };
+  }
+  if (parsed.tenSecondsLicenseStore && typeof parsed.tenSecondsLicenseStore === 'object') {
+    const incomingStore = sanitizeTenSecondsLicenseStore(parsed.tenSecondsLicenseStore);
+    if (!tenSecondsLicenseStore.updatedAt || incomingStore.updatedAt >= tenSecondsLicenseStore.updatedAt) {
+      tenSecondsLicenseStore = incomingStore;
+    }
   }
   if (parsed.dailyStats && Array.isArray(parsed.dailyStats)) {
     for (const item of parsed.dailyStats) {
@@ -2916,11 +3368,29 @@ function applyParsedState(parsed: Partial<PersistedState>) {
       pairSelectionMode: parsed.autopilot.pairSelectionMode || autoPilot.pairSelectionMode || 'custom_list',
       primaryFixedPair: parsed.autopilot.primaryFixedPair || autoPilot.primaryFixedPair || 'EUR/JPY',
       allowedPairs: Array.isArray(parsed.autopilot.allowedPairs) && parsed.autopilot.allowedPairs.length > 0
-        ? parsed.autopilot.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY'))
-        : (autoPilot.allowedPairs || ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY']),
+        ? (
+            !parsed.autopilot.realOhlcPairsMigratedV1
+              ? ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']
+              : (() => {
+                  const base = parsed.autopilot.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY'));
+                  if (!parsed.autopilot.realOhlcPairsMigratedV2 && !base.includes('NZD/JPY')) base.push('NZD/JPY');
+                  return base;
+                })()
+          )
+        : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
       customPairsList: Array.isArray(parsed.autopilot.customPairsList) && parsed.autopilot.customPairsList.length > 0
-        ? parsed.autopilot.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY'))
-        : (autoPilot.customPairsList || ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'GBP/JPY', 'AUD/USD', 'USD/CHF', 'USD/CAD', 'EUR/GBP'])
+        ? (
+            !parsed.autopilot.realOhlcPairsMigratedV1
+              ? ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']
+              : (() => {
+                  const base = parsed.autopilot.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY'));
+                  if (!parsed.autopilot.realOhlcPairsMigratedV2 && !base.includes('NZD/JPY')) base.push('NZD/JPY');
+                  return base;
+                })()
+          )
+        : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+      realOhlcPairsMigratedV1: true,
+      realOhlcPairsMigratedV2: true
     };
 
     // Heal stale stop latches if current morning session (10:30-13:00) has 0 completed trades
@@ -2972,11 +3442,11 @@ function applyParsedState(parsed: Partial<PersistedState>) {
     plansStore = parsed.plans;
   }
   if (parsed.contactLinks && typeof parsed.contactLinks === 'object') {
-    contactLinksStore = {
+    contactLinksStore = sanitizeLegacyContactLinks({
       ...INITIAL_CONTACT_LINKS,
       ...contactLinksStore,
       ...parsed.contactLinks
-    };
+    });
     if (contactLinksStore.quotexReferralLink) {
       autoPilot.quotexReferralLink = contactLinksStore.quotexReferralLink;
     }
@@ -3030,8 +3500,8 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
     console.error('Error loading local state:', e);
   }
 
-  // 2. Reconcile with Firestore `system_state/zad_main_state_v1` so restarted or peer containers never hold stale signals/report flags
-  if (forceCloud || !hasCloudStateHydrated || Date.now() - lastCloudStateLoadAtMs > 12_000) {
+  // 2. Reconcile with Firestore `system_state/zad_main_state_v1` (throttled to 90s when already hydrated to preserve free-tier quota)
+  if ((forceCloud || !hasCloudStateHydrated || Date.now() - lastCloudStateLoadAtMs > 90_000) && Date.now() >= firestoreReadBackoffUntilMs) {
     try {
       const idToken = await getServerAdminFirebaseIdToken();
       if (idToken) {
@@ -3085,6 +3555,9 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
           }
         } else if (resp.status === 401) {
           serverFirebaseAuthState.expMs = 0;
+        } else {
+          const errTxt = await resp.text().catch(() => '');
+          handleServerFirestoreReadStatus('loadStateFromCloudAndDisk', resp.status, errTxt);
         }
       }
     } catch (_e) {
@@ -3338,6 +3811,8 @@ async function saveState(opts?: { forceCloud?: boolean; skipCloud?: boolean }): 
       subscribers: subscribersStore.slice(0, 200),
       telegramBotUsers: telegramBotUsersStore.slice(0, 500),
       telegramBotConfig: telegramBotConfigStore,
+      pushRelayConfig: pushRelayConfigStore,
+      pushSubscriptions: pushSubscriptionsStore.slice(0, 200),
       quickNotes: quickNotesStore.slice(0, 50),
       dailyStats: sortedDailyStats,
       forexNews: forexNewsStore,
@@ -3346,7 +3821,8 @@ async function saveState(opts?: { forceCloud?: boolean; skipCloud?: boolean }): 
       paymentMethods: paymentMethodsStore,
       paymentTransactions: paymentTransactionsStore.slice(0, 150),
       lastDispatchedEpochMinute,
-      lastOnboardingBotUpdateId
+      lastOnboardingBotUpdateId,
+      tenSecondsLicenseStore
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
     if (!opts?.skipCloud) {
@@ -4278,9 +4754,9 @@ export interface MomentumPauseBreakoutResult {
 export function detectMomentumPauseBreakout(
   candles: { open: number; high: number; low: number; close: number }[],
   atrPeriod = 14,
-  strongBodyATR = 0.35,
-  pauseBodyATR = 0.38,
-  pauseRangeATR = 0.95,
+  strongBodyATR = 0.28,
+  pauseBodyATR = 0.46,
+  pauseRangeATR = 1.20,
   breakoutBufferATR = 0.01
 ): MomentumPauseBreakoutResult {
   if (candles.length < atrPeriod + 5) {
@@ -4479,6 +4955,7 @@ export function evaluateFourIndicatorConfluence(
   const atr = calculateATR(candles, 14);
   const closes = candles.map(c => c.close);
   const rsi = calculateRSI(closes, 14);
+  const rsi9 = calculateRSI(closes.slice(-35), 9);
   const supertrend = calculateSuperTrend(candles, 10, 3);
   const adxData = calculateADX(candles, 14);
   const bbData = calculateBollingerBands(closes, 20, 2);
@@ -4496,13 +4973,37 @@ export function evaluateFourIndicatorConfluence(
   const lastBody = Math.abs(lastCandle.close - lastCandle.open);
   const minEntryCandleBody = Math.max(atr * 0.10, isJpy ? 0.002 : 0.00002);
   const nowUtc = new Date();
-  const isFridayLateThinSession = nowUtc.getUTCDay() === 5 && nowUtc.getUTCHours() >= 16;
+  const isFridayLateThinSession = nowUtc.getUTCDay() === 5 && nowUtc.getUTCHours() >= 19;
+
+  // Feed integrity check: detect frozen consecutive closes or missing-minute gaps in last 8 bars
+  const recentEight = candles.slice(-8);
+  let recentFrozenCloseCount = 0;
+  let recentTimestampGapCount = 0;
+  for (let i = 1; i < recentEight.length; i++) {
+    if (Math.abs(recentEight[i].close - recentEight[i - 1].close) < 1e-10) {
+      recentFrozenCloseCount++;
+    }
+    const tsCurr = recentEight[i].timestamp;
+    const tsPrev = recentEight[i - 1].timestamp;
+    if (typeof tsCurr === 'number' && typeof tsPrev === 'number' && tsCurr > 0 && tsPrev > 0 && tsCurr - tsPrev > 150) {
+      recentTimestampGapCount++;
+    }
+  }
 
   const evaluateInstitutionalGuard = (
     dir: 'CALL' | 'PUT',
     hasMpbInDir: boolean
   ): { ok: boolean; blockReason?: string; bonuses: string[] } => {
     const bonuses: string[] = [];
+
+    // Guard -1: Feed Quality / Anti-Freeze & Anti-Gap Protection
+    if (recentFrozenCloseCount >= 2 || recentTimestampGapCount >= 2) {
+      return {
+        ok: false,
+        blockReason: `فلتر جودة البيانات: تجمّد سعري (${recentFrozenCloseCount}) أو فجوات زمنية (${recentTimestampGapCount}) في آخر 8 شموع`,
+        bonuses
+      };
+    }
 
     // Guard 0: Anti-DRAW Dead Candles / Doji & Entry Candle Direction Guard
     if (deadDojiCount >= 3) {
@@ -4512,7 +5013,10 @@ export function evaluateFourIndicatorConfluence(
         bonuses
       };
     }
-    if (lastBody < minEntryCandleBody) {
+    const effectiveMinEntryBody = hasMpbInDir
+      ? Math.max(atr * 0.06, isJpy ? 0.0015 : 0.000015)
+      : minEntryCandleBody;
+    if (lastBody < effectiveMinEntryBody) {
       return {
         ok: false,
         blockReason: `شمعة الدخول ضعيفة أو شبه صامتة (حماية من التعادل والانزلاق)`,
@@ -4533,6 +5037,27 @@ export function evaluateFourIndicatorConfluence(
         bonuses
       };
     }
+    if (hasMpbInDir && !momentumPause.isContinuation) {
+      return {
+        ok: false,
+        blockReason: `نموذج MPB انعكاسي ضد الزخم السابق — يتم قبول الصفقات الاستمرارية مع الزخم فقط`,
+        bonuses
+      };
+    }
+    if (dir === 'CALL' && Boolean(srContext?.isTestingResistance)) {
+      return {
+        ok: false,
+        blockReason: `حماية S/R: محظور الشراء (CALL) في مواجهة مستوى مقاومة مؤكدة`,
+        bonuses
+      };
+    }
+    if (dir === 'PUT' && Boolean(srContext?.isTestingSupport)) {
+      return {
+        ok: false,
+        blockReason: `حماية S/R: محظور البيع (PUT) في مواجهة مستوى دعم مؤكد`,
+        bonuses
+      };
+    }
     if (isFridayLateThinSession && !hasMpbInDir) {
       return {
         ok: false,
@@ -4541,20 +5066,22 @@ export function evaluateFourIndicatorConfluence(
       };
     }
 
-    // Verified S/R extreme reversal exceptions (only allowed on confirmed S/R + candle reversal + non-runaway ADX)
+    // Verified S/R extreme reversal exceptions (strictly confined to true oversold/overbought extremes)
     const isVerifiedExtremeSupportBounce =
       dir === 'CALL' &&
       Boolean(srContext?.isTestingSupport) &&
-      (rsi <= 32 || Boolean(srContext?.isBullishReversal)) &&
+      rsi <= 35 &&
+      (rsi <= 30 || Boolean(srContext?.isBullishReversal)) &&
       lastCandle.close > lastCandle.open;
     const isVerifiedExtremeResistanceBounce =
       dir === 'PUT' &&
       Boolean(srContext?.isTestingResistance) &&
-      (rsi >= 68 || Boolean(srContext?.isBearishReversal)) &&
+      rsi >= 65 &&
+      (rsi >= 70 || Boolean(srContext?.isBearishReversal)) &&
       lastCandle.close < lastCandle.open;
 
-    // Guard 1: ADX (14) Sideways Chop Filter (>= 19 WITH_MPB, >= 22 WITHOUT_MPB or late Friday) + Mandatory DI Bias
-    const minAdxRequired = isFridayLateThinSession || !hasMpbInDir ? 22 : 19;
+    // Guard 1: ADX (14) Sideways Chop Filter (>= 16 WITH_MPB, >= 21 WITHOUT_MPB or late Friday) + Mandatory DI Bias
+    const minAdxRequired = isFridayLateThinSession || !hasMpbInDir ? 21 : 16;
     if (!adxData.insufficientData && adxData.adx < minAdxRequired) {
       return {
         ok: false,
@@ -4580,18 +5107,23 @@ export function evaluateFourIndicatorConfluence(
       }
     }
 
-    // Guard 1.5: Strict RSI Overbought/Oversold Chase Protection (no CALL chasing above 65, no PUT chasing below 35)
-    if (dir === 'CALL' && !isVerifiedExtremeSupportBounce && rsi > 65) {
+    // Guard 1.5: Strict Unconditional RSI(14) + RSI(9) Overbought/Oversold Chase Protection
+    // (MPB continuation breakouts naturally push RSI(9) higher; BB %B < 0.93 / > 0.07 guards against overextension)
+    const maxRsi14Call = hasMpbInDir ? 70 : 65;
+    const maxRsi9Call = hasMpbInDir ? 80 : 68;
+    const minRsi14Put = hasMpbInDir ? 30 : 35;
+    const minRsi9Put = hasMpbInDir ? 20 : 32;
+    if (dir === 'CALL' && (rsi > maxRsi14Call || rsi9 > maxRsi9Call)) {
       return {
         ok: false,
-        blockReason: `حماية تشبّع RSI: الشراء محظور عند تشبّع شرائي (${rsi.toFixed(1)} > 65)`,
+        blockReason: `حماية تشبّع RSI: الشراء محظور عند تشبّع شرائي (RSI14=${rsi.toFixed(1)} / RSI9=${rsi9.toFixed(1)})`,
         bonuses
       };
     }
-    if (dir === 'PUT' && !isVerifiedExtremeResistanceBounce && rsi < 35) {
+    if (dir === 'PUT' && (rsi < minRsi14Put || rsi9 < minRsi9Put)) {
       return {
         ok: false,
-        blockReason: `حماية تشبّع RSI: البيع محظور عند تشبّع بيعي (${rsi.toFixed(1)} < 35)`,
+        blockReason: `حماية تشبّع RSI: البيع محظور عند تشبّع بيعي (RSI14=${rsi.toFixed(1)} / RSI9=${rsi9.toFixed(1)})`,
         bonuses
       };
     }
@@ -4650,16 +5182,16 @@ export function evaluateFourIndicatorConfluence(
       }
     }
 
-    // Guard 3: Bollinger Bands Overextension + Counter-Wick Rejection Guard
+    // Guard 3: Bollinger Bands Overextension (< 0.93 CALL / > 0.07 PUT) + Counter-Wick Rejection Guard (< 43%)
     if (dir === 'CALL') {
-      if (upperWickRatio >= 0.55) {
+      if (upperWickRatio >= 0.43) {
         return {
           ok: false,
           blockReason: `رفض ذيل علوي قوي (${Math.round(upperWickRatio * 100)}%) — ضغط بيعي مضاد`,
           bonuses
         };
       }
-      if (!bbData.insufficientData && (bbData.percentB >= 1.08 || (bbData.percentB >= 0.98 && !hasMpbInDir))) {
+      if (!bbData.insufficientData && bbData.percentB >= 0.93) {
         return {
           ok: false,
           blockReason: `تشبع سعري عند البولنجر العلوي (${Math.round(bbData.percentB * 100)}%B) — احتمال ارتداد`,
@@ -4667,14 +5199,14 @@ export function evaluateFourIndicatorConfluence(
         };
       }
     } else {
-      if (lowerWickRatio >= 0.55) {
+      if (lowerWickRatio >= 0.43) {
         return {
           ok: false,
           blockReason: `رفض ذيل سفلي قوي (${Math.round(lowerWickRatio * 100)}%) — ضغط شرائي مضاد`,
           bonuses
         };
       }
-      if (!bbData.insufficientData && (bbData.percentB <= -0.08 || (bbData.percentB <= 0.02 && !hasMpbInDir))) {
+      if (!bbData.insufficientData && bbData.percentB <= 0.07) {
         return {
           ok: false,
           blockReason: `تشبع سعري عند البولنجر السفلي (${Math.round(bbData.percentB * 100)}%B) — احتمال ارتداد`,
@@ -4700,7 +5232,7 @@ export function evaluateFourIndicatorConfluence(
     return { ok: true, bonuses };
   };
 
-  const minAtr = isJpy ? 0.016 : 0.000075;
+  const minAtr = isJpy ? 0.012 : lastCandle.close < 0.95 ? 0.00004 : 0.000055;
   const isAtrHealthy = atr >= minAtr;
 
   if (requireMpb) {
@@ -4747,10 +5279,10 @@ export function evaluateFourIndicatorConfluence(
       matchedList.push(`مؤشر ATR (${atr.toFixed(5)} سيولة وزخم نشط)`);
     }
 
-    // Pillar 3: RSI (14) Momentum Alignment (strictly blocks overbought >65 CALL & oversold <35 PUT)
+    // Pillar 3: RSI (14) Momentum Alignment (strictly blocks overbought >70 CALL & oversold <30 PUT)
     const rsiMatched = testDirection === 'CALL'
-      ? ((rsi >= 52 && rsi <= 65) || (rsi <= 35 && rsi >= 18 && Boolean(srContext?.isTestingSupport) && Boolean(srContext?.isBullishReversal)))
-      : ((rsi <= 48 && rsi >= 35) || (rsi >= 65 && rsi <= 82 && Boolean(srContext?.isTestingResistance) && Boolean(srContext?.isBearishReversal)));
+      ? ((rsi >= 50 && rsi <= 70) || (rsi <= 35 && rsi >= 18 && Boolean(srContext?.isTestingSupport) && Boolean(srContext?.isBullishReversal)))
+      : ((rsi <= 50 && rsi >= 30) || (rsi >= 65 && rsi <= 82 && Boolean(srContext?.isTestingResistance) && Boolean(srContext?.isBearishReversal)));
     if (rsiMatched) {
       additionalCount += 1;
       matchedList.push(`مؤشر RSI (${rsi.toFixed(1)} ${testDirection === 'CALL' ? 'ميل صعودي' : 'ميل هبوطي'})`);
@@ -4938,9 +5470,11 @@ export function evaluateFourIndicatorConfluence(
   }
 }
 
+const liveIntrabarOhlcMap = new Map<string, { minuteTs: number; open: number; high: number; low: number; close: number }>();
+
 /**
  * Fetches REAL Global Forex M1 candles from Yahoo Finance public chart API
- * (e.g., EURUSD=X, GBPUSD=X, USDJPY=X, GBPJPY=X, EURJPY=X, AUDUSD=X, USDCHF=X, USDCAD=X)
+ * (e.g., EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY, NZD/JPY)
  */
 async function scanRealGlobalForexMarket(
   forceBestAvailable = false,
@@ -4977,7 +5511,7 @@ async function scanRealGlobalForexMarket(
 
   const nowEpoch = Math.floor(Date.now() / 1000);
 
-  const DEFAULT_6_MAJOR_PAIRS = ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY'];
+  const DEFAULT_6_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
   let pairsToScan: string[] = [];
   if (preferredPair) {
     const norm = (typeof preferredPair === 'string' ? preferredPair : '').toUpperCase().replace(/\s*OTC/i, '').trim();
@@ -4990,8 +5524,8 @@ async function scanRealGlobalForexMarket(
     const allowed = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
       ? autoPilot.allowedPairs
       : DEFAULT_6_MAJOR_PAIRS;
-    // Always scan the approved major Forex pairs (strictly excluding USD/JPY)
-    pairsToScan = Array.from(new Set([...allowed, ...DEFAULT_6_MAJOR_PAIRS]))
+    // Scan only the active real-OHLC approved pairs (strictly excluding USD/JPY)
+    pairsToScan = Array.from(new Set(allowed))
       .filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'));
   }
 
@@ -5024,6 +5558,7 @@ async function scanRealGlobalForexMarket(
         high: number;
         low: number;
         close: number;
+        rawFlat?: boolean;
       }[] = [];
 
       for (let i = 0; i < rawCloses.length; i++) {
@@ -5032,24 +5567,53 @@ async function scanRealGlobalForexMarket(
           let o = typeof rawOpens[i] === 'number' && !isNaN(rawOpens[i]!) ? rawOpens[i]! : c;
           let h = typeof rawHighs[i] === 'number' && !isNaN(rawHighs[i]!) ? rawHighs[i]! : Math.max(o, c);
           let l = typeof rawLows[i] === 'number' && !isNaN(rawLows[i]!) ? rawLows[i]! : Math.min(o, c);
-          // Reconstruct true open from previous candle close when Yahoo returns close-only ticks (O=H=L=C)
-          // — critical for EUR/USD, GBP/USD, AUD/USD bars AND live forming :49-:53s bars on all pairs!
-          if (o === c && h === l && validCandles.length > 0) {
+          const isRawFlat = o === c && h === l;
+          const barTs = timestamps[i] || 0;
+
+          // Reconstruct true open & intrabar high/low on live forming Yahoo tick bars (where Yahoo emits O=H=L=C=spotPrice)
+          if (isRawFlat && validCandles.length > 0) {
             o = validCandles[validCandles.length - 1].close;
             h = Math.max(o, c);
             l = Math.min(o, c);
+            if (i >= rawCloses.length - 2 && barTs > 0 && Math.abs(nowEpoch - barTs) < 90) {
+              const minFloorTs = Math.floor(barTs / 60) * 60;
+              const prevTracked = liveIntrabarOhlcMap.get(pair);
+              const updated = prevTracked && prevTracked.minuteTs === minFloorTs
+                ? {
+                    minuteTs: minFloorTs,
+                    open: prevTracked.open,
+                    high: Math.max(prevTracked.high, c),
+                    low: Math.min(prevTracked.low, c),
+                    close: c
+                  }
+                : {
+                    minuteTs: minFloorTs,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c
+                  };
+              liveIntrabarOhlcMap.set(pair, updated);
+              o = updated.open;
+              h = updated.high;
+              l = updated.low;
+            }
           }
           validCandles.push({
-            timestamp: timestamps[i] || 0,
+            timestamp: barTs,
             open: o,
             high: h,
             low: l,
-            close: c
+            close: c,
+            rawFlat: isRawFlat
           });
         }
       }
 
       if (validCandles.length < 25) return;
+      const completedSample = validCandles.length > 21 ? validCandles.slice(-21, -1) : validCandles.slice(-20);
+      const realOhlcRecentCount = completedSample.filter(b => !b.rawFlat).length;
+      const hasRealOhlc = realOhlcRecentCount >= 12;
 
       const lastCandle = validCandles[validCandles.length - 1];
       const prevCandle = validCandles[validCandles.length - 2] || lastCandle;
@@ -5196,7 +5760,7 @@ async function scanRealGlobalForexMarket(
         }
       }
 
-      const requireMpb = false; // يقبل إشارة MPB الأساسية أو توافق 3 مؤشرات مع زناد ارتداد S/R مؤكد فقط
+      const requireMpb = true; // اعتماد استراتيجية WITH_MPB فقط (إيقاف WITHOUT_MPB مؤقتاً)
       const isBullishReversal = isBullishPinBar || isBullishEngulfing || isBullishRebound || fractal.lastFractalType === 'BULLISH_LOW';
       const isBearishReversal = isBearishPinBar || isBearishEngulfing || isBearishRejection || fractal.lastFractalType === 'BEARISH_HIGH';
       const fourConfluence = evaluateFourIndicatorConfluence(validCandles, isJpy, requireMpb, {
@@ -5217,39 +5781,54 @@ async function scanRealGlobalForexMarket(
 
       // Apply the same hardened institutional filters to classic mode signals too
       if (signalReady === 'CALL') {
-        const isExtremeSupportBounce = srAnalysis.isTestingSupport && (rsi <= 38 || isBullishReversal) && lastCandle.close > lastCandle.open;
+        const isExtremeSupportBounce = srAnalysis.isTestingSupport && rsi <= 35 && (rsi <= 30 || isBullishReversal) && lastCandle.close > lastCandle.open;
         if (lastBodyAbs < minCandleBodyCls || lastCandle.close <= lastCandle.open) {
           signalReady = null;
           reason = `حماية من التعادل: شمعة الدخول غير مؤكدة الصعود`;
+        } else if (srAnalysis.isTestingResistance) {
+          signalReady = null;
+          reason = `حماية S/R: محظور الشراء في مواجهة مقاومة مؤكدة`;
+        } else if (rsi > 65) {
+          signalReady = null;
+          reason = `حماية تشبّع RSI: الشراء محظور فوق 65 (${rsi.toFixed(1)})`;
         } else if (adx14 < 19 || (plusDi14 <= minusDi14 && !(isExtremeSupportBounce && adx14 <= 32))) {
           signalReady = null;
           reason = `فلتر ADX حجب الإشارة: السوق عرضي أو السيولة البيعية مسيطرة (${adx14})`;
         } else if (!isExtremeSupportBounce && (currentPrice <= ema50M1 || htfM5Trend === 'BEARISH')) {
           signalReady = null;
           reason = `فلتر الاتجاه العام (EMA 50 + M5): مخالف للترند الصاعد`;
-        } else if (upperWickRatio >= 0.55 || bollingerPercentB >= 1.02) {
+        } else if (upperWickRatio >= 0.38 || bollingerPercentB >= 0.93) {
           signalReady = null;
           reason = `فلتر التشبع والرفض السعري: ذيل علوي أو تشبع عند البولنجر العلوي`;
         }
       } else if (signalReady === 'PUT') {
-        const isExtremeResistanceBounce = srAnalysis.isTestingResistance && (rsi >= 62 || isBearishReversal) && lastCandle.close < lastCandle.open;
+        const isExtremeResistanceBounce = srAnalysis.isTestingResistance && rsi >= 65 && (rsi >= 70 || isBearishReversal) && lastCandle.close < lastCandle.open;
         if (lastBodyAbs < minCandleBodyCls || lastCandle.close >= lastCandle.open) {
           signalReady = null;
           reason = `حماية من التعادل: شمعة الدخول غير مؤكدة الهبوط`;
+        } else if (srAnalysis.isTestingSupport) {
+          signalReady = null;
+          reason = `حماية S/R: محظور البيع في مواجهة دعم مؤكد`;
+        } else if (rsi < 35) {
+          signalReady = null;
+          reason = `حماية تشبّع RSI: البيع محظور تحت 35 (${rsi.toFixed(1)})`;
         } else if (adx14 < 19 || (minusDi14 <= plusDi14 && !(isExtremeResistanceBounce && adx14 <= 32))) {
           signalReady = null;
           reason = `فلتر ADX حجب الإشارة: السوق عرضي أو السيولة الشرائية مسيطرة (${adx14})`;
         } else if (!isExtremeResistanceBounce && (currentPrice >= ema50M1 || htfM5Trend === 'BULLISH')) {
           signalReady = null;
           reason = `فلتر الاتجاه العام (EMA 50 + M5): مخالف للترند الهابط`;
-        } else if (lowerWickRatio >= 0.55 || bollingerPercentB <= -0.02) {
+        } else if (lowerWickRatio >= 0.38 || bollingerPercentB <= 0.07) {
           signalReady = null;
           reason = `فلتر التشبع والرفض السعري: ذيل سفلي أو تشبع عند البولنجر السفلي`;
         }
       }
 
-      // Promote latest unified fourIndicatorConfluence signal when triggered
-      if (fourConfluence.isSignalTriggered && fourConfluence.candidateDirection) {
+      // Promote latest unified WITH_MPB fourIndicatorConfluence signal strictly (real-OHLC candles only)
+      if (!hasRealOhlc) {
+        signalReady = null;
+        reason = 'حماية جودة البيانات: شموع هذا الزوج تصل مسطحة بدون ذيول حقيقية (مستبعد لحماية نسبة الفوز)';
+      } else if (fourConfluence.isSignalTriggered && fourConfluence.candidateDirection) {
         signalReady = fourConfluence.candidateDirection;
         trend = fourConfluence.candidateDirection === 'CALL' ? 'BULLISH' : 'BEARISH';
         const adxBonus = adx14 >= 22 ? 4 : 0;
@@ -5260,7 +5839,7 @@ async function scanRealGlobalForexMarket(
             : 0;
         qualityScore = Math.min(100, Math.max(qualityScore, 75 + fourConfluence.supportingCount * 5 + adxBonus + m5AlignedBonus));
         reason = fourConfluence.summary;
-      } else if (fourConfluence.institutionalFilterBlocked) {
+      } else {
         signalReady = null;
         reason = fourConfluence.institutionalFilterReason || fourConfluence.summary;
       }
@@ -5333,6 +5912,7 @@ async function scanRealGlobalForexMarket(
         ema50M1,
         adx14,
         bollingerPercentB,
+        hasRealOhlc,
         wickRatio: signalReady === 'CALL' ? lowerWickRatio : upperWickRatio,
         isNewsSpike,
         updatedAt: new Date().toISOString()
@@ -5687,8 +6267,7 @@ async function sendTelegramBotMainMenu(
 ) {
   const cfg = telegramBotConfigStore;
   const isAr = user.language !== 'en';
-  const cleanAdmin = (cfg.adminTelegramUsername || '@thrayanabil').replace(/^@/, '');
-  const contactUrl = `https://t.me/${cleanAdmin}`;
+  const contactUrl = normalizeTelegramSupportUrl(cfg.adminTelegramUsername, DEFAULT_TELEGRAM_SUPPORT_URL);
   const webUrl = cfg.officialWebsiteUrl || 'https://fx.zadtoo.com';
   const refUrl = cfg.quotexReferralUrl || 'https://broker-qx.pro/sign-up/?lid=893976';
   const channelUrl = cfg.freeChannelLink || 'https://t.me/ZadNBFX';
@@ -5786,8 +6365,7 @@ const processedTelegramCallbackKeys = new Set<string>();
 async function processInteractiveTelegramBotUpdate(update: any, token: string) {
   if (!telegramBotConfigStore.isEnabled) return;
   const cfg = telegramBotConfigStore;
-  const cleanAdmin = (cfg.adminTelegramUsername || '@thrayanabil').replace(/^@/, '');
-  const contactUrl = `https://t.me/${cleanAdmin}`;
+  const contactUrl = normalizeTelegramSupportUrl(cfg.adminTelegramUsername, DEFAULT_TELEGRAM_SUPPORT_URL);
   const webUrl = cfg.officialWebsiteUrl || 'https://fx.zadtoo.com';
 
   // 1. Handle Callback Queries (Inline Button Clicks)
@@ -8020,7 +8598,14 @@ async function dispatchVipMomentumPauseSignal(
   let telegramError: string | undefined;
 
   const parallelDeliveries: Promise<any>[] = [
-    publishRobotLiveFeedDoc().catch(() => {})
+    publishRobotLiveFeedDoc().catch(() => {}),
+    dispatchWebPushViaRelay({
+      type: 'new_signal',
+      eventId: newSignal.id,
+      title: `🚨 إشارة ${candidate.pair} — ${direction === 'CALL' ? 'صعود 🟢' : 'هبوط 🔴'}`,
+      body: `الدخول الدقيقة :${entryMinute} | فريم 1 دقيقة (M1) | نسبة التوافق ${successPercent}%`,
+      url: '/'
+    }).catch(() => {})
   ];
 
   // Morning (10:30 AM - 01:00 PM): Send ONLY to Public/Free Channel (NEVER VIP!)
@@ -8120,6 +8705,13 @@ async function dispatchVipMomentumPauseSignal(
     target.resultSent = true;
     publishRobotLiveFeedDoc().catch(() => {});
     await updateTelegramSignalResult(freeToken, freeChat, target, finalStatus);
+    dispatchWebPushViaRelay({
+      type: 'signal_result',
+      eventId: `${target.id}_res`,
+      title: `${finalStatus === 'WIN' ? '✅ ربح' : finalStatus === 'LOSS' ? '❌ خسارة' : '⚖️ تعادل'} — ${target.asset}`,
+      body: `نتيجة صفقة :${target.entryMinute} (${target.direction === 'CALL' ? 'صعود' : 'هبوط'})`,
+      url: '/'
+    }).catch(() => {});
     target.formattedMessage = appendResultToSignalMessage(target.formattedMessage, finalStatus);
     await saveState();
 
@@ -8221,23 +8813,30 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       }
       const liveStatus = getEveningLiveSessionStatus();
       if (liveStatus.isSessionFinished) return;
+      let eveningStatusDirty = false;
       if (liveBroadcastSession.status === 'PRE_SCANNING' || liveBroadcastSession.status === 'IDLE') {
         liveBroadcastSession.status = 'ACTIVE_BROADCAST';
+        liveBroadcastSession.activeDate = todayEgypt;
+        eveningStatusDirty = true;
       }
       if (liveStatus.totalLive > (liveBroadcastSession.totalTrades || 0)) {
         liveBroadcastSession.wins = liveStatus.liveWins;
         liveBroadcastSession.losses = liveStatus.liveLosses;
         liveBroadcastSession.totalTrades = liveStatus.totalLive;
         liveBroadcastSession.winRate = liveStatus.winRate;
+        eveningStatusDirty = true;
+      }
+      if (eveningStatusDirty) {
+        saveState().catch(() => {});
       }
     }
 
     const now = new Date();
     const sec = now.getSeconds();
 
-    // Pre-warm Yahoo HTTP connections and market cache at :39-:43 so dispatch at :45-:52 executes cleanly well before :00.00
-    if (sec >= 39 && sec <= 43) {
-      if (Date.now() - lastPreWarmScanAtMs > 18_000) {
+    // Pre-warm Yahoo HTTP connections and track intrabar High/Low at :15-:18 and :40-:43
+    if ((sec >= 15 && sec <= 18) || (sec >= 40 && sec <= 43)) {
+      if (Date.now() - lastPreWarmScanAtMs > 16_000) {
         lastPreWarmScanAtMs = Date.now();
         if (!isCloudStateLoaded) {
           await loadStateFromCloudAndDisk();
@@ -8247,22 +8846,22 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       return;
     }
 
-    // Synchronized Pre-Open Window (:45 to :54 seconds):
-    // Gives Yahoo scan enough room to finish by :47-:55 so Telegram, Firestore, AND Floating Robot receive the signal before :00.00!
-    if (sec < 45 || sec > 54) return;
+    // Synchronized Pre-Open Window (:47 to :56 seconds):
+    // Waits until 47-56s of M1 candle formation while giving 4-13s head start before :00.00!
+    if (sec < 47 || sec > 56) return;
 
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
     const secAfterLoad = new Date().getSeconds();
-    if (secAfterLoad < 45 || secAfterLoad > 55) return;
+    if (secAfterLoad < 47 || secAfterLoad > 56) return;
 
     // Prevent duplicate firing in the exact same minute
     const currentMinuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}:${now.getUTCMinutes()}`;
     if (lastVipDispatchedMinute === currentMinuteKey) return;
 
-    // 0. Strict Mutex Guard: Never allow consecutive signals within 240s (4 mins)
-    if (lastVipSignalDispatchedAtMs > 0 && Date.now() - lastVipSignalDispatchedAtMs < 240_000) {
+    // 0. Strict Mutex Guard: Never allow consecutive signals within 170s (~3 mins)
+    if (lastVipSignalDispatchedAtMs > 0 && Date.now() - lastVipSignalDispatchedAtMs < 170_000) {
       return;
     }
 
@@ -8274,7 +8873,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     }
 
     // 2. Strict Post-Trade Cooldown Guard:
-    // Wait at least 3.5 full minutes (210 seconds) AFTER trade close to focus on 6-10 selective high-quality trades per session.
+    // Wait strictly 120 seconds (2 minutes) AFTER trade candle closes to capture back-to-back quality setups across different pairs.
     const latestVip = signalsStore.find(
       s => s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || Boolean(s.vipTelegramMessageId)
     );
@@ -8284,7 +8883,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
         ? (latestVip.targetEntryTimestamp + 60) * 1000
         : (latestVip.createdAt ? new Date(latestVip.createdAt).getTime() + 60 * 1000 : 0);
 
-      if (Date.now() < tradeCloseTimeMs + 210 * 1000) {
+      if (Date.now() < tradeCloseTimeMs + 120 * 1000) {
         return;
       }
     }
@@ -8295,13 +8894,18 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     );
     if (hasPendingTrade) return;
 
-    // Scan all 6 major pairs in one unified batch
+    // Scan all approved pairs in one unified batch
     const { snapshots } = await scanRealGlobalForexMarket(false);
     if (!snapshots || snapshots.length === 0) return;
 
-    const SIX_MAJOR_PAIRS = ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY'];
-    const allowed = Array.from(new Set([...(autoPilot.allowedPairs || []), ...SIX_MAJOR_PAIRS]))
-      .filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'));
+    const SIX_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+    const allowed = Array.from(
+      new Set(
+        Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
+          ? autoPilot.allowedPairs
+          : SIX_MAJOR_PAIRS
+      )
+    ).filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'));
 
     const allowedSnapshots = snapshots.filter(s =>
       s.pair !== 'USD/JPY' && !s.pair.includes('USDJPY') &&
@@ -8309,14 +8913,14 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     );
 
     const nowMsForPairCooldown = Date.now();
-    // Filter snapshots that strictly meet high-quality confluence & institutional rules (plus 10-min per-pair cooldown)
+    // Filter snapshots that strictly meet WITH_MPB continuation + real-OHLC + institutional rules (+ 10-min per-pair cooldown)
     const qualifyingSnapshots = allowedSnapshots.filter(s => {
-      if (s.isNewsSpike) return false;
+      if (s.isNewsSpike || s.hasRealOhlc === false) return false;
       const conf = s.fourIndicatorConfluence;
       if (!conf || conf.institutionalFilterBlocked || !conf.isSignalTriggered || !conf.candidateDirection) return false;
       const hasMpb = Boolean(conf.momentumPauseMatched && s.momentumPauseBreakout?.isDetected);
-      const minAdx = hasMpb ? 19 : 22;
-      if (s.adx14 !== undefined && s.adx14 < minAdx) return false;
+      if (!hasMpb || !s.momentumPauseBreakout?.isContinuation) return false;
+      if (s.adx14 !== undefined && s.adx14 < 16) return false;
 
       // Per-pair 10-minute cooldown to avoid repeated revenge/chop re-entries on the same pair
       const recentlyTradedSamePair = signalsStore.slice(0, 6).some(prev => {
@@ -8327,9 +8931,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       if (recentlyTradedSamePair) return false;
 
       const count = conf.supportingCount || 0;
-      if (count >= 4) return true;
-      const hasTrigger = Boolean(conf.momentumPauseMatched) || Boolean(s.supportResistance?.isConfirmed);
-      return count === 3 && conf.atrMatched && hasTrigger;
+      return count >= 3 && (count >= 4 || conf.atrMatched);
     });
 
     // Real Technical Scanning: If no genuine high-quality confluence exists, DO NOT send weak or forced signals!
@@ -8352,12 +8954,13 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       const hasMpb = Boolean(c?.momentumPauseMatched && s.momentumPauseBreakout?.isDetected);
       const srBonus = s.supportResistance?.isConfirmed ? 150 : 0;
       const adxBonus = (s.adx14 ?? 0) >= 22 ? 250 : 0;
+      const realOhlcBonus = s.hasRealOhlc !== false ? 300 : 0;
       const dir = c?.candidateDirection;
       const emaM5Aligned =
         (dir === 'CALL' && s.htfM5Trend === 'BULLISH' && s.price > (s.ema50M1 || 0)) ||
         (dir === 'PUT' && s.htfM5Trend === 'BEARISH' && s.price < (s.ema50M1 || Number.MAX_VALUE));
       const m5Bonus = emaM5Aligned ? 200 : 0;
-      return (count >= 4 ? 1000 : 0) + (hasMpb ? 350 : 0) + srBonus + adxBonus + m5Bonus + (s.qualityScore || 0);
+      return (count >= 4 ? 1000 : 0) + (hasMpb ? 350 : 0) + realOhlcBonus + srBonus + adxBonus + m5Bonus + (s.qualityScore || 0);
     };
 
     // Sort strictly by quality tier descending
@@ -8521,7 +9124,7 @@ async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean>
   if (await isSecondaryContainerYieldingToPrimary()) {
     return false;
   }
-  const hb = await readPublicRobotFeedHeartbeat(true);
+  const hb = await readPublicRobotFeedHeartbeat(false);
   if (hb.dailyNoticeLocks && hb.dailyNoticeLocks[noticeKey]) {
     locks.dailyNotices[noticeKey] = hb.dailyNoticeLocks[noticeKey];
     writeLocalLocksStore(locks);
@@ -8529,10 +9132,21 @@ async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean>
   }
 
   const nowIso = new Date().toISOString();
+  const isActivePrimaryThisSession = Boolean(
+    lastVipSignalDispatchedAtMs > 0 ||
+    lastVipDispatchedMinute ||
+    signalsStore.some(s => s.createdAt && Date.now() - new Date(s.createdAt).getTime() < 2 * 3600 * 1000)
+  );
   const idToken = await getServerAdminFirebaseIdToken();
   if (idToken) {
     const cloudDoc = await readCloudLocksDoc(idToken);
-    if (cloudDoc) {
+    if (!cloudDoc) {
+      // Cloud lock document could not be verified (e.g. 429 quota or transient outage):
+      // NEVER allow a stale/idle container to assume lock ownership and send duplicate reports!
+      if (!isActivePrimaryThisSession) {
+        return false;
+      }
+    } else {
       if (cloudDoc.data.dailyNotices[noticeKey]) {
         locks.dailyNotices[noticeKey] = cloudDoc.data.dailyNotices[noticeKey];
         writeLocalLocksStore(locks);
@@ -8543,7 +9157,12 @@ async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean>
       if (casRes === 'CONFLICT') {
         return false;
       }
+      if (casRes === 'ERROR' && !isActivePrimaryThisSession) {
+        return false;
+      }
     }
+  } else if (!isActivePrimaryThisSession) {
+    return false;
   }
 
   locks.dailyNotices[noticeKey] = `${nowIso}|${SERVER_INSTANCE_ID}`;
@@ -8664,10 +9283,16 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
       return;
     }
 
-    // Persist sent flags before async Telegram call so concurrent disk reloads cannot wipe them
+    // Persist sent flags and authoritative session totals before async Telegram call so concurrent disk reloads cannot wipe them
     const prevClosingDate = liveBroadcastSession.closingReportSentDate;
     const prevVipClosingDate = autoPilot.vipClosingReportSentDate;
     const prevStatus = liveBroadcastSession.status;
+    const totalDecisive = wins + losses;
+    const winRate = totalDecisive > 0 ? Math.round((wins / totalDecisive) * 100) : (liveBroadcastSession.winRate || 0);
+    liveBroadcastSession.wins = wins;
+    liveBroadcastSession.losses = losses;
+    liveBroadcastSession.totalTrades = wins + losses + draws;
+    liveBroadcastSession.winRate = winRate;
     liveBroadcastSession.closingReportSentDate = todayEgypt;
     autoPilot.vipClosingReportSentDate = todayEgypt;
     liveBroadcastSession.status = isTargetReachedReason ? 'STOPPED_TARGET_REACHED' : 'STOPPED_SESSION_COMPLETED';
@@ -8676,8 +9301,6 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
     const vipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
     const vipChat = (autoPilot.vipChatId || DEFAULT_VIP_CHAT_ID).trim();
 
-    const totalDecisive = wins + losses;
-    const winRate = totalDecisive > 0 ? Math.round((wins / totalDecisive) * 100) : (liveBroadcastSession.winRate || 0);
     const isWin = totalDecisive > 0 && (winRate >= 60 || wins > losses);
     const livePairHighlights = buildSessionPairHighlightsText(todayCompletedLiveSignals);
 
@@ -8986,22 +9609,15 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
   const todayEgypt = getCurrentEgyptDateString(new Date());
   const cairoMins = getCairoMinutesOfDay();
 
-  // Only auto-send evening welcome strictly within the first 5 minutes (04:30 PM - 04:35 PM Cairo) so mid-session restarts never re-send
-  if (cairoMins < EVENING_START_MIN || cairoMins >= EVENING_START_MIN + 5) {
+  // Allow catch-up greeting anywhere inside active evening window (before 06:45 PM) if container woke up after 04:35 PM;
+  // Firestore atomic lock + initialNoticeSentDate strictly prevent duplicate sending on restarts.
+  if (cairoMins < EVENING_START_MIN || cairoMins >= EVENING_END_MIN - 15) {
     return false;
   }
 
   isCheckingEveningGreeting = true;
   try {
     await loadStateFromCloudAndDisk(true);
-
-    // Never send welcome if evening session already closed, finished, or already traded today
-    const eveningLiveSignalsToday = signalsStore.some(s => {
-      if (!s.createdAt) return false;
-      const d = new Date(s.createdAt);
-      if (isNaN(d.getTime()) || getCurrentEgyptDateString(d) !== todayEgypt) return false;
-      return Boolean(s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي')) || (s.vipTelegramMessageId && isCairoInEveningSession(d)));
-    });
 
     if (
       liveBroadcastSession.closingReportSentDate === todayEgypt ||
@@ -9010,11 +9626,7 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       liveBroadcastSession.status === 'STOPPED_BAD_MARKET' ||
       liveBroadcastSession.status === 'STOPPED_SESSION_COMPLETED' ||
       getEveningLiveSessionStatus().isSessionFinished ||
-      liveBroadcastSession.initialNoticeSentDate === todayEgypt ||
-      (liveBroadcastSession.totalTrades || 0) > 0 ||
-      (liveBroadcastSession.wins || 0) > 0 ||
-      (liveBroadcastSession.losses || 0) > 0 ||
-      eveningLiveSignalsToday
+      liveBroadcastSession.initialNoticeSentDate === todayEgypt
     ) {
       return false;
     }
@@ -9022,15 +9634,34 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
     const lockKey = `evening_intro_confirmed_${todayEgypt}`;
     const noticeMap = await readTelegramDailyNoticeMap();
     if (noticeMap[lockKey]) {
+      let dirty = false;
+      if (liveBroadcastSession.activeDate !== todayEgypt) {
+        liveBroadcastSession.activeDate = todayEgypt;
+        dirty = true;
+      }
       if (liveBroadcastSession.initialNoticeSentDate !== todayEgypt) {
         liveBroadcastSession.initialNoticeSentDate = todayEgypt;
+        dirty = true;
+      }
+      const targetStatus = cairoMins < EVENING_ACTIVE_MIN ? 'PRE_SCANNING' : 'ACTIVE_BROADCAST';
+      if (liveBroadcastSession.status === 'IDLE' || (cairoMins >= EVENING_ACTIVE_MIN && liveBroadcastSession.status === 'PRE_SCANNING')) {
+        liveBroadcastSession.status = targetStatus;
+        dirty = true;
+      }
+      if (dirty) {
+        await saveState();
       }
       return false;
     }
 
     const claimed = await claimTelegramDailyNoticeLock(lockKey);
     if (!claimed) {
+      liveBroadcastSession.activeDate = todayEgypt;
       liveBroadcastSession.initialNoticeSentDate = todayEgypt;
+      if (liveBroadcastSession.status === 'IDLE') {
+        liveBroadcastSession.status = cairoMins < EVENING_ACTIVE_MIN ? 'PRE_SCANNING' : 'ACTIVE_BROADCAST';
+      }
+      await saveState();
       return false;
     }
 
@@ -9064,7 +9695,10 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
           'القناة الخاصة VIP وروبوت التداول يعملان من 04:30 م - 07:00 م بتوقيت مصر مع الاكتفاء بنسبة 60%+ ⚡'
         ].join('\n');
 
-    const cleanAdminUser = (telegramBotConfigStore.adminTelegramUsername || '@thrayanabil').replace(/^@/, '');
+    const directContactUrl = normalizeTelegramSupportUrl(
+      telegramBotConfigStore.adminTelegramUsername || contactLinksStore.telegramSupportUrl,
+      DEFAULT_TELEGRAM_SUPPORT_URL
+    );
     const freeEveningPromoMsg = [
       '🌙 تحية المساء لجميع أعضاء القناة العامة ZAD FX 🌹✨',
       '━━━━━━━━━━━━━━━━━━━',
@@ -9074,7 +9708,7 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       '━━━━━━━━━━━━━━━━━━━',
       '👑 للانضمام إلى القناة الخاصة VIP والحصول على مفتاح تشغيل الروبوت والاستفادة من الصفقات المسائية الآن:',
       `🌐 الموقع الرسمي: ${telegramBotConfigStore.officialWebsiteUrl || 'https://fx.zadtoo.com'}`,
-      `💬 التواصل المباشر مع الإدارة: https://t.me/${cleanAdminUser}`
+      `💬 التواصل المباشر مع الإدارة: ${directContactUrl}`
     ].join('\n');
 
     const vipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
@@ -9223,10 +9857,15 @@ async function checkLiveBroadcastEveningSession(): Promise<void> {
     return;
   }
 
+  const prevSessionStatus = liveBroadcastSession.status;
+
   // Before 16:30 (04:30 PM)
   if (cairoMins < EVENING_START_MIN) {
     liveBroadcastSession.status = 'IDLE';
     liveBroadcastSession.statusNote = 'الجلسة الخاصة VIP مبرمجة لتبدأ الساعة 04:30 عصراً بتوقيت القاهرة (04:30 م - 07:00 م)';
+    if (prevSessionStatus !== liveBroadcastSession.status) {
+      await saveState();
+    }
     return;
   }
 
@@ -9265,6 +9904,9 @@ async function checkLiveBroadcastEveningSession(): Promise<void> {
         liveBroadcastSession.lastScanCandidate = `${selectedCandidate.pair} (${selectedCandidate.reason})`;
       }
     } catch (_e) {}
+    if (prevSessionStatus !== liveBroadcastSession.status) {
+      await saveState();
+    }
     return;
   }
 
@@ -9274,6 +9916,9 @@ async function checkLiveBroadcastEveningSession(): Promise<void> {
     ? Math.floor((Date.now() - liveBroadcastSession.firstSignalTimestamp) / 60000)
     : 0;
   liveBroadcastSession.statusNote = `🟢 جلسة القناة الخاصة VIP نشطة حالياً (مضى ${minsRunning} دقيقة — الاكتفاء بـ 60%+ أو الساعة 07:00 م)`;
+  if (prevSessionStatus !== liveBroadcastSession.status) {
+    await saveState();
+  }
 }
 
 // Mutex lock to prevent concurrent overlapping executions of checkFocusedGlobalMarketAutoPilot
@@ -9575,7 +10220,7 @@ async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
   if (autoPilot.freeBotEnabled === false || autoPilot.freeScheduleEnabled === false) return false;
 
   const cairoMins = getCairoMinutesOfDay();
-  if (cairoMins < MORNING_START_MIN || cairoMins >= MORNING_START_MIN + 5) {
+  if (cairoMins < MORNING_START_MIN || cairoMins >= MORNING_END_MIN - 20) {
     return false;
   }
 
@@ -9638,11 +10283,11 @@ async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
       `☀️ صباح الخير، يوم جميل بإذن الله 🌹✨`,
       `━━━━━━━━━━━━━━━━━━━━`,
       `🚀 نستعد الآن لانطلاق الجلسة الصباحية للقناة العامة (10:30 ص - 01:00 ظهراً بتوقيت مصر).`,
-      `🔍 يتم الآن مسح السوق وفحص السيولة في الأزواج الستة المعتمدة:`,
-      `📊 EUR/USD • EUR/JPY • GBP/USD • AUD/USD • USD/CAD • GBP/JPY`,
+      `🔍 يتم الآن مسح السوق وفحص السيولة في الأزواج السبعة المعتمدة:`,
+      `📊 EUR/JPY • GBP/JPY • USD/CAD • USD/CHF • EUR/GBP • AUD/JPY • NZD/JPY`,
       `⏳ فترة الاستعداد: 5 إلى 8 دقائق قبل صدور أول إشارة بإذن الله لضمان أعلى دقة.`,
       `━━━━━━━━━━━━━━━━━━━━`,
-      `💡 جهزوا الأزواج الستة مفتوحة على منصة كيوتكس والتزموا بإدارة رأس المال.`
+      `💡 جهزوا الأزواج السبعة مفتوحة على منصة كيوتكس والتزموا بإدارة رأس المال.`
     ].join('\n');
 
     let anySentOk = false;
@@ -10023,6 +10668,13 @@ async function checkFocusedGlobalMarketAutoPilot() {
             sig,
             finalOutcome
           );
+          dispatchWebPushViaRelay({
+            type: 'signal_result',
+            eventId: `${sig.id}_res`,
+            title: `${finalOutcome === 'WIN' || finalOutcome === 'WIN_GALE1' ? '✅ ربح' : '❌ خسارة'} — ${sig.asset}`,
+            body: `نتيجة صفقة :${sig.entryMinute || '--'} (${sig.direction === 'CALL' ? 'صعود' : 'هبوط'})`,
+            url: '/'
+          }).catch(() => {});
           sig.formattedMessage = appendResultToSignalMessage(sig.formattedMessage, finalOutcome);
           await saveState();
           if (sig.isLiveBroadcast || (sig.payout && sig.payout.includes('بث حي'))) {
@@ -10265,6 +10917,7 @@ async function startServer() {
     const isRobotStatelessPath =
       req.path === '/api/quotex-robot/feed' ||
       req.path === '/api/quotex-robot/report-trade' ||
+      req.path === '/api/ten-seconds-robot/verify' ||
       req.path.endsWith('.user.js');
 
     if (origin && isTrustedAppOrigin(origin)) {
@@ -10300,16 +10953,161 @@ async function startServer() {
     });
   });
 
-  app.get('/api/cron-tick', async (_req, res) => {
+  app.get('/api/cron-tick', async (req, res) => {
+    lastKeepAlivePingAt = new Date().toISOString();
+    lastKeepAliveSource = String(req.headers['user-agent'] || 'external-cron').slice(0, 80);
     await loadStateFromCloudAndDisk();
     await checkFocusedGlobalMarketAutoPilot();
+    const cairoMins = getCairoMinutesOfDay();
     res.json({
       ok: true,
       autopilotEnabled: autoPilot.enabled,
+      marketOpen: isGlobalForexMarketOpen(),
+      cairoHour: getCurrentEgyptHour(),
+      isMorningSession: cairoMins >= MORNING_START_MIN && cairoMins < MORNING_END_MIN,
+      isEveningSession: cairoMins >= EVENING_START_MIN && cairoMins < EVENING_END_MIN,
+      vipStatus: liveBroadcastSession.status,
       totalAutoSent: autoPilot.totalAutoSent,
       nextRunAt: autoPilot.nextRunAt,
+      pushRelayEnabled: pushRelayConfigStore.enabled,
+      pushSubscribersCount: pushSubscriptionsStore.length,
+      lastKeepAlivePingAt,
       timestamp: new Date().toISOString()
     });
+  });
+
+  // Public Web Push Relay status & browser device subscription endpoints
+  app.get('/api/push-relay/status', async (_req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const relayHealth = pushRelayConfigStore.enabled && pushRelayConfigStore.relayUrl
+      ? await fetchPushRelayHealth(false)
+      : { ok: false, publicKey: '', requiresSecret: false, message: '' };
+    res.json({
+      ok: true,
+      enabled: Boolean(pushRelayConfigStore.enabled),
+      relayReady: Boolean(relayHealth.ok && relayHealth.publicKey),
+      publicKey: relayHealth.ok ? relayHealth.publicKey : '',
+      subscribersCount: pushSubscriptionsStore.length,
+      lastDispatchedAt: pushRelayConfigStore.lastDispatchedAt || '',
+      lastError: pushRelayConfigStore.lastError || ''
+    });
+  });
+
+  app.post('/api/push-relay/subscribe', async (req, res) => {
+    const sub = req.body?.subscription;
+    const endpoint = typeof sub?.endpoint === 'string' ? sub.endpoint.trim() : '';
+    const p256dh = typeof sub?.keys?.p256dh === 'string' ? sub.keys.p256dh.trim() : '';
+    const auth = typeof sub?.keys?.auth === 'string' ? sub.keys.auth.trim() : '';
+
+    if (!endpoint.startsWith('https://') || !p256dh || !auth) {
+      return res.status(400).json({ ok: false, error: 'بيانات اشتراك المتصفح غير مكتملة' });
+    }
+
+    const record: WebPushSubscriptionRecord = {
+      endpoint,
+      ...(sub.expirationTime !== undefined ? { expirationTime: sub.expirationTime } : {}),
+      keys: { p256dh, auth },
+      vapidPublicKey: typeof req.body?.vapidPublicKey === 'string' ? req.body.vapidPublicKey.trim() : '',
+      label: typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 60) : 'Device',
+      updatedAt: new Date().toISOString()
+    };
+
+    const idx = pushSubscriptionsStore.findIndex(s => s.endpoint === endpoint);
+    if (idx >= 0) {
+      pushSubscriptionsStore[idx] = record;
+    } else {
+      pushSubscriptionsStore.unshift(record);
+      pushSubscriptionsStore = pushSubscriptionsStore.slice(0, 200);
+    }
+    await saveState();
+    res.json({ ok: true, subscribersCount: pushSubscriptionsStore.length });
+  });
+
+  app.post('/api/push-relay/unsubscribe', async (req, res) => {
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    if (!endpoint) {
+      return res.status(400).json({ ok: false, error: 'endpoint مطلوب' });
+    }
+    pushSubscriptionsStore = pushSubscriptionsStore.filter(s => s.endpoint !== endpoint);
+    await saveState();
+    res.json({ ok: true, subscribersCount: pushSubscriptionsStore.length });
+  });
+
+  // Admin Web Push Relay & GitHub Keep-Alive management endpoints
+  app.get('/api/admin/push-relay/config', requireAdminAuth, async (_req, res) => {
+    const relayHealth = pushRelayConfigStore.relayUrl
+      ? await fetchPushRelayHealth(true)
+      : { ok: false, publicKey: '', requiresSecret: false, message: 'لم يتم إدخال رابط Vercel Relay بعد' };
+    res.json({
+      ok: true,
+      config: {
+        enabled: pushRelayConfigStore.enabled,
+        relayUrl: pushRelayConfigStore.relayUrl,
+        hasRelaySecret: Boolean(pushRelayConfigStore.relaySecret),
+        lastDispatchedAt: pushRelayConfigStore.lastDispatchedAt || '',
+        lastError: pushRelayConfigStore.lastError || ''
+      },
+      relayHealth,
+      subscribersCount: pushSubscriptionsStore.length,
+      keepAlive: {
+        lastPingAt: lastKeepAlivePingAt || null,
+        lastSource: lastKeepAliveSource || null,
+        cronEndpoint: '/api/cron-tick'
+      }
+    });
+  });
+
+  app.post('/api/admin/push-relay/config', requireAdminAuth, async (req, res) => {
+    const rawUrl = typeof req.body?.relayUrl === 'string' ? req.body.relayUrl.trim() : '';
+    const cleanUrl = rawUrl ? sanitizeRelayHttpsUrl(rawUrl) : '';
+    if (rawUrl && !cleanUrl) {
+      return res.status(400).json({
+        ok: false,
+        error: 'يرجى إدخال رابط HTTPS صحيح لخدمة Vercel (مثل https://zad-push-relay.vercel.app/api/notify)'
+      });
+    }
+    pushRelayConfigStore.relayUrl = cleanUrl;
+    if (typeof req.body?.enabled === 'boolean') {
+      pushRelayConfigStore.enabled = req.body.enabled;
+    }
+    if (typeof req.body?.relaySecret === 'string') {
+      const nextSecret = req.body.relaySecret.trim();
+      if (nextSecret === '__CLEAR__') {
+        pushRelayConfigStore.relaySecret = '';
+      } else if (nextSecret.length > 0) {
+        pushRelayConfigStore.relaySecret = nextSecret;
+      }
+    }
+    cachedRelayHealthAtMs = 0;
+    const relayHealth = cleanUrl
+      ? await fetchPushRelayHealth(true)
+      : { ok: false, publicKey: '', requiresSecret: false, message: '' };
+    await saveState({ forceCloud: true });
+    res.json({
+      ok: true,
+      config: {
+        enabled: pushRelayConfigStore.enabled,
+        relayUrl: pushRelayConfigStore.relayUrl,
+        hasRelaySecret: Boolean(pushRelayConfigStore.relaySecret),
+        lastDispatchedAt: pushRelayConfigStore.lastDispatchedAt || '',
+        lastError: pushRelayConfigStore.lastError || ''
+      },
+      relayHealth,
+      subscribersCount: pushSubscriptionsStore.length
+    });
+  });
+
+  app.post('/api/admin/push-relay/test', requireAdminAuth, async (_req, res) => {
+    const result = await dispatchWebPushViaRelay({
+      type: 'system_test',
+      eventId: `test_${Date.now()}`,
+      title: '🔔 اختبار إشعارات ZAD FX بنجاح',
+      body: 'خدمة إيقاظ الهاتف وإشعارات الخلفية عبر GitHub + Vercel تعمل الآن!',
+      url: '/'
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   });
 
   // Direct Visitor Registration (Broker/Platform registration is completely optional)
@@ -11151,7 +11949,7 @@ async function startServer() {
     res.json({
       ok: true,
       script,
-      version: 'v6.2',
+      version: 'v6.3',
       serverOrigin,
       fallbackOrigins,
       embeddedApiKey: embeddedApiKey || 'غير مضمّن'
@@ -11383,16 +12181,16 @@ async function startServer() {
         winRate: winRateNoGale
       },
       activeSignal: activeSignalPayload,
-      targetPair: 'EUR/USD',
+      targetPair: autoPilot.primaryFixedPair || 'EUR/JPY',
       pairSelectionMode: 'multi_pair_scan',
-      allowedPairs: ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY'],
-      scannedPairs: ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY'],
+      allowedPairs: Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0 ? autoPilot.allowedPairs : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+      scannedPairs: Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0 ? autoPilot.allowedPairs : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
       recentSignals: signalsStore.slice(0, 6).map(s => ({
         id: s.id,
         asset: s.asset,
         direction: s.direction,
         entryTime: s.entryTime,
-        status: s.status === 'WIN' ? 'WIN' : s.status === 'PENDING' ? 'PENDING' : 'LOSS'
+        status: s.status === 'WIN' ? 'WIN' : s.status === 'PENDING' ? 'PENDING' : s.status === 'DRAW' ? 'DRAW' : 'LOSS'
       }))
     });
   });
@@ -11691,6 +12489,280 @@ async function startServer() {
     });
   });
 
+  // --- 10-Second OTC Sniper Robot License Management & Remote Kill-Switch ---
+  app.get('/api/ten-seconds-robot/licenses', requireAdminAuth, async (_req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    res.json({
+      ok: true,
+      store: tenSecondsLicenseStore
+    });
+  });
+
+  app.post('/api/ten-seconds-robot/licenses', requireAdminAuth, async (req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const incoming = req.body?.store ?? req.body;
+    if (!incoming || typeof incoming !== 'object') {
+      return res.status(400).json({ ok: false, error: 'بيانات التراخيص غير صالحة' });
+    }
+    const deletedKeys: string[] = Array.isArray(req.body?.deletedKeys)
+      ? req.body.deletedKeys.map((k: any) => cleanTenSecondsLicenseKey(String(k || ''))).filter(Boolean)
+      : [];
+
+    const nextStore = sanitizeTenSecondsLicenseStore({
+      ...incoming,
+      updatedAt: new Date().toISOString()
+    });
+    tenSecondsLicenseStore = nextStore;
+    firestoreTenSecHashCache.clear();
+    await saveState();
+    syncTenSecondsLicensesToFirestoreServer(nextStore).catch(() => {});
+
+    if (deletedKeys.length > 0) {
+      const idToken = await getServerAdminFirebaseIdToken().catch(() => '');
+      if (idToken) {
+        for (const dk of deletedKeys.slice(0, 20)) {
+          const dHash = crypto.createHash('sha256').update(`${TEN_SECONDS_KEY_HASH_PREFIX}${dk}`, 'utf8').digest('hex');
+          fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${dHash}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${idToken}` }
+          }).catch(() => {});
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      store: tenSecondsLicenseStore
+    });
+  });
+
+  app.options('/api/ten-seconds-robot/verify', (_req, res) => {
+    res.sendStatus(204);
+  });
+
+  app.post('/api/ten-seconds-robot/verify', async (req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey : '';
+    const deviceId = typeof req.body?.deviceId === 'string'
+      ? req.body.deviceId.replace(/[^A-Za-z0-9_.\-:]/g, '').slice(0, 120)
+      : '';
+    const cleanKey = cleanTenSecondsLicenseKey(rawKey);
+
+    if (!cleanKey || cleanKey.length < 4) {
+      return res.status(401).json({
+        ok: false,
+        authorized: false,
+        error: 'أدخل مفتاح التفعيل الصادر من المشرف لتشغيل روبوت 10 ثواني.'
+      });
+    }
+
+    // 1. Check Global Master Kill Switch (Express local state + Firestore gate fallback)
+    const gateDoc = await lookupTenSecondsLicenseHashInFirestore(TEN_SECONDS_MASTER_GATE_KEY);
+    const localGlobalDisabled = tenSecondsLicenseStore.globalEnabled === false;
+    const cloudGlobalDisabled = Boolean(gateDoc && (gateDoc.active === false || gateDoc.status === 'BANNED'));
+    if (localGlobalDisabled || cloudGlobalDisabled) {
+      return res.status(403).json({
+        ok: false,
+        authorized: false,
+        globalDisabled: true,
+        error: '⛔ تم إيقاف روبوت 10 ثواني مؤقتاً من لوحة التحكم الرئيسية للمشرف.'
+      });
+    }
+
+    // 2. Look up specific 10s license key in Express store first, then Firestore hashed collection
+    let item = tenSecondsLicenseStore.licenses.find(l => l.key === cleanKey) || null;
+    const cloudKeyDoc = await lookupTenSecondsLicenseHashInFirestore(`${TEN_SECONDS_KEY_HASH_PREFIX}${cleanKey}`);
+
+    let resolvedLabel = item?.label || String(cloudKeyDoc?.memberLabel || 'عضو 10 ثواني').trim();
+    let resolvedStatus: 'ACTIVE' | 'PENDING' | 'BANNED' = 'ACTIVE';
+    let resolvedActive = true;
+    let resolvedExpiry = '';
+
+    if (cloudKeyDoc) {
+      resolvedStatus = cloudKeyDoc.status === 'PENDING' || cloudKeyDoc.status === 'BANNED' ? cloudKeyDoc.status : 'ACTIVE';
+      resolvedActive = cloudKeyDoc.active !== false && resolvedStatus === 'ACTIVE';
+      resolvedExpiry = String(cloudKeyDoc.expiryDate || '').trim();
+    } else if (item) {
+      resolvedStatus = item.status;
+      resolvedActive = item.active && item.status === 'ACTIVE';
+      resolvedExpiry = item.expiryDate;
+    } else {
+      return res.status(403).json({
+        ok: false,
+        authorized: false,
+        error: '⛔ مفتاح التفعيل غير مسجل أو تم إلغاؤه من المشرف.'
+      });
+    }
+
+    // If either local store or cloud doc revoked/paused the key, reject immediately
+    if (item && (!item.active || item.status === 'BANNED')) {
+      resolvedActive = false;
+      resolvedStatus = item.status === 'PENDING' ? 'PENDING' : 'BANNED';
+    }
+
+    if (resolvedStatus === 'PENDING') {
+      return res.status(403).json({
+        ok: false,
+        authorized: false,
+        memberLabel: resolvedLabel,
+        error: '⏳ هذا المفتاح بانتظار التفعيل من قِبل المشرف.'
+      });
+    }
+    if (resolvedStatus === 'BANNED' || !resolvedActive) {
+      return res.status(403).json({
+        ok: false,
+        authorized: false,
+        memberLabel: resolvedLabel,
+        error: '⛔ تم إيقاف صلاحية هذا المفتاح من المشرف.'
+      });
+    }
+
+    const todayStr = getCurrentEgyptDateString(new Date());
+    if (!resolvedExpiry || !/^\d{4}-\d{2}-\d{2}$/.test(resolvedExpiry) || resolvedExpiry < todayStr) {
+      return res.status(403).json({
+        ok: false,
+        authorized: false,
+        memberLabel: resolvedLabel,
+        expiryDate: resolvedExpiry,
+        daysLeft: 0,
+        error: resolvedExpiry
+          ? `⛔ انتهت صلاحية هذا المفتاح بتاريخ (${resolvedExpiry}). يرجى مراجعة المشرف للتجديد.`
+          : '⛔ لم يتم تحديد مدة صلاحية لهذا المفتاح.'
+      });
+    }
+
+    // 3. Single-device anti-sharing lock (when enabled for the license key)
+    if (item && item.deviceLockEnabled && deviceId) {
+      if (item.boundDeviceId && item.boundDeviceId !== deviceId) {
+        return res.status(403).json({
+          ok: false,
+          authorized: false,
+          deviceLockedMismatch: true,
+          memberLabel: resolvedLabel,
+          error: '🔒 هذا المفتاح مربوط بجهاز آخر ولا يمكن تشغيله على أكثر من جهاز — تواصل مع المشرف لفك الربط.'
+        });
+      }
+      if (!item.boundDeviceId || !item.boundDeviceSeenAt) {
+        item.boundDeviceId = deviceId;
+        item.boundDeviceSeenAt = new Date().toISOString();
+        tenSecondsLicenseStore.updatedAt = new Date().toISOString();
+        saveState().catch(() => {});
+        syncTenSecondsLicensesToFirestoreServer(tenSecondsLicenseStore).catch(() => {});
+      }
+    }
+
+    const diffMs = new Date(`${resolvedExpiry}T23:59:59Z`).getTime() - Date.now();
+    const daysLeft = Math.max(0, Math.ceil(diffMs / 86400_000));
+    const kernelHmacSecret = process.env.SESSION_SECRET || ADMIN_SESSION_SECRET;
+    const permit = crypto
+      .createHmac('sha256', kernelHmacSecret)
+      .update(`${cleanKey}|${deviceId}|${resolvedExpiry}|${todayStr}`)
+      .digest('hex')
+      .slice(0, 32);
+    const execMask = crypto.randomInt(0x1200, 0x7EFF);
+
+    res.json({
+      ok: true,
+      authorized: true,
+      globalEnabled: true,
+      memberLabel: resolvedLabel,
+      expiryDate: resolvedExpiry,
+      daysLeft,
+      deviceLocked: Boolean(item?.deviceLockEnabled),
+      serverTimeIso: new Date().toISOString(),
+      execMatrix: {
+        permit,
+        vrGain: 1,
+        bbScale: 1,
+        rsiScale: 1,
+        execMask,
+        gateCheck: (execMask ^ 0x5A3C) >>> 0
+      }
+    });
+  });
+
+  app.post('/api/ten-seconds-robot/build-protected-script', requireAdminAuth, (req, res) => {
+    try {
+      const rawCfg = (req.body?.config && typeof req.body.config === 'object') ? req.body.config : {};
+      const shouldObfuscate = req.body?.obfuscate !== false;
+
+      const safeOpts: TenSecondsConfigOptions = {
+        botName: typeof rawCfg.botName === 'string' ? rawCfg.botName.slice(0, 60) : '10 seconds',
+        tradeMode: rawCfg.tradeMode === 'MANUAL' ? 'MANUAL' : 'AUTO',
+        entryTiming: ['INSTANT', 'ON_30S_MARK', 'ON_MINUTE_00', 'ON_10S_MARK'].includes(String(rawCfg.entryTiming))
+          ? rawCfg.entryTiming
+          : 'INSTANT',
+        timeframeSec: Number(rawCfg.timeframeSec) || 10,
+        strategyStyle: ['BALANCED', 'MOMENTUM', 'REVERSAL'].includes(String(rawCfg.strategyStyle))
+          ? rawCfg.strategyStyle
+          : 'BALANCED',
+        sensitivity: ['FAST', 'NORMAL', 'STRICT'].includes(String(rawCfg.sensitivity))
+          ? rawCfg.sensitivity
+          : 'NORMAL',
+        baseStakeUsd: Math.max(1, Number(rawCfg.baseStakeUsd) || 1),
+        compensationEnabled: rawCfg.compensationEnabled !== false,
+        compensationMultiplier: Math.min(3.5, Math.max(1, Number(rawCfg.compensationMultiplier) || 2)),
+        maxCompensationSteps: Math.min(6, Math.max(1, Math.round(Number(rawCfg.maxCompensationSteps) || 1))),
+        soundEnabled: rawCfg.soundEnabled !== false,
+        autoSet10sExpiry: rawCfg.autoSet10sExpiry !== false,
+        instantCooldownMs: Math.max(800, Math.min(10000, Number(rawCfg.instantCooldownMs) || 1500)),
+        profitLockMode: ['BALANCED', 'FAST', 'TRAILING', 'OFF'].includes(String(rawCfg.profitLockMode))
+          ? rawCfg.profitLockMode
+          : 'BALANCED',
+        rapidOtcMode: rawCfg.rapidOtcMode !== false,
+        licenseKey: typeof rawCfg.licenseKey === 'string' ? rawCfg.licenseKey.slice(0, 64) : '',
+        serverOrigin: typeof rawCfg.serverOrigin === 'string' ? rawCfg.serverOrigin.slice(0, 200) : '',
+        fallbackOrigins: Array.isArray(rawCfg.fallbackOrigins)
+          ? rawCfg.fallbackOrigins.filter((u: unknown) => typeof u === 'string').slice(0, 6)
+          : []
+      };
+
+      const rawScript = buildTenSecondsOtcRobotScript(safeOpts);
+      if (!shouldObfuscate) {
+        return res.json({ ok: true, obfuscated: false, script: rawScript });
+      }
+
+      const endMarker = '// ==/UserScript==';
+      const markerIdx = rawScript.indexOf(endMarker);
+      const header = markerIdx >= 0 ? rawScript.slice(0, markerIdx + endMarker.length) : '';
+      const body = markerIdx >= 0 ? rawScript.slice(markerIdx + endMarker.length) : rawScript;
+
+      const obfuscatedBody = JavaScriptObfuscator.obfuscate(body, {
+        compact: true,
+        controlFlowFlattening: true,
+        controlFlowFlatteningThreshold: 0.22,
+        deadCodeInjection: false,
+        identifierNamesGenerator: 'hexadecimal',
+        renameGlobals: false,
+        reservedNames: ['^GM_', '^GM$', '^unsafeWindow$', '^zad-', '^ZAD'],
+        selfDefending: true,
+        splitStrings: false,
+        stringArray: true,
+        stringArrayCallsTransform: true,
+        stringArrayEncoding: ['base64'],
+        stringArrayIndexShift: true,
+        stringArrayRotate: true,
+        stringArrayShuffle: true,
+        stringArrayWrappersCount: 1,
+        stringArrayWrappersType: 'function',
+        stringArrayThreshold: 0.75,
+        target: 'browser',
+        unicodeEscapeSequence: false
+      }).getObfuscatedCode();
+
+      const finalScript = header ? `${header}\n\n${obfuscatedBody}` : obfuscatedBody;
+      return res.json({ ok: true, obfuscated: true, script: finalScript });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || 'تعذر تشفير السكربت' });
+    }
+  });
+
   // Get live preview of the End-of-Day Final Trading Report
   app.get('/api/daily-report', async (_req, res) => {
     if (!isCloudStateLoaded) {
@@ -11874,8 +12946,10 @@ async function startServer() {
       intervalMinutes: Math.max(5, Number(incoming.intervalMinutes ?? autoPilot.intervalMinutes)),
       pairSelectionMode: incoming.pairSelectionMode || autoPilot.pairSelectionMode || 'custom_list',
       primaryFixedPair: incoming.primaryFixedPair ? String(incoming.primaryFixedPair).toUpperCase().trim() : (autoPilot.primaryFixedPair || 'EUR/JPY'),
-      allowedPairs: Array.isArray(incoming.allowedPairs) && incoming.allowedPairs.length > 0 ? incoming.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY')) : (autoPilot.allowedPairs || ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'AUD/USD', 'USD/CAD', 'GBP/JPY']),
-      customPairsList: Array.isArray(incoming.customPairsList) && incoming.customPairsList.length > 0 ? incoming.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY')) : (autoPilot.customPairsList || ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'GBP/JPY', 'AUD/USD', 'USD/CHF', 'USD/CAD', 'EUR/GBP'])
+      allowedPairs: Array.isArray(incoming.allowedPairs) && incoming.allowedPairs.length > 0 ? incoming.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY')) : (autoPilot.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']),
+      customPairsList: Array.isArray(incoming.customPairsList) && incoming.customPairsList.length > 0 ? incoming.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY')) : (autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']),
+      realOhlcPairsMigratedV1: true,
+      realOhlcPairsMigratedV2: true
     };
 
     autoPilot.currentEgyptHour = getCurrentEgyptHour();
@@ -11908,7 +12982,7 @@ async function startServer() {
       return res.status(400).json({ ok: false, error: 'تم إلغاء وحظر زوج USD/JPY نهائياً لعدم توفر شارت متوافق في المنصة' });
     }
 
-    const currentList = autoPilot.customPairsList || ['EUR/USD', 'EUR/JPY', 'GBP/USD', 'GBP/JPY', 'AUD/USD', 'USD/CHF', 'USD/CAD', 'EUR/GBP'];
+    const currentList = autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
     if (!currentList.includes(rawPair)) {
       currentList.push(rawPair);
       autoPilot.customPairsList = [...currentList];
@@ -13091,7 +14165,7 @@ async function startServer() {
           : contactLinksStore.telegramVipChannelUrl,
       telegramSupportUrl:
         incoming.telegramSupportUrl !== undefined
-          ? String(incoming.telegramSupportUrl).trim()
+          ? normalizeTelegramSupportUrl(String(incoming.telegramSupportUrl).trim(), DEFAULT_TELEGRAM_SUPPORT_URL)
           : contactLinksStore.telegramSupportUrl,
       whatsappSupportNumber:
         incoming.whatsappSupportNumber !== undefined
@@ -13107,9 +14181,15 @@ async function startServer() {
           : contactLinksStore.contactNotes
     };
 
-    // Keep autoPilot.quotexReferralLink in sync
+    // Keep autoPilot.quotexReferralLink & adminTelegramUsername in sync
     if (contactLinksStore.quotexReferralLink) {
       autoPilot.quotexReferralLink = contactLinksStore.quotexReferralLink;
+    }
+    if (contactLinksStore.telegramSupportUrl) {
+      telegramBotConfigStore.adminTelegramUsername = extractTelegramHandle(
+        contactLinksStore.telegramSupportUrl,
+        DEFAULT_TELEGRAM_SUPPORT_HANDLE
+      );
     }
 
     await saveState();
@@ -13470,6 +14550,17 @@ async function startServer() {
         ...telegramBotConfigStore,
         ...req.body
       };
+      telegramBotConfigStore.adminTelegramUsername = extractTelegramHandle(
+        telegramBotConfigStore.adminTelegramUsername,
+        DEFAULT_TELEGRAM_SUPPORT_HANDLE
+      );
+      contactLinksStore = {
+        ...contactLinksStore,
+        telegramSupportUrl: normalizeTelegramSupportUrl(
+          telegramBotConfigStore.adminTelegramUsername,
+          DEFAULT_TELEGRAM_SUPPORT_URL
+        )
+      };
       await saveState();
       res.json({ ok: true, config: telegramBotConfigStore });
     } catch (err: any) {
@@ -13806,6 +14897,13 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+
+  // Ensure /sw.js always sends Service-Worker-Allowed and no-cache headers
+  app.use('/sw.js', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    next();
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

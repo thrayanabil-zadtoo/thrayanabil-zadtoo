@@ -41,6 +41,10 @@ import {
   loadCloudTelegramBotState,
   saveCloudTelegramBotState
 } from '../firebase';
+import {
+  DEFAULT_TELEGRAM_SUPPORT_HANDLE,
+  normalizeTelegramSupportUrl
+} from '../types/platformConfig';
 
 export interface TelegramBotUser {
   id: string;
@@ -131,7 +135,7 @@ const EMPTY_CONFIG: TelegramBotConfig = {
   isEnabled: true,
   botToken: '',
   botUsername: '@Zadfx_bot',
-  adminTelegramUsername: '',
+  adminTelegramUsername: DEFAULT_TELEGRAM_SUPPORT_HANDLE,
   freeChannelLink: '',
   officialWebsiteUrl: '',
   quotexReferralUrl: '',
@@ -1316,7 +1320,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                     type="text"
                     value={config.adminTelegramUsername}
                     onChange={e => setConfig({ ...config, adminTelegramUsername: e.target.value })}
-                    placeholder="@ZadNBFX أو https://t.me/..."
+                    placeholder="@NBFX2021 أو https://t.me/NBFX2021"
                     className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-indigo-500 font-mono"
                   />
                   <p className="text-[10px] text-slate-400 mt-1">
@@ -2261,7 +2265,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                         🌐 الموقع الرسمي
                       </a>
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-2 text-center rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold border border-slate-700"
@@ -2345,7 +2349,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                         🔗 فتح حساب كيوتكس عبر الإحالة
                       </a>
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-3 rounded-lg bg-indigo-600 text-white text-xs font-bold text-center"
@@ -2378,7 +2382,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                     </div>
                     <div className="flex flex-col gap-2 max-w-[85%]">
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold text-center"
@@ -2438,7 +2442,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                     </div>
                     <div className="flex flex-col gap-2 max-w-[85%]">
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-3 rounded-lg bg-indigo-600 text-white text-xs font-bold text-center"
@@ -2468,7 +2472,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                     </div>
                     <div className="flex flex-col gap-2 max-w-[85%]">
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-3 rounded-lg bg-indigo-600 text-white text-xs font-bold text-center"
@@ -2533,7 +2537,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                     </div>
                     <div className="flex flex-col gap-2 max-w-[85%]">
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold text-center"
@@ -2572,7 +2576,7 @@ export const TelegramBotManager: React.FC<TelegramBotManagerProps> = ({
                     </div>
                     <div className="flex flex-col gap-2 max-w-[85%]">
                       <a
-                        href={`https://t.me/${config.adminTelegramUsername.replace(/^@/, '')}`}
+                        href={normalizeTelegramSupportUrl(config.adminTelegramUsername)}
                         target="_blank"
                         rel="noreferrer"
                         className="py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold text-center"

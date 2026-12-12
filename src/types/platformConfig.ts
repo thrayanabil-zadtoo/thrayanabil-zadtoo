@@ -98,12 +98,55 @@ export const INITIAL_SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
   }
 ];
 
+export const DEFAULT_TELEGRAM_SUPPORT_HANDLE = '@NBFX2021';
+export const DEFAULT_TELEGRAM_SUPPORT_URL = 'https://t.me/NBFX2021';
+
+export function isLegacyWrongTelegramSupport(raw?: string): boolean {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val) return true;
+  return (
+    val.includes('thrayanabil') ||
+    val.includes('zadsupport') ||
+    val === '@zadnbfx' ||
+    val === 'zadnbfx' ||
+    val === 'https://t.me/zadnbfx' ||
+    val === 'http://t.me/zadnbfx' ||
+    val === 't.me/zadnbfx'
+  );
+}
+
+export function extractTelegramHandle(raw?: string, fallback = DEFAULT_TELEGRAM_SUPPORT_HANDLE): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || isLegacyWrongTelegramSupport(trimmed)) return fallback;
+  const fromUrl = trimmed.match(/(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]+)/i);
+  if (fromUrl?.[1]) return `@${fromUrl[1]}`;
+  const clean = trimmed.replace(/^@+/, '').replace(/[^A-Za-z0-9_]/g, '');
+  return clean ? `@${clean}` : fallback;
+}
+
+export function normalizeTelegramSupportUrl(raw?: string, fallback = DEFAULT_TELEGRAM_SUPPORT_URL): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || isLegacyWrongTelegramSupport(trimmed)) return fallback;
+  const fromUrl = trimmed.match(/(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([A-Za-z0-9_]+)/i);
+  if (fromUrl?.[1]) return `https://t.me/${fromUrl[1]}`;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  const clean = trimmed.replace(/^@+/, '').replace(/[^A-Za-z0-9_]/g, '');
+  return clean ? `https://t.me/${clean}` : fallback;
+}
+
+export function sanitizeLegacyContactLinks(links: PlatformContactLinks): PlatformContactLinks {
+  return {
+    ...links,
+    telegramSupportUrl: normalizeTelegramSupportUrl(links?.telegramSupportUrl, DEFAULT_TELEGRAM_SUPPORT_URL)
+  };
+}
+
 export const INITIAL_CONTACT_LINKS: PlatformContactLinks = {
   quotexReferralLink: 'https://broker-qx.pro/?lid=2303934',
   telegramChannelUrl: 'https://t.me/ZadNBFX',
   telegramChannelUsername: '@ZadNBFX',
   telegramVipChannelUrl: 'https://t.me/ZadNBFX',
-  telegramSupportUrl: 'https://t.me/ZadNBFX',
+  telegramSupportUrl: DEFAULT_TELEGRAM_SUPPORT_URL,
   whatsappSupportNumber: '+201000000000',
   supportEmail: 'support@zadtoo.com',
   contactNotes: 'فريق الدعم وإدارة الاشتراكات متاح 24/7. يمكن التحويل عبر المحافظ الإلكترونية، إنستاباي، والتحويل البنكي.'

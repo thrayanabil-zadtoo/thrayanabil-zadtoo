@@ -58,6 +58,7 @@ import {
   FormatterOptions
 } from './utils/signalParser';
 import QuotexRobotAdminPage, { QuotexRobotSettings } from './components/QuotexRobotAdminPage';
+import { PushRelayAndKeepAliveCard } from './components/PushRelayAndKeepAliveCard';
 import FloatingRobotVisitorBanner from './components/FloatingRobotVisitorBanner';
 import RobotBrowserCheckView from './components/RobotBrowserCheckView';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -72,11 +73,13 @@ import { ZadtooForexNewsPage } from './components/ZadtooForexNewsPage';
 import { ZadtooPlansAndLinksManager } from './components/ZadtooPlansAndLinksManager';
 import { ZadtooAdminLiveBroadcast } from './components/ZadtooAdminLiveBroadcast';
 import { TelegramBotManager } from './components/TelegramBotManager';
+import { TenSecondsOtcAdminSection } from './components/TenSecondsOtcAdminSection';
 import {
   SubscriptionPlan,
   PlatformContactLinks,
   INITIAL_SUBSCRIPTION_PLANS,
-  INITIAL_CONTACT_LINKS
+  INITIAL_CONTACT_LINKS,
+  sanitizeLegacyContactLinks
 } from './types/platformConfig';
 import {
   subscribeFirebaseAdminAuth,
@@ -627,7 +630,7 @@ export default function App() {
 
   const [visitorFilter, setVisitorFilter] = useState<'ALL' | 'WIN' | 'PENDING'>('ALL');
   const [visitorSimStake, setVisitorSimStake] = useState<number>(5);
-  const [adminSectionTab, setAdminSectionTab] = useState<'all' | 'autopilot' | 'studio' | 'signals' | 'vip' | 'plans' | 'admin_live'>('all');
+  const [adminSectionTab, setAdminSectionTab] = useState<'all' | 'autopilot' | 'studio' | 'signals' | 'vip' | 'plans' | 'admin_live' | 'ten_seconds'>('all');
   const [platformPlans, setPlatformPlans] = useState<SubscriptionPlan[]>(() => {
     try {
       const saved = localStorage.getItem('zad_platform_plans');
@@ -643,7 +646,7 @@ export default function App() {
       const saved = localStorage.getItem('zad_platform_contact_links');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object') return sanitizeLegacyContactLinks(parsed);
       }
     } catch (_e) {}
     return INITIAL_CONTACT_LINKS;
@@ -1002,9 +1005,10 @@ export default function App() {
         } catch (_e) {}
       }
       if (fbLinks) {
-        setPlatformContactLinks(prev => ({ ...prev, ...fbLinks }));
+        const sanitized = sanitizeLegacyContactLinks(fbLinks);
+        setPlatformContactLinks(prev => sanitizeLegacyContactLinks({ ...prev, ...sanitized }));
         try {
-          localStorage.setItem('zad_platform_contact_links', JSON.stringify(fbLinks));
+          localStorage.setItem('zad_platform_contact_links', JSON.stringify(sanitized));
         } catch (_e) {}
       }
       if (fbRobot) {
@@ -1090,9 +1094,10 @@ export default function App() {
         } catch (_e) {}
       }
       if (data.contactLinks) {
-        setPlatformContactLinks(data.contactLinks);
+        const sanitized = sanitizeLegacyContactLinks(data.contactLinks);
+        setPlatformContactLinks(sanitized);
         try {
-          localStorage.setItem('zad_platform_contact_links', JSON.stringify(data.contactLinks));
+          localStorage.setItem('zad_platform_contact_links', JSON.stringify(sanitized));
         } catch (_e) {}
       }
       if (data.robotSettings) {
@@ -1206,9 +1211,16 @@ export default function App() {
 
   useEffect(() => {
     fetchSignals();
+    fetch('/api/cron-tick').catch(() => {});
     const pollMs = effectiveIsAdmin ? 2500 : 10000;
     const timer = setInterval(() => fetchSignals(), pollMs);
-    return () => clearInterval(timer);
+    const keepAliveTimer = setInterval(() => {
+      fetch('/api/cron-tick').catch(() => {});
+    }, 45_000);
+    return () => {
+      clearInterval(timer);
+      clearInterval(keepAliveTimer);
+    };
   }, [adminToken, isFirebaseAdmin, isAdminAuthenticated]);
 
   // Force refresh live market radar
@@ -3695,6 +3707,7 @@ export default function App() {
           onExploreAutoTrade={() => setZadtooTab('autotrade')}
           onExploreNews={() => setZadtooTab('news')}
           telegramChannelLink={platformContactLinks.telegramChannelUrl}
+          telegramSupportLink={platformContactLinks.telegramSupportUrl}
         />
       )}
 
@@ -3860,11 +3873,12 @@ export default function App() {
               plans={platformPlans}
               contactLinks={platformContactLinks}
               onConfigChanged={(newPlans, newLinks) => {
+                const sanitized = sanitizeLegacyContactLinks(newLinks);
                 setPlatformPlans(newPlans);
-                setPlatformContactLinks(newLinks);
+                setPlatformContactLinks(sanitized);
                 try {
                   localStorage.setItem('zad_platform_plans', JSON.stringify(newPlans));
-                  localStorage.setItem('zad_platform_contact_links', JSON.stringify(newLinks));
+                  localStorage.setItem('zad_platform_contact_links', JSON.stringify(sanitized));
                 } catch (_e) {}
               }}
             />
@@ -3992,20 +4006,25 @@ export default function App() {
                     { id: 'signals', label: `04. سجل اليوم (${todaySignals.length})` },
                     { id: 'vip', label: `05. أعضاء VIP (${subscribers.length})` },
                     { id: 'plans', label: `06. الباقات والروابط 👑` },
-                    { id: 'admin_live', label: '🔴 07. البث الحي للمشرف' }
+                    { id: 'admin_live', label: '🔴 07. البث الحي للمشرف' },
+                    { id: 'ten_seconds', label: '⚡ 10 ثواني' }
                   ].map((tab) => (
                     <button
                       key={tab.id}
                       type="button"
                       onClick={() =>
                         setAdminSectionTab(
-                          tab.id as 'all' | 'autopilot' | 'studio' | 'signals' | 'vip' | 'plans' | 'admin_live'
+                          tab.id as 'all' | 'autopilot' | 'studio' | 'signals' | 'vip' | 'plans' | 'admin_live' | 'ten_seconds'
                         )
                       }
                       className={`px-2.5 py-1.5 rounded-md font-bold transition-colors cursor-pointer whitespace-nowrap ${
                         adminSectionTab === tab.id
-                          ? 'bg-amber-400 text-slate-950 font-black'
-                          : 'text-slate-400 hover:text-white'
+                          ? tab.id === 'ten_seconds'
+                            ? 'bg-cyan-400 text-slate-950 font-black'
+                            : 'bg-amber-400 text-slate-950 font-black'
+                          : tab.id === 'ten_seconds'
+                            ? 'text-cyan-300 hover:text-cyan-100 border border-cyan-500/30'
+                            : 'text-slate-400 hover:text-white'
                       }`}
                     >
                       {tab.label}
@@ -5568,6 +5587,8 @@ export default function App() {
                   )}
                 </button>
               </div>
+
+              <PushRelayAndKeepAliveCard getAdminHeaders={getAdminHeaders} />
             </section>
             )}
 
@@ -7012,6 +7033,13 @@ export default function App() {
                     setSignals(prev => [sig, ...prev.filter(s => s.id !== sig.id)].slice(0, 50));
                   }}
                 />
+              </section>
+            )}
+
+            {/* ISOLATED SECTION: 10 SECONDS OTC SCALPING ROBOT (ADMIN ONLY) */}
+            {adminSectionTab === 'ten_seconds' && effectiveIsAdmin && (
+              <section className="space-y-4">
+                <TenSecondsOtcAdminSection variant="dark" isAdmin={effectiveIsAdmin} adminToken={adminToken} />
               </section>
             )}
           </div>

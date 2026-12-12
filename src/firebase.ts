@@ -14,6 +14,12 @@ import {
 } from 'firebase/auth';
 import { initializeFirestore, doc, getDoc, getDocFromServer, setDoc, deleteDoc, setLogLevel } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  TEN_SECONDS_KEY_HASH_PREFIX,
+  TEN_SECONDS_MASTER_GATE_KEY,
+  cleanTenSecondsLicenseKey,
+  type TenSecondsLicenseStorePayload
+} from './types/tenSecondsLicense';
 
 // Silence noisy internal WebChannel connection retry warnings in restricted iframe/proxy networks
 setLogLevel('silent');
@@ -434,6 +440,7 @@ export const PLATFORM_LINKS_DOC_ID = 'platform_contact_links';
 export const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
 export const PLATFORM_SUBSCRIBERS_DOC_ID = 'platform_subscribers';
 export const TELEGRAM_BOT_STATE_DOC_ID = 'telegram_bot_state';
+export const TEN_SECONDS_LICENSES_DOC_ID = 'ten_seconds_licenses_v1';
 
 let inMemoryCachedPlans: any[] | null = null;
 let inMemoryCachedLinks: any | null = null;
@@ -445,6 +452,7 @@ let lastSyncedLinksSig = '';
 let lastSyncedForexNewsSig = '';
 let lastSyncedSubscribersSig = '';
 let lastSyncedRobotFeedSig = '';
+let lastSyncedTenSecLicensesSig = '';
 
 async function readMainStateDoc(): Promise<Record<string, any> | null> {
   if (!isFirebaseAdminSignedIn()) return null;
@@ -1190,7 +1198,12 @@ export async function syncRobotPublicFeedToFirestore(
           }
         }
       }
-    } catch (_e) {}
+    } catch (readErr) {
+      if (isFirestoreQuotaError(readErr)) {
+        handleFirestoreError(readErr, OperationType.GET, 'robot_feed/live');
+        return false;
+      }
+    }
   }
 
   const updatedAt = new Date().toISOString();
@@ -1220,11 +1233,15 @@ export async function syncRobotPublicFeedToFirestore(
   }
 
   try {
-    await setDoc(doc(db, 'robot_feed', 'live'), {
-      updatedAt,
-      signal: sanitizedSignal,
-      ...(payloadStr.length <= 490000 ? { payload: payloadStr } : {})
-    });
+    await setDoc(
+      doc(db, 'robot_feed', 'live'),
+      {
+        updatedAt,
+        signal: sanitizedSignal,
+        ...(payloadStr.length <= 490000 ? { payload: payloadStr } : {})
+      },
+      { merge: true }
+    );
     lastSyncedRobotFeedSig = feedSig;
     return true;
   } catch (error) {
@@ -1559,4 +1576,147 @@ export async function loadCloudTelegramBotState(): Promise<{ config?: any; users
     handleFirestoreError(error, OperationType.GET, fullPath);
     return null;
   }
+}
+
+async function sha256Utf8Hex(raw: string): Promise<string> {
+  if (!raw || typeof crypto === 'undefined' || !crypto.subtle) return '';
+  const data = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function loadCloudTenSecondsLicenses(): Promise<TenSecondsLicenseStorePayload | null> {
+  if (!isFirebaseAdminSignedIn()) return null;
+
+  const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TEN_SECONDS_LICENSES_DOC_ID}`;
+  try {
+    const snap = await getDoc(doc(db, SYSTEM_STATE_DOC_PATH, TEN_SECONDS_LICENSES_DOC_ID));
+    if (snap.exists()) {
+      const d = snap.data();
+      if (d?.payload && typeof d.payload === 'string') {
+        const parsed = JSON.parse(d.payload);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            globalEnabled: parsed.globalEnabled !== false,
+            updatedAt: String(parsed.updatedAt || d.updatedAt || new Date().toISOString()),
+            licenses: Array.isArray(parsed.licenses) ? parsed.licenses : []
+          };
+        }
+      }
+    }
+    return null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, fullPath);
+    return null;
+  }
+}
+
+export async function saveCloudTenSecondsLicenses(store: TenSecondsLicenseStorePayload): Promise<boolean> {
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs || !store) return false;
+
+  const nowIso = new Date().toISOString();
+  const normalizedStore: TenSecondsLicenseStorePayload = {
+    globalEnabled: store.globalEnabled !== false,
+    updatedAt: store.updatedAt || nowIso,
+    licenses: (Array.isArray(store.licenses) ? store.licenses : []).slice(0, 200).map((item) => {
+      const cleanKey = cleanTenSecondsLicenseKey(item.key);
+      const rawExp = String(item.expiryDate || '').trim();
+      const expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : '2099-12-31';
+      const status = item.status === 'PENDING' || item.status === 'BANNED' ? item.status : 'ACTIVE';
+      return {
+        ...item,
+        key: cleanKey,
+        label: String(item.label || 'عضو 10 ثواني').trim().slice(0, 120) || 'عضو 10 ثواني',
+        active: Boolean(item.active) && status === 'ACTIVE',
+        status,
+        expiryDate,
+        deviceLockEnabled: Boolean(item.deviceLockEnabled),
+        boundDeviceId: String(item.boundDeviceId || '').trim().slice(0, 120),
+        boundDeviceSeenAt: String(item.boundDeviceSeenAt || '').trim().slice(0, 64),
+        notes: String(item.notes || '').trim().slice(0, 240),
+        createdAt: String(item.createdAt || nowIso).slice(0, 64),
+        updatedAt: String(item.updatedAt || nowIso).slice(0, 64)
+      };
+    })
+  };
+
+  const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TEN_SECONDS_LICENSES_DOC_ID}`;
+  try {
+    const serialized = JSON.stringify(normalizedStore);
+    if (serialized.length > 495000) return false;
+    if (serialized !== lastSyncedTenSecLicensesSig) {
+      await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, TEN_SECONDS_LICENSES_DOC_ID), {
+        updatedAt: nowIso,
+        payload: serialized
+      });
+      lastSyncedTenSecLicensesSig = serialized;
+    }
+
+    // 1. Sync Global Master Kill Switch doc in robot_licenses/{sha256(TEN_SECONDS_MASTER_GATE_KEY)}
+    const gateHash = await sha256Utf8Hex(TEN_SECONDS_MASTER_GATE_KEY);
+    if (gateHash) {
+      const gateStatus = normalizedStore.globalEnabled ? 'ACTIVE' : 'BANNED';
+      const gateSig = `GATE|${normalizedStore.globalEnabled}|${gateStatus}`;
+      if (syncedLicenseSignatures.get(gateHash) !== gateSig) {
+        try {
+          await setDoc(doc(db, ROBOT_LICENSES_COLLECTION, gateHash), {
+            active: normalizedStore.globalEnabled,
+            status: gateStatus,
+            expiryDate: '2099-12-31',
+            defaultMode: 'AUTO',
+            tradeStake: 1,
+            memberLabel: 'ZAD 10S GLOBAL GATE',
+            updatedAt: nowIso
+          });
+          syncedLicenseSignatures.set(gateHash, gateSig);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `${ROBOT_LICENSES_COLLECTION}/${gateHash}`);
+        }
+      }
+    }
+
+    // 2. Sync each 10s license doc in robot_licenses/{sha256('ZAD10S_KEY:' + key)}
+    for (const item of normalizedStore.licenses) {
+      if (!item.key || item.key.length < 4) continue;
+      const hash = await sha256Utf8Hex(`${TEN_SECONDS_KEY_HASH_PREFIX}${item.key}`);
+      if (!hash) continue;
+      const docActive = normalizedStore.globalEnabled && item.active && item.status === 'ACTIVE';
+      const docStatus = !normalizedStore.globalEnabled && item.status === 'ACTIVE' ? 'BANNED' : item.status;
+      const sig = `10S|${docActive}|${docStatus}|${item.expiryDate}|${item.label}`;
+      if (syncedLicenseSignatures.get(hash) === sig) continue;
+      try {
+        await setDoc(doc(db, ROBOT_LICENSES_COLLECTION, hash), {
+          active: docActive,
+          status: docStatus,
+          expiryDate: item.expiryDate,
+          defaultMode: 'AUTO',
+          tradeStake: 1,
+          memberLabel: item.label.slice(0, 120),
+          updatedAt: nowIso
+        });
+        syncedLicenseSignatures.set(hash, sig);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `${ROBOT_LICENSES_COLLECTION}/${hash}`);
+      }
+    }
+
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, fullPath);
+    return false;
+  }
+}
+
+export async function deleteTenSecondsLicenseDocFromFirestore(rawKey: string): Promise<void> {
+  if (!isFirebaseAdminSignedIn()) return;
+  const cleanKey = cleanTenSecondsLicenseKey(rawKey);
+  if (!cleanKey) return;
+  const hash = await sha256Utf8Hex(`${TEN_SECONDS_KEY_HASH_PREFIX}${cleanKey}`);
+  if (!hash) return;
+  syncedLicenseSignatures.delete(hash);
+  try {
+    await deleteDoc(doc(db, ROBOT_LICENSES_COLLECTION, hash));
+  } catch (_e) {}
 }

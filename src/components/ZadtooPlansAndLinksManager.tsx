@@ -23,7 +23,11 @@ import {
   AlertCircle
 } from 'lucide-react';
 import type { SubscriptionPlan, PlatformContactLinks } from '../types/platformConfig';
-import { INITIAL_SUBSCRIPTION_PLANS } from '../types/platformConfig';
+import {
+  INITIAL_SUBSCRIPTION_PLANS,
+  INITIAL_CONTACT_LINKS,
+  sanitizeLegacyContactLinks
+} from '../types/platformConfig';
 import {
   loadCloudPlans,
   saveCloudPlans,
@@ -58,24 +62,15 @@ export const ZadtooPlansAndLinksManager: React.FC<ZadtooPlansAndLinksManagerProp
   });
 
   const [contactLinks, setContactLinks] = useState<PlatformContactLinks>(() => {
-    if (initialContactLinks) return initialContactLinks;
+    if (initialContactLinks) return sanitizeLegacyContactLinks(initialContactLinks);
     try {
       const cached = localStorage.getItem('zad_platform_contact_links');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed && typeof parsed === 'object') return parsed;
+        if (parsed && typeof parsed === 'object') return sanitizeLegacyContactLinks(parsed);
       }
     } catch (_e) {}
-    return {
-      quotexReferralLink: 'https://broker-qx.pro/?lid=2303934',
-      telegramChannelUrl: 'https://t.me/ZadNBFX',
-      telegramChannelUsername: '@ZadNBFX',
-      telegramVipChannelUrl: 'https://t.me/ZadNBFX',
-      telegramSupportUrl: 'https://t.me/ZadNBFX',
-      whatsappSupportNumber: '+201000000000',
-      supportEmail: 'support@zadtoo.com',
-      contactNotes: 'الدعم متاح 24/7 عبر تليجرام وواتساب'
-    };
+    return INITIAL_CONTACT_LINKS;
   });
 
   const [isLoading, setIsLoading] = useState(false);
@@ -104,7 +99,7 @@ export const ZadtooPlansAndLinksManager: React.FC<ZadtooPlansAndLinksManagerProp
 
   useEffect(() => {
     if (initialContactLinks) {
-      setContactLinks(initialContactLinks);
+      setContactLinks(sanitizeLegacyContactLinks(initialContactLinks));
     }
   }, [initialContactLinks]);
 
@@ -135,13 +130,16 @@ export const ZadtooPlansAndLinksManager: React.FC<ZadtooPlansAndLinksManagerProp
             } catch (_e) {}
           }
           if (data.contactLinks) {
-            setContactLinks(data.contactLinks);
+            const sanitized = sanitizeLegacyContactLinks(data.contactLinks);
+            setContactLinks(sanitized);
             try {
-              localStorage.setItem('zad_platform_contact_links', JSON.stringify(data.contactLinks));
+              localStorage.setItem('zad_platform_contact_links', JSON.stringify(sanitized));
             } catch (_e) {}
-          }
-          if (onConfigChanged) {
-            onConfigChanged(data.plans || [], data.contactLinks || contactLinks);
+            if (onConfigChanged) {
+              onConfigChanged(data.plans || [], sanitized);
+            }
+          } else if (onConfigChanged) {
+            onConfigChanged(data.plans || [], contactLinks);
           }
         }
       }
@@ -156,7 +154,7 @@ export const ZadtooPlansAndLinksManager: React.FC<ZadtooPlansAndLinksManagerProp
           loadCloudContactLinks<PlatformContactLinks>()
         ]);
         const nextPlans = Array.isArray(cloudPlans) && cloudPlans.length > 0 ? cloudPlans : plans;
-        const nextLinks = cloudLinks || contactLinks;
+        const nextLinks = cloudLinks ? sanitizeLegacyContactLinks(cloudLinks) : contactLinks;
         if (Array.isArray(cloudPlans) && cloudPlans.length > 0) {
           setPlans(cloudPlans);
           try {
@@ -164,9 +162,9 @@ export const ZadtooPlansAndLinksManager: React.FC<ZadtooPlansAndLinksManagerProp
           } catch (_e) {}
         }
         if (cloudLinks) {
-          setContactLinks(cloudLinks);
+          setContactLinks(nextLinks);
           try {
-            localStorage.setItem('zad_platform_contact_links', JSON.stringify(cloudLinks));
+            localStorage.setItem('zad_platform_contact_links', JSON.stringify(nextLinks));
           } catch (_e) {}
         }
         if (onConfigChanged && (cloudPlans || cloudLinks)) {
@@ -650,7 +648,7 @@ export const ZadtooPlansAndLinksManager: React.FC<ZadtooPlansAndLinksManagerProp
                 setContactLinks({ ...contactLinks, telegramSupportUrl: e.target.value })
               }
               dir="ltr"
-              placeholder="https://t.me/ZadSupport أو @ZadSupport"
+              placeholder="https://t.me/NBFX2021 أو @NBFX2021"
               className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono-num text-xs sm:text-sm text-slate-800 focus:outline-none focus:border-sky-500"
             />
           </div>

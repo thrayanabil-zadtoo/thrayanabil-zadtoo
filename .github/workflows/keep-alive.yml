@@ -2,6 +2,7 @@ name: ZAD FX Server Keep-Alive & Signal Tick
 
 on:
   schedule:
+    # Every 5 minutes on Forex trading days (Mon-Fri), 07:00 - 19:59 UTC (09:00 AM - 09:59 PM Cairo)
     - cron: '*/5 7-19 * * 1-5'
   workflow_dispatch:
 

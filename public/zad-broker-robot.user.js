@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         ZAD FX Floating Quotex Robot v6.2 (Direct Cloud Connection)
+// @name         ZAD FX Floating Quotex Robot v6.3 (Smart Cloud Connection)
 // @namespace    https://fx.zadtoo.com
-// @version      6.2
+// @version      6.3
 // @description  روبوت ZAD FX العائم المتصل مباشرة بقاعدة البيانات السحابية — تنفيذ دقيق عند ثانية :00.00 وتبديل مؤكد للأزواج، يعمل على جميع المواقع والمنصات
 // @author       ZAD FX
 // @match        *://*/*
@@ -166,6 +166,7 @@
   let isCheckingKey = false;
   let keyPanelError = '';
   let showInfoPanel = false;
+  let showToolsPanel = false;
   let showQuranBar = false;
   let isQuranPlaying = false;
   let quranAudio = null;
@@ -174,13 +175,16 @@
     typeof GM_xmlhttpRequest === 'function' ||
     (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function');
 
-  // ZAD FX Hub Bridge: when running via Tampermonkey inside an open ZAD FX tab,
-  // it silently polls same-origin /api/quotex-robot/feed and relays it via GM storage to other tabs.
+  // ZAD FX Hub Bridge: when running inside an Express-capable ZAD FX preview/server tab,
+  // it polls same-origin /api/quotex-robot/feed and relays it via GM storage to Quotex tabs
+  // without hammering Firestore from static hosting tabs like fx.zadtoo.com.
   if (isWebPlatformHub && hasGmTransport) {
+    const isStaticHostingHost = currentHost.includes('zadtoo.com');
     const bridgeCooldown = new Map();
     const bridgeSync = async () => {
       const k = cleanRobotKey(readStore('apiKey', normalizedDefaultKey));
       if (!k) return;
+      if (isStaticHostingHost) return;
       const nowMs = Date.now();
       if ((bridgeCooldown.get(window.location.origin) || 0) <= nowMs) {
         try {
@@ -202,15 +206,9 @@
         }
       }
 
-      const fsData = await fetchDirectFromFirestore(k).catch(() => null);
-      if (fsData && fsData.authorized === true && typeof GM_setValue === 'function') {
-        GM_setValue('zad_robot_live_payload_v5', JSON.stringify({ origin: 'fx.zadtoo.com (Cloud)', ts: Date.now(), key: k, data: fsData }));
-        return;
-      }
-
       if (typeof GM_xmlhttpRequest === 'function') {
         for (const origin of CANDIDATE_ORIGINS) {
-          if (!origin || origin === window.location.origin || (bridgeCooldown.get(origin) || 0) > Date.now()) continue;
+          if (!origin || origin === window.location.origin || origin.includes('zadtoo.com') || (bridgeCooldown.get(origin) || 0) > Date.now()) continue;
           const ok = await new Promise((resolve) => {
             GM_xmlhttpRequest({
               method: 'GET',
@@ -240,13 +238,11 @@
           if (ok) return;
         }
       }
-
-      if (fsData && typeof fsData.authorized === 'boolean' && typeof GM_setValue === 'function') {
-        GM_setValue('zad_robot_live_payload_v5', JSON.stringify({ origin: 'fx.zadtoo.com (Cloud)', ts: Date.now(), key: k, data: fsData }));
-      }
     };
-    bridgeSync();
-    setInterval(bridgeSync, 2000);
+    if (!isStaticHostingHost) {
+      bridgeSync();
+      setInterval(bridgeSync, 1500);
+    }
     if (typeof GM_addValueChangeListener === 'function') {
       try {
         GM_addValueChangeListener('apiKey', () => { bridgeSync(); });
@@ -531,6 +527,7 @@
     const inMorningWindow = mins >= 10 * 60 + 30 && mins < 13 * 60;
     const inMorningWarmup = mins >= 10 * 60 + 30 && mins < 10 * 60 + 38;
     const inEveningVipWindow = mins >= 16 * 60 + 30 && mins < 19 * 60;
+    const inEveningWarmup = mins >= 16 * 60 + 30 && mins < 16 * 60 + 40;
     const inTradingWindow = inMorningWindow || inEveningVipWindow;
 
     let sessionStatusMsg = 'ساعات التداول نشطة';
@@ -561,29 +558,88 @@
       inMorningWindow,
       inMorningWarmup,
       inEveningVipWindow,
+      inEveningWarmup,
       inTradingWindow,
       sessionStatusMsg,
       sessionLockReason
     };
   }
 
-  async function fetchDirectFromFirestore(keyStr) {
+  let firestoreQuotaBackoffUntilMs = 0;
+  let lastFsFeedPollAtMs = 0;
+  let cachedFsFeedResult = null;
+  let cachedFsLicMem = readStore('cachedLicV6', null);
+
+  async function fetchDirectFromFirestore(keyStr, forceRefresh) {
     if (!FIRESTORE_REST_BASE || !FIREBASE_WEB_KEY) return null;
+    if (!forceRefresh && Date.now() < firestoreQuotaBackoffUntilMs) {
+      return cachedFsFeedResult;
+    }
     const keyHash = await sha256KeyHex(keyStr);
     if (!keyHash) return null;
+
+    const sched = getCairoSched();
+    const nowMs = Date.now();
+    const secNow = new Date(nowMs + serverOffsetMs).getSeconds();
+    const hasPendingSticky = Boolean(activeTradeStickySig && activeTradeStickySig.status === 'PENDING');
+    const isCriticalWindow = hasPendingSticky || secNow >= 46 || secNow <= 10;
+
+    let minFeedIntervalMs = 60000;
+    if (!sched.marketOpen) {
+      minFeedIntervalMs = 300000;
+    } else if (!sched.inTradingWindow) {
+      minFeedIntervalMs = 60000;
+    } else if (sched.inMorningWarmup || sched.inEveningWarmup) {
+      minFeedIntervalMs = 10000;
+    } else if (isCriticalWindow) {
+      minFeedIntervalMs = 1400;
+    } else {
+      minFeedIntervalMs = 6000;
+    }
+
+    if (!forceRefresh && cachedFsFeedResult && (nowMs - lastFsFeedPollAtMs) < minFeedIntervalMs) {
+      return cachedFsFeedResult;
+    }
+
+    const licCacheValid = Boolean(
+      !forceRefresh &&
+      cachedFsLicMem &&
+      cachedFsLicMem.keyHash === keyHash &&
+      cachedFsLicMem.doc &&
+      cachedFsLicMem.doc.status === 'ACTIVE' &&
+      cachedFsLicMem.doc.active !== false &&
+      String(cachedFsLicMem.doc.expiryDate || '') >= sched.todayStr &&
+      (nowMs - Number(cachedFsLicMem.fetchedAtMs || 0)) < 30 * 60 * 1000
+    );
 
     const licUrl = `${FIRESTORE_REST_BASE}/robot_licenses/${keyHash}?key=${encodeURIComponent(FIREBASE_WEB_KEY)}`;
     const feedUrl = `${FIRESTORE_REST_BASE}/robot_feed/live?key=${encodeURIComponent(FIREBASE_WEB_KEY)}`;
 
-    const [licResp, feedResp] = await Promise.all([
-      requestJson(licUrl, 'GET'),
-      requestJson(feedUrl, 'GET')
-    ]);
+    let licResp = null;
+    let feedResp = null;
+    if (licCacheValid) {
+      feedResp = await requestJson(feedUrl, 'GET');
+    } else {
+      [licResp, feedResp] = await Promise.all([
+        requestJson(licUrl, 'GET'),
+        requestJson(feedUrl, 'GET')
+      ]);
+    }
 
-    if (licResp.status === 0 && feedResp.status === 0) {
+    if ((licResp && licResp.status === 429) || (feedResp && feedResp.status === 429)) {
+      firestoreQuotaBackoffUntilMs = Date.now() + 90000;
+      if (cachedFsFeedResult && cachedFsFeedResult.authorized) {
+        return cachedFsFeedResult;
+      }
       return null;
     }
-    if (licResp.status === 404 || (!licResp.ok && licResp.status === 403)) {
+
+    if ((!licResp || licResp.status === 0) && (!feedResp || feedResp.status === 0)) {
+      return null;
+    }
+    if (licResp && (licResp.status === 404 || (!licResp.ok && licResp.status === 403))) {
+      cachedFsLicMem = null;
+      writeStore('cachedLicV6', null);
       return {
         ok: false,
         authorized: false,
@@ -591,10 +647,16 @@
       };
     }
 
-    const licDoc = licResp.ok ? decodeFsDoc(licResp.data) : null;
+    const licDoc = licCacheValid
+      ? cachedFsLicMem.doc
+      : (licResp && licResp.ok ? decodeFsDoc(licResp.data) : null);
     if (!licDoc) return null;
 
-    const sched = getCairoSched();
+    if (!licCacheValid && licDoc) {
+      cachedFsLicMem = { keyHash, fetchedAtMs: Date.now(), doc: licDoc };
+      writeStore('cachedLicV6', cachedFsLicMem);
+    }
+
     if (licDoc.status === 'PENDING') {
       return { ok: false, authorized: false, error: 'حسابك قيد المراجعة وبانتظار مصادقة المشرف وتحديد خطتك وصلاحيتها.' };
     }
@@ -612,7 +674,7 @@
     const diffMs = new Date(`${expDate}T23:59:59Z`).getTime() - Date.now();
     const daysLeft = Math.max(0, Math.ceil(diffMs / 86400000));
 
-    const feedDoc = feedResp.ok ? decodeFsDoc(feedResp.data) : null;
+    const feedDoc = feedResp && feedResp.ok ? decodeFsDoc(feedResp.data) : null;
     let feedMeta = {};
     if (feedDoc && typeof feedDoc.payload === 'string') {
       try { feedMeta = JSON.parse(feedDoc.payload) || {}; } catch (_) {}
@@ -636,11 +698,11 @@
     const isTradingHours = useFeedSess ? Boolean(feedMeta.isTradingHours) : sched.inTradingWindow;
     const isLockedOutsideHours = useFeedSess ? Boolean(feedMeta.isLockedOutsideHours) : !sched.inTradingWindow;
 
-    const cloudDateMs = feedResp.serverDateMs || licResp.serverDateMs || null;
+    const cloudDateMs = (feedResp && feedResp.serverDateMs) || (licResp && licResp.serverDateMs) || null;
     const hasRecentExpressSync = Date.now() - lastExpressClockSyncMs < 120000;
     const skewedCloudClock = Boolean(!hasRecentExpressSync && cloudDateMs && Math.abs(cloudDateMs - Date.now()) >= 750);
 
-    return {
+    const payloadOut = {
       ok: true,
       authorized: true,
       source: 'cloud_firestore',
@@ -662,6 +724,9 @@
       },
       activeSignal
     };
+    lastFsFeedPollAtMs = Date.now();
+    cachedFsFeedResult = payloadOut;
+    return payloadOut;
   }
 
   function buildUniqueSelector(el) {
@@ -729,9 +794,14 @@
     return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]) };
   }
 
+  function isZadHudEl(el) {
+    if (!el || !el.closest) return false;
+    return Boolean(el.closest('#zad-fx-floating-hud') || el.closest('#zad-fx-detached-panel'));
+  }
+
   function analyzeTradeButtonCandidate(el) {
     if (!el || el.nodeType !== 1) return null;
-    if (el.closest('#zad-fx-floating-hud')) return null;
+    if (isZadHudEl(el)) return null;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return null;
     if (el.offsetParent === null) return null;
     const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
@@ -800,7 +870,7 @@
     if (pinnedSel) {
       try {
         const pinnedEl = document.querySelector(pinnedSel);
-        if (pinnedEl && !pinnedEl.closest('#zad-fx-floating-hud')) {
+        if (pinnedEl && !isZadHudEl(pinnedEl)) {
           const meta = analyzeTradeButtonCandidate(pinnedEl);
           if (meta && pinnedEl !== otherPinnedEl && isCandidateValidForDirection(meta, direction)) {
             return pinnedEl;
@@ -890,7 +960,7 @@
     // 1. Check active tab selectors in top bar (top <= 240)
     const activeNodes = Array.from(document.querySelectorAll('.tab.active, [role="tab"][aria-selected="true"], [class*="active"], [class*="Active"]'));
     for (const node of activeNodes) {
-      if (!node || node.closest('#zad-fx-floating-hud') || node.offsetParent === null) continue;
+      if (!node || isZadHudEl(node) || node.offsetParent === null) continue;
       const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
       if (!rect || rect.top < 0 || rect.top > 240) continue;
       const txt = (node.textContent || '').replace(/\s+/g, ' ').trim().toUpperCase();
@@ -902,7 +972,7 @@
     // 2. Check Quotex right-hand deal panel header (e.g. "EUR/JPY 90%" or "USD/CAD")
     const panelNodes = Array.from(document.querySelectorAll('div, span, p, a, button'));
     for (const node of panelNodes) {
-      if (!node || node.closest('#zad-fx-floating-hud') || node.offsetParent === null) continue;
+      if (!node || isZadHudEl(node) || node.offsetParent === null) continue;
       const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
       if (!rect || rect.left < dealLeft || rect.top < 45 || rect.top > 240 || rect.height > 70) continue;
       const txt = (node.textContent || '').replace(/\s+/g, ' ').trim().toUpperCase();
@@ -913,7 +983,7 @@
 
     // 3. Fallback: check top-bar tab carrying live $ badge (Quotex only puts "$ amount" badge on the active tab)
     for (const node of panelNodes) {
-      if (!node || node.closest('#zad-fx-floating-hud') || node.offsetParent === null) continue;
+      if (!node || isZadHudEl(node) || node.offsetParent === null) continue;
       const rect = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
       if (!rect || rect.top < 0 || rect.top > 155 || rect.left >= dealLeft || rect.height > 90) continue;
       const txt = (node.textContent || '').replace(/\s+/g, ' ').trim().toUpperCase();
@@ -952,7 +1022,7 @@
     let bestScore = -1;
 
     for (const el of rawNodes) {
-      if (!el || el.closest('#zad-fx-floating-hud') || el.offsetParent === null) continue;
+      if (!el || isZadHudEl(el) || el.offsetParent === null) continue;
       const clsStr = String(el.className || '');
       if (el.closest('[class*="close" i], [class*="remove" i]') || /close|remove|delete/i.test(clsStr)) continue;
 
@@ -974,7 +1044,7 @@
       let cur = el.parentElement;
       let steps = 0;
       while (cur && cur !== document.body && steps < 4) {
-        if (cur.closest('#zad-fx-floating-hud')) break;
+        if (isZadHudEl(cur)) break;
         const cTxt = (cur.textContent || '').replace(/\s+/g, ' ').trim().toUpperCase();
         const cMatches = cTxt.match(/[A-Z]{3}\s*\/\s*[A-Z]{3}/g);
         const cRect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
@@ -995,7 +1065,7 @@
         steps++;
       }
 
-      if (target.closest('#zad-fx-floating-hud')) continue;
+      if (isZadHudEl(target)) continue;
       const tRect = target.getBoundingClientRect ? target.getBoundingClientRect() : rect;
       if (tRect.left >= dealLeft && tRect.top >= 50) continue;
 
@@ -1036,7 +1106,7 @@
     // Check if Quotex Time box is already set to 00:01:00 / 01:00 / 1m — avoid clicking and popping open dropdown
     const displayNodes = Array.from(document.querySelectorAll('[class*="expiration"], [class*="time"], .input-control__dropdown'));
     for (const dn of displayNodes) {
-      if (dn.closest('#zad-fx-floating-hud') || dn.offsetParent === null) continue;
+      if (isZadHudEl(dn) || dn.offsetParent === null) continue;
       const t = (dn.textContent || '').replace(/\s+/g, ' ').trim();
       if (/^(00:01:00|01:00|1m|1\s*min)$/i.test(t)) {
         return;
@@ -1044,7 +1114,7 @@
     }
     const timeCandidates = Array.from(document.querySelectorAll('[class*="expiration"] button, [class*="time-select"] button, .input-control__dropdown button'));
     for (const el of timeCandidates) {
-      if (el.closest('#zad-fx-floating-hud') || el.offsetParent === null) continue;
+      if (isZadHudEl(el) || el.offsetParent === null) continue;
       const txt = (el.textContent || '').trim();
       if (/^(00:01:00|01:00|1m|1\s*min)$/i.test(txt)) {
         simulateRealClick(el);
@@ -1064,7 +1134,7 @@
   document.addEventListener('click', (e) => {
     if (pinStep === 0) return;
     const target = e.target;
-    if (!target || (target.closest && target.closest('#zad-fx-floating-hud'))) return;
+    if (!target || isZadHudEl(target)) return;
     const btn = (target.closest && target.closest('button, [role="button"]')) || target;
     e.preventDefault();
     e.stopPropagation();
@@ -1128,8 +1198,35 @@
   const root = document.createElement('div');
   root.id = 'zad-fx-floating-hud';
   root.dir = 'rtl';
-  root.style.cssText = 'position:fixed;bottom:22px;left:22px;z-index:2147483647;width:266px;background:rgba(11,15,23,0.96);backdrop-filter:blur(10px);color:#f8fafc;border:1.5px solid rgba(16,185,129,0.88);border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,0.88),0 0 24px rgba(16,185,129,0.28);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:11px;user-select:none;overflow:hidden;';
+  root.style.cssText = 'position:fixed;bottom:14px;left:16px;z-index:2147483647;width:274px;max-height:calc(100vh - 24px);overflow-y:auto;background:rgba(11,15,23,0.96);backdrop-filter:blur(10px);color:#f8fafc;border:1.5px solid rgba(16,185,129,0.88);border-radius:12px;box-shadow:0 16px 40px rgba(0,0,0,0.88),0 0 20px rgba(16,185,129,0.24);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:10.5px;user-select:none;';
   document.body.appendChild(root);
+
+  const detachedPanel = document.createElement('div');
+  detachedPanel.id = 'zad-fx-detached-panel';
+  detachedPanel.dir = 'rtl';
+  detachedPanel.style.cssText = 'display:none;position:fixed;z-index:2147483647;width:254px;background:rgba(11,15,23,0.97);backdrop-filter:blur(12px);color:#f8fafc;border:1.5px solid rgba(56,189,248,0.75);border-radius:11px;box-shadow:0 16px 38px rgba(0,0,0,0.9),0 0 18px rgba(56,189,248,0.2);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:10px;user-select:none;overflow:hidden;';
+  document.body.appendChild(detachedPanel);
+
+  function positionDetachedPanel() {
+    if (detachedPanel.style.display === 'none') return;
+    const rect = root.getBoundingClientRect();
+    const winW = window.innerWidth || 1200;
+    const winH = window.innerHeight || 800;
+    const panelW = 254;
+    const panelH = detachedPanel.offsetHeight || 160;
+    let leftPos = rect.right + 10;
+    let topPos = Math.max(8, Math.min(winH - panelH - 12, rect.bottom - panelH));
+    if (leftPos + panelW > winW - 8) {
+      if (rect.left - panelW - 10 >= 8) {
+        leftPos = rect.left - panelW - 10;
+      } else {
+        leftPos = Math.max(8, Math.min(winW - panelW - 8, rect.left));
+        topPos = Math.max(8, rect.top - panelH - 8);
+      }
+    }
+    detachedPanel.style.left = leftPos + 'px';
+    detachedPanel.style.top = topPos + 'px';
+  }
 
   const restorePill = document.createElement('button');
   restorePill.textContent = '🤖 إظهار روبوت ZAD FX';
@@ -1153,6 +1250,7 @@
       const onMove = (ev) => {
         dragPos = { x: initX + (ev.clientX - startX), y: initY + (ev.clientY - startY) };
         root.style.transform = `translate(${dragPos.x}px, ${dragPos.y}px)`;
+        positionDetachedPanel();
       };
       const onUp = () => {
         window.removeEventListener('mousemove', onMove);
@@ -1420,49 +1518,49 @@
 
     let statusLineHtml = '';
     if (!apiKey) {
-      statusLineHtml = '<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;">🟡 غير متصل — أدخل مفتاح العضو</span>';
+      statusLineHtml = '<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;">🟡 غير متصل — أدخل مفتاح العضو</span>';
     } else if (isCheckingKey && !feed) {
-      statusLineHtml = '<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);color:#38bdf8;">🟡 جاري الفحص والتحقق الآن...</span>';
+      statusLineHtml = '<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);color:#38bdf8;">🟡 جاري الفحص والتحقق الآن...</span>';
     } else if (lastConnError && !isAuth) {
-      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);color:#f87171;">🔴 غير متصل — ${esc(lastConnError)}</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);color:#f87171;">🔴 غير متصل — ${esc(lastConnError)}</span>`;
     } else if (!feed) {
-      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;">🟡 جاري الاتصال بالسيرفر...</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;">🟡 جاري الاتصال بالسيرفر...</span>`;
     } else if (!isAuth) {
-      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);color:#f87171;">🔴 غير متصل — ${esc(feed.error || 'غير مصرح له')}</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.45);color:#f87171;">🔴 غير متصل — ${esc(feed.error || 'غير مصرح له')}</span>`;
     } else {
-      statusLineHtml = `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.5);color:#34d399;">🟢 متصل — تم التحقق (${esc(shortOriginHost.slice(0, 20))})</span>`;
+      statusLineHtml = `<span style="display:inline-block;padding:1px 7px;border-radius:999px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.5);color:#34d399;">🟢 متصل — تم التحقق (${esc(shortOriginHost.slice(0, 20))})</span>`;
     }
 
     let signalHtml = '';
     if (!apiKey) {
-      signalHtml = '<div style="padding:10px;background:#09121d;border:1px solid #6366f1;border-radius:10px;text-align:center;color:#c7d2fe;font-size:10.5px;">🔑 اضغط زر <b>🔑 ID</b> وأدخل مفتاح العضو (API Key) للبدء</div>';
+      signalHtml = '<div style="padding:7px;background:#09121d;border:1px solid #6366f1;border-radius:8px;text-align:center;color:#c7d2fe;font-size:10px;">🔑 اضغط زر <b>🔑 ID</b> وأدخل مفتاح العضو (API Key) للبدء</div>';
     } else if (!feed && lastConnError) {
       signalHtml = `
-        <div style="padding:9px;background:#450a0a;border:1px solid #ef4444;border-radius:10px;text-align:center;color:#fecaca;font-size:10px;line-height:1.5;">
+        <div style="padding:6px;background:#450a0a;border:1px solid #ef4444;border-radius:8px;text-align:center;color:#fecaca;font-size:9.5px;line-height:1.35;">
           <div>❌ ${esc(lastConnError)}</div>
-          <div style="margin-top:4px;color:#fde68a;font-size:9px;">تحقق من اتصال الإنترنت أو اضغط 🔑 ID للتأكد من مفتاح العضو.</div>
+          <div style="margin-top:2px;color:#fde68a;font-size:8.5px;">تحقق من اتصال الإنترنت أو اضغط 🔑 ID للتأكد من مفتاح العضو.</div>
         </div>`;
     } else if (!feed) {
-      signalHtml = `<div style="padding:10px;background:#09121d;border:1px solid #334155;border-radius:10px;text-align:center;color:#94a3b8;font-size:10.5px;">${isCheckingKey ? '🔍 جاري التحقق من صلاحية المفتاح في قاعدة البيانات...' : '📡 جاري الاتصال والمزامنة مع السيرفر...'}</div>`;
+      signalHtml = `<div style="padding:7px;background:#09121d;border:1px solid #334155;border-radius:8px;text-align:center;color:#94a3b8;font-size:10px;">${isCheckingKey ? '🔍 جاري التحقق من صلاحية المفتاح في قاعدة البيانات...' : '📡 جاري الاتصال والمزامنة مع السيرفر...'}</div>`;
     } else if (!isAuth) {
       signalHtml = `
-        <div style="padding:10px;background:#450a0a;border:1px solid #ef4444;border-radius:10px;text-align:center;color:#fecaca;font-size:10.5px;line-height:1.5;">
+        <div style="padding:7px;background:#450a0a;border:1px solid #ef4444;border-radius:8px;text-align:center;color:#fecaca;font-size:10px;line-height:1.35;">
           <div>❌ ${esc(feed.error || 'مفتاح العضو غير مصرح له')}</div>
-          <button id="zad-btn-rekey" style="margin-top:6px;padding:4px 10px;border-radius:6px;border:1px solid #fbbf24;background:#0f172a;color:#fbbf24;font-weight:800;font-size:9.5px;cursor:pointer;">🔑 تعديل / إعادة إدخال المفتاح</button>
+          <button id="zad-btn-rekey" style="margin-top:4px;padding:3px 8px;border-radius:5px;border:1px solid #fbbf24;background:#0f172a;color:#fbbf24;font-weight:800;font-size:9px;cursor:pointer;">🔑 تعديل / إعادة إدخال المفتاح</button>
         </div>`;
     } else if (!feed.marketOpen) {
       signalHtml = `
-        <div style="padding:10px;background:#09121d;border:1px solid rgba(239,68,68,0.5);border-radius:10px;text-align:center;">
-          <div style="color:#fca5a5;font-weight:900;font-size:11px;">⏸️ السوق مغلق (عطلة أسبوعية)</div>
-          <div style="color:#94a3b8;font-size:9.5px;margin-top:3px;">يُستأنف التداول مع افتتاح الأسواق العالمية</div>
+        <div style="padding:7px;background:#09121d;border:1px solid rgba(239,68,68,0.5);border-radius:8px;text-align:center;">
+          <div style="color:#fca5a5;font-weight:900;font-size:10.5px;">⏸️ السوق مغلق (عطلة أسبوعية)</div>
+          <div style="color:#94a3b8;font-size:9px;margin-top:2px;">يُستأنف التداول مع افتتاح الأسواق العالمية</div>
         </div>`;
     } else if (sig && (sig.status === 'WIN' || sig.status === 'LOSS')) {
       const isWin = sig.status === 'WIN';
       signalHtml = `
-        <div style="padding:10px;background:${isWin ? 'linear-gradient(135deg,#064e3b,#022c22)' : 'linear-gradient(135deg,#7f1d1d,#450a0a)'};border:1.5px solid ${isWin ? '#34d399' : '#f87171'};border-radius:10px;text-align:center;box-shadow:0 0 16px ${isWin ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)'};">
-          <div style="font-size:13px;font-weight:900;color:#fff;">${isWin ? '✅ ربح مباشر (WIN)' : '❌ خسارة (LOSS)'}</div>
-          <div style="font-size:10.5px;color:#e2e8f0;margin-top:3px;font-family:monospace;">${esc(sig.asset)} • ${esc(sig.entryTime)} (${sig.direction === 'CALL' ? 'صعود 🟢' : 'هبوط 🔴'})</div>
-          <div style="margin-top:5px;font-size:9.5px;color:${isWin ? '#6ee7b7' : '#fca5a5'};">اكتملت الصفقة — العودة للمسح خلال ثوانٍ</div>
+        <div style="padding:7px;background:${isWin ? 'linear-gradient(135deg,#064e3b,#022c22)' : 'linear-gradient(135deg,#7f1d1d,#450a0a)'};border:1.5px solid ${isWin ? '#34d399' : '#f87171'};border-radius:8px;text-align:center;box-shadow:0 0 12px ${isWin ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)'};">
+          <div style="font-size:12px;font-weight:900;color:#fff;">${isWin ? '✅ ربح مباشر (WIN)' : '❌ خسارة (LOSS)'}</div>
+          <div style="font-size:10px;color:#e2e8f0;margin-top:2px;font-family:monospace;">${esc(sig.asset)} • ${esc(sig.entryTime)} (${sig.direction === 'CALL' ? 'صعود 🟢' : 'هبوط 🔴'})</div>
+          <div style="margin-top:2px;font-size:9px;color:${isWin ? '#6ee7b7' : '#fca5a5'};">اكتملت الصفقة — العودة للمسح خلال ثوانٍ</div>
         </div>`;
     } else if (sig && sig.status === 'PENDING' && secsToEntry <= 0 && secsToEntry >= -65) {
       const isCall = sig.direction === 'CALL';
@@ -1471,60 +1569,60 @@
       const progressPct = Math.round((elapsedSec / 60) * 100);
       const wasExecuted = executedSignals.has(sig.id);
       signalHtml = `
-        <div style="padding:9px;background:linear-gradient(145deg,#022c22,#071324);border:1.5px solid ${isCall ? '#10b981' : '#ef4444'};border-radius:10px;box-shadow:0 0 16px ${isCall ? 'rgba(16,185,129,0.32)' : 'rgba(239,68,68,0.28)'};">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-            <span style="color:#6ee7b7;font-weight:900;font-size:10.5px;">⚡ الصفقة جارية بالمنصة</span>
-            <span style="padding:1px 6px;border-radius:5px;background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.5);color:#34d399;font-size:9px;font-weight:800;">M1 (60ث)</span>
+        <div style="padding:6px 7px;background:linear-gradient(145deg,#022c22,#071324);border:1.5px solid ${isCall ? '#10b981' : '#ef4444'};border-radius:8px;box-shadow:0 0 12px ${isCall ? 'rgba(16,185,129,0.28)' : 'rgba(239,68,68,0.25)'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+            <span style="color:#6ee7b7;font-weight:900;font-size:10px;">⚡ الصفقة جارية بالمنصة</span>
+            <span style="padding:1px 5px;border-radius:4px;background:rgba(16,185,129,0.2);border:1px solid rgba(16,185,129,0.5);color:#34d399;font-size:8.5px;font-weight:800;">M1 (60ث)</span>
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;background:rgba(0,0,0,0.45);padding:5px 7px;border-radius:7px;margin-bottom:6px;">
-            <span style="font-size:12px;font-weight:900;color:#38bdf8;font-family:monospace;">${esc(sig.asset)}</span>
-            <span style="padding:2px 7px;border-radius:5px;font-weight:900;background:${isCall ? '#10b981' : '#ef4444'};color:#020617;font-size:10px;">${isCall ? 'صعود CALL 🟢' : 'هبوط PUT 🔴'}</span>
+          <div style="display:flex;justify-content:space-between;align-items:center;background:rgba(0,0,0,0.45);padding:3px 6px;border-radius:6px;margin-bottom:3px;">
+            <span style="font-size:11px;font-weight:900;color:#38bdf8;font-family:monospace;">${esc(sig.asset)}</span>
+            <span style="padding:1px 6px;border-radius:4px;font-weight:900;background:${isCall ? '#10b981' : '#ef4444'};color:#020617;font-size:9.5px;">${isCall ? 'صعود CALL 🟢' : 'هبوط PUT 🔴'}</span>
           </div>
-          <div style="display:flex;justify-content:space-between;font-size:9px;color:#94a3b8;margin-bottom:4px;">
+          <div style="display:flex;justify-content:space-between;font-size:8.5px;color:#94a3b8;margin-bottom:3px;">
             <span style="color:#34d399;font-weight:700;">① دخول (${esc(sig.entryTime)}) ✓</span>
             <span style="color:#fbbf24;font-weight:800;">② سريان الصفقة ⏳</span>
             <span>③ الإغلاق</span>
           </div>
-          <div style="width:100%;height:7px;background:#0f172a;border-radius:999px;overflow:hidden;border:1px solid #1e293b;margin-bottom:6px;">
+          <div style="width:100%;height:5px;background:#0f172a;border-radius:999px;overflow:hidden;border:1px solid #1e293b;margin-bottom:4px;">
             <div style="width:${progressPct}%;height:100%;background:${isCall ? 'linear-gradient(90deg,#10b981,#34d399)' : 'linear-gradient(90deg,#ef4444,#fb7185)'};transition:width 0.4s linear;"></div>
           </div>
-          <div style="padding:5px;background:#041e18;border:1px solid rgba(16,185,129,0.5);border-radius:7px;text-align:center;">
-            <div style="font-size:9.5px;color:#a7f3d0;">⏳ متبقي على إغلاق الشمعة:</div>
-            <div style="font-size:14px;font-weight:900;color:#fbbf24;font-family:monospace;">${remainingSec} ثانية</div>
+          <div style="padding:3px 5px;background:#041e18;border:1px solid rgba(16,185,129,0.5);border-radius:6px;display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:9px;color:#a7f3d0;">⏳ متبقي للإغلاق:</span>
+            <b style="font-size:12px;font-weight:900;color:#fbbf24;font-family:monospace;">${remainingSec} ثانية</b>
           </div>
-          <div style="margin-top:4px;text-align:center;font-size:9px;color:#94a3b8;">${wasExecuted ? '✅ تم فتح الصفقة آلياً بقيمة $' + stakeUsd : '📊 راقب نتيجة الصفقة على الشارت'}</div>
+          <div style="margin-top:3px;text-align:center;font-size:8.5px;color:#94a3b8;">${wasExecuted ? '✅ تم فتح الصفقة آلياً بقيمة $' + stakeUsd : '📊 راقب نتيجة الصفقة على الشارت'}</div>
         </div>`;
     } else if (sig && sig.status === 'PENDING') {
       const isCall = sig.direction === 'CALL';
       const prepPct = Math.min(100, Math.max(8, Math.round(((60 - Math.min(60, Math.max(0, secsToEntry))) / 60) * 100)));
       signalHtml = `
-        <div style="padding:9px;background:${isCall ? 'rgba(6,78,59,0.48)' : 'rgba(127,29,29,0.48)'};border:1.5px solid ${isCall ? '#10b981' : '#ef4444'};border-radius:10px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+        <div style="padding:6px 7px;background:${isCall ? 'rgba(6,78,59,0.48)' : 'rgba(127,29,29,0.48)'};border:1.5px solid ${isCall ? '#10b981' : '#ef4444'};border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
             <div style="display:flex;align-items:center;gap:4px;">
-              <strong style="font-size:13px;color:#fff;font-family:monospace;">${esc(sig.asset)}</strong>
-              <span style="padding:1px 5px;border-radius:4px;background:#022c22;border:1px solid #065f46;color:#6ee7b7;font-size:8.5px;font-weight:700;">مؤكدة 🎯</span>
+              <strong style="font-size:12px;color:#fff;font-family:monospace;">${esc(sig.asset)}</strong>
+              <span style="padding:1px 4px;border-radius:4px;background:#022c22;border:1px solid #065f46;color:#6ee7b7;font-size:8px;font-weight:700;">مؤكدة 🎯</span>
             </div>
-            <span style="padding:2px 7px;border-radius:5px;font-weight:900;background:${isCall ? '#10b981' : '#ef4444'};color:#020617;font-size:10px;">${isCall ? 'صعود CALL 🟢' : 'هبوط PUT 🔴'}</span>
+            <span style="padding:1px 6px;border-radius:4px;font-weight:900;background:${isCall ? '#10b981' : '#ef4444'};color:#020617;font-size:9.5px;">${isCall ? 'صعود CALL 🟢' : 'هبوط PUT 🔴'}</span>
           </div>
-          <div style="display:flex;justify-content:space-between;font-size:9px;color:#cbd5e1;margin-bottom:4px;">
+          <div style="display:flex;justify-content:space-between;font-size:8.5px;color:#cbd5e1;margin-bottom:3px;">
             <span style="color:#34d399;">① رصد ✓</span>
             <span style="color:#38bdf8;">② تجهيز الزوج/M1 ✓</span>
             <span style="color:#fbbf24;font-weight:800;">③ الدخول :00 ⏳</span>
           </div>
-          <div style="width:100%;height:6px;background:#0f172a;border-radius:999px;overflow:hidden;border:1px solid #1e293b;margin-bottom:5px;">
+          <div style="width:100%;height:5px;background:#0f172a;border-radius:999px;overflow:hidden;border:1px solid #1e293b;margin-bottom:3px;">
             <div style="width:${prepPct}%;height:100%;background:#fbbf24;transition:width 0.4s linear;"></div>
           </div>
-          <div style="display:flex;justify-content:space-between;font-size:10px;color:#e2e8f0;margin-bottom:4px;">
+          <div style="display:flex;justify-content:space-between;font-size:9.5px;color:#e2e8f0;margin-bottom:3px;">
             <span>الدخول: <b style="color:#fbbf24;font-family:monospace;">${esc(sig.entryTime)}</b></span>
             <span>⏳ بدء بعد <b style="color:#38bdf8;font-family:monospace;">${Math.max(0, secsToEntry)}ث</b></span>
           </div>
-          <div style="padding:4px;background:rgba(2,44,34,0.6);border:1px solid rgba(16,185,129,0.35);border-radius:6px;text-align:center;font-size:9.5px;color:#6ee7b7;font-weight:700;">
+          <div style="padding:3px;background:rgba(2,44,34,0.6);border:1px solid rgba(16,185,129,0.35);border-radius:5px;text-align:center;font-size:9px;color:#6ee7b7;font-weight:700;">
             🎯 جاهز للتنفيذ (${tradeMode === 'AUTO' ? 'آلياً' : 'يدوياً'}) عند ثانية :00
           </div>
         </div>`;
     } else if (feed.isLockedOutsideHours) {
       signalHtml = `
-        <div style="padding:10px;background:#09121d;border:1px solid rgba(245,158,11,0.5);border-radius:10px;text-align:center;color:#fde68a;font-size:10.5px;line-height:1.45;">
+        <div style="padding:7px;background:#09121d;border:1px solid rgba(245,158,11,0.5);border-radius:8px;text-align:center;color:#fde68a;font-size:9.5px;line-height:1.35;">
           ⏸️ ${esc(feed.tradingHoursMessage || feed.lockReason || 'الروبوت في فترة استراحة مجدولة')}
         </div>`;
     } else {
@@ -1534,25 +1632,25 @@
         ? (feed.warmupReason || feed.tradingHoursMessage || 'فترة الاستعداد — سيتم بث الإشارة قريبا')
         : 'سيتم بث الإشارة قريبا';
       signalHtml = `
-        <div id="zad-radar-card" style="position:relative;padding:12px 10px 10px;background:linear-gradient(155deg,#05070c 0%,#0b0f17 58%,#1a060b 100%);border:1.5px solid rgba(239,68,68,0.58);border-radius:12px;text-align:center;overflow:hidden;box-shadow:0 6px 22px rgba(0,0,0,0.65),inset 0 0 18px rgba(239,68,68,0.12);">
-          <div style="position:relative;width:72px;height:72px;margin:0 auto 8px;display:flex;align-items:center;justify-content:center;">
+        <div id="zad-radar-card" style="position:relative;padding:9px 9px 7px;background:linear-gradient(155deg,#05070c 0%,#0b0f17 58%,#1a060b 100%);border:1.5px solid rgba(239,68,68,0.58);border-radius:10px;text-align:center;overflow:hidden;box-shadow:0 5px 18px rgba(0,0,0,0.65),inset 0 0 15px rgba(239,68,68,0.12);">
+          <div style="position:relative;width:62px;height:62px;margin:0 auto 5px;display:flex;align-items:center;justify-content:center;">
             <div style="position:absolute;inset:2px;border-radius:50%;border:1.5px solid rgba(239,68,68,0.85);animation:zadRadarHalo 2.2s ease-out infinite;pointer-events:none;"></div>
             <div style="position:absolute;inset:0;border-radius:50%;border:1px solid rgba(239,68,68,0.25);pointer-events:none;"></div>
-            <div style="position:absolute;inset:6px;border-radius:50%;border:1.5px dashed rgba(239,68,68,0.78);animation:zadRadarSpin 10s linear infinite;pointer-events:none;"></div>
-            <div style="position:relative;width:44px;height:44px;border-radius:50%;border:2.5px solid #ef4444;background:radial-gradient(circle,#16060b 0%,#05070c 85%);display:flex;align-items:center;justify-content:center;animation:zadRadarPulse 2.2s ease-in-out infinite;">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="animation:zadRadarIconGlow 2.2s ease-in-out infinite;">
+            <div style="position:absolute;inset:5px;border-radius:50%;border:1.5px dashed rgba(239,68,68,0.78);animation:zadRadarSpin 10s linear infinite;pointer-events:none;"></div>
+            <div style="position:relative;width:38px;height:38px;border-radius:50%;border:2.5px solid #ef4444;background:radial-gradient(circle,#16060b 0%,#05070c 85%);display:flex;align-items:center;justify-content:center;animation:zadRadarPulse 2.2s ease-in-out infinite;">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" style="animation:zadRadarIconGlow 2.2s ease-in-out infinite;">
                 <polyline points="4 16 9 11 13 14 20 7"></polyline>
                 <polyline points="16 7 20 7 20 11"></polyline>
               </svg>
             </div>
           </div>
-          <div style="color:#ffffff;font-weight:900;font-size:13.5px;line-height:1.25;text-shadow:0 1px 6px rgba(0,0,0,0.65);">جاري المسح</div>
-          <div style="color:#fca5a5;font-weight:700;font-size:10px;margin-top:2px;opacity:0.95;">${esc(scanSubtitle)}</div>
-          <div style="position:relative;width:100%;height:5px;background:rgba(5,7,12,0.92);border-radius:999px;overflow:hidden;border:1px solid rgba(239,68,68,0.38);margin:8px 0 6px;">
+          <div style="color:#ffffff;font-weight:900;font-size:12.5px;line-height:1.2;text-shadow:0 1px 6px rgba(0,0,0,0.65);">جاري المسح</div>
+          <div style="color:#fca5a5;font-weight:700;font-size:9px;margin-top:2px;opacity:0.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(scanSubtitle)}">${esc(scanSubtitle)}</div>
+          <div style="position:relative;width:100%;height:4px;background:rgba(5,7,12,0.92);border-radius:999px;overflow:hidden;border:1px solid rgba(239,68,68,0.38);margin:6px 0 4px;">
             <div id="zad-radar-bar-fill" style="width:${scanPct}%;height:100%;background:linear-gradient(90deg,#ef4444,#38bdf8,#ef4444);border-radius:999px;transition:width 0.45s linear;box-shadow:0 0 8px rgba(239,68,68,0.75);"></div>
             <div style="position:absolute;top:0;bottom:0;width:36%;background:linear-gradient(90deg,transparent,rgba(255,255,255,0.5),transparent);animation:zadRadarSweep 1.7s linear infinite;"></div>
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;font-size:9.5px;color:#cbd5e1;padding:0 2px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:8.5px;color:#cbd5e1;padding:0 2px;">
             <span>⏳ الشمعة: <b id="zad-radar-countdown" style="color:#ffffff;font-family:monospace;">${candleLeft}ث</b></span>
             <span style="color:#fca5a5;font-weight:700;">التنفيذ: ${tradeMode === 'AUTO' ? '🤖 آلياً' : '🖐️ يدوياً'}</span>
           </div>
@@ -1567,109 +1665,138 @@
       : 'غير متصل';
 
     root.innerHTML = `
-      <div id="zad-hud-hdr" style="padding:7px 9px;background:linear-gradient(90deg,#022c22,#0f172a);border-bottom:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;cursor:move;gap:4px;">
-        <div style="display:flex;align-items:center;gap:5px;min-width:0;">
-          <span style="width:7px;height:7px;border-radius:999px;background:${isAuth ? '#10b981' : (lastConnError ? '#ef4444' : '#f59e0b')};flex-shrink:0;box-shadow:0 0 6px ${isAuth ? '#10b981' : '#f59e0b'};"></span>
-          <strong style="font-size:11px;color:#fff;white-space:nowrap;">روبوت ZAD FX</strong>
-          <span style="padding:1px 4px;border-radius:4px;background:#78350f;border:1px solid #b45309;color:#fde68a;font-size:8.5px;font-weight:800;">v6.2</span>
-          <span style="padding:1px 4px;border-radius:4px;background:#0c4a6e;border:1px solid #0369a1;color:#7dd3fc;font-size:8.5px;font-weight:700;">عام + المنصات</span>
+      <div id="zad-hud-hdr" style="padding:5px 7px;background:linear-gradient(90deg,#022c22,#0f172a);border-bottom:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;cursor:move;gap:3px;">
+        <div style="display:flex;align-items:center;gap:4px;min-width:0;">
+          <span style="width:6px;height:6px;border-radius:999px;background:${isAuth ? '#10b981' : (lastConnError ? '#ef4444' : '#f59e0b')};flex-shrink:0;box-shadow:0 0 6px ${isAuth ? '#10b981' : '#f59e0b'};"></span>
+          <strong style="font-size:10px;color:#fff;white-space:nowrap;">روبوت ZAD FX</strong>
+          <span style="padding:0px 4px;border-radius:4px;background:#78350f;border:1px solid #b45309;color:#fde68a;font-size:8px;font-weight:800;">v6.3</span>
         </div>
-        <div style="display:flex;align-items:center;gap:3px;flex-shrink:0;">
-          <button id="zad-btn-info" title="معلومات" style="padding:2px 5px;border-radius:4px;border:1px solid #334155;background:${showInfoPanel ? '#0ea5e9' : '#1e293b'};color:${showInfoPanel ? '#020617' : '#7dd3fc'};font-size:9px;font-weight:700;cursor:pointer;">ℹ️ info</button>
-          <button id="zad-btn-quran" title="القرآن الكريم — ماهر المعيقلي" style="padding:2px 5px;border-radius:4px;border:1px solid #065f46;background:${showQuranBar ? '#10b981' : '#022c22'};color:${showQuranBar ? '#020617' : '#6ee7b7'};font-size:9px;font-weight:700;cursor:pointer;">🎧 قرآن</button>
-          <button id="zad-btn-min" style="padding:2px 5px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:9px;font-weight:700;cursor:pointer;">${minimized ? '+' : '−'}</button>
-          <button id="zad-btn-close" style="padding:1px 4px;border:none;background:transparent;color:#94a3b8;font-size:12px;font-weight:700;cursor:pointer;">✕</button>
+        <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
+          <button id="zad-btn-tools" title="اختبار أزرار المنصة" style="padding:1px 4px;border-radius:4px;border:1px solid ${showToolsPanel ? '#38bdf8' : '#334155'};background:${showToolsPanel ? '#0ea5e9' : '#1e293b'};color:${showToolsPanel ? '#020617' : '#bae6fd'};font-size:8.5px;font-weight:700;cursor:pointer;white-space:nowrap;">🛠️ اختبار</button>
+          <button id="zad-btn-info" title="معلومات" style="padding:1px 4px;border-radius:4px;border:1px solid ${showInfoPanel ? '#38bdf8' : '#334155'};background:${showInfoPanel ? '#0ea5e9' : '#1e293b'};color:${showInfoPanel ? '#020617' : '#7dd3fc'};font-size:8.5px;font-weight:700;cursor:pointer;white-space:nowrap;">ℹ️ info</button>
+          <button id="zad-btn-quran" title="القرآن الكريم — ماهر المعيقلي" style="padding:1px 4px;border-radius:4px;border:1px solid #065f46;background:${showQuranBar ? '#10b981' : '#022c22'};color:${showQuranBar ? '#020617' : '#6ee7b7'};font-size:8.5px;font-weight:700;cursor:pointer;white-space:nowrap;">🎧 قرآن</button>
+          <button id="zad-btn-min" style="padding:1px 5px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:8.5px;font-weight:700;cursor:pointer;">${minimized ? '+' : '−'}</button>
+          <button id="zad-btn-close" style="padding:0px 3px;border:none;background:transparent;color:#94a3b8;font-size:11px;font-weight:700;cursor:pointer;">✕</button>
         </div>
       </div>
       ${minimized ? `
-        <div style="padding:7px 10px;display:flex;justify-content:space-between;font-size:10.5px;">
+        <div style="padding:5px 8px;display:flex;justify-content:space-between;font-size:10px;">
           <span>${tradeMode === 'AUTO' ? '🤖 آلي' : '🖐️ يدوي'}</span>
           <span style="color:#34d399;font-family:monospace;">✅ ${winsCount} | ❌ ${lossesCount} (${rate}%)</span>
         </div>` : `
-        <div style="padding:8px;display:flex;flex-direction:column;gap:7px;">
-          ${showInfoPanel ? `
-            <div style="padding:7px 8px;background:#0f172a;border:1px solid rgba(14,165,233,0.45);border-radius:8px;font-size:9.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:3px;">
-              <div style="display:flex;justify-content:space-between;"><span>🌐 الموقع:</span><a href="https://fx.zadtoo.com" target="_blank" style="color:#34d399;font-weight:700;text-decoration:none;">fx.zadtoo.com</a></div>
-              <div style="display:flex;justify-content:space-between;"><span>📢 القناة:</span><a href="https://t.me/ZadNBFX" target="_blank" style="color:#38bdf8;font-weight:700;text-decoration:none;">@ZadNBFX</a></div>
-              <div style="display:flex;justify-content:space-between;border-top:1px solid #1e293b;padding-top:3px;"><span>👨‍💻 برمجة:</span><strong style="color:#fbbf24;">Nabil Barakat</strong></div>
-            </div>` : ''}
-
+        <div style="padding:5px 6px;display:flex;flex-direction:column;gap:4px;">
           ${showQuranBar ? `
-            <div style="padding:5px 7px;background:linear-gradient(90deg,#022c22,#0f172a);border:1px solid rgba(16,185,129,0.5);border-radius:7px;display:flex;justify-content:space-between;align-items:center;font-size:9.5px;">
+            <div style="padding:4px 6px;background:linear-gradient(90deg,#022c22,#0f172a);border:1px solid rgba(16,185,129,0.5);border-radius:6px;display:flex;justify-content:space-between;align-items:center;font-size:9px;">
               <span style="color:#a7f3d0;font-weight:800;">📖 الشيخ ماهر المعيقلي</span>
               <div style="display:flex;gap:4px;">
-                <button id="zad-quran-play" style="padding:1px 6px;border-radius:4px;border:none;background:#059669;color:#fff;font-size:9px;cursor:pointer;">${isQuranPlaying ? '⏸️' : '▶️'}</button>
-                <button id="zad-quran-stop" style="border:none;background:transparent;color:#94a3b8;font-size:10px;cursor:pointer;">✕</button>
+                <button id="zad-quran-play" style="padding:1px 5px;border-radius:4px;border:none;background:#059669;color:#fff;font-size:8.5px;cursor:pointer;">${isQuranPlaying ? '⏸️' : '▶️'}</button>
+                <button id="zad-quran-stop" style="border:none;background:transparent;color:#94a3b8;font-size:9.5px;cursor:pointer;">✕</button>
               </div>
             </div>` : ''}
 
-          <div style="padding:6px 8px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:10px;">
+          <div style="padding:4px 6px;background:#0f172a;border:1px solid #1e293b;border-radius:7px;display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:9.5px;">
             <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
               <span style="color:#94a3b8;">العضو: </span>
               <strong style="color:#fbbf24;">${esc(memberName)}</strong>
             </div>
-            <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-              <span style="color:${isAuth ? '#34d399' : '#f87171'};font-weight:800;font-size:9.5px;">${esc(validityLabel)}</span>
-              <button id="zad-btn-key" style="padding:2px 6px;border-radius:5px;border:1px solid #334155;background:#1e293b;color:#38bdf8;font-size:9.5px;font-weight:800;cursor:pointer;">🔑 ID</button>
+            <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+              <span style="color:${isAuth ? '#34d399' : '#f87171'};font-weight:800;font-size:9px;">${esc(validityLabel)}</span>
+              <button id="zad-btn-key" style="padding:1px 5px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#38bdf8;font-size:9px;font-weight:800;cursor:pointer;">🔑 ID</button>
             </div>
           </div>
 
           ${showKeyPanel ? `
-            <div style="padding:8px;background:#0f172a;border:1px solid #334155;border-radius:8px;display:flex;flex-direction:column;gap:6px;">
-              <label style="font-size:9.5px;color:#cbd5e1;font-weight:700;">مفتاح العضو (API Key):</label>
-              <input id="zad-inp-key" dir="ltr" value="${esc(apiKey)}" placeholder="QX-ZAD-XXXX-XXXX-XXXX" style="width:100%;box-sizing:border-box;padding:5px 7px;background:#020617;border:1px solid #475569;border-radius:6px;color:#fbbf24;font-family:monospace;font-size:11px;outline:none;" />
-              ${keyPanelError ? `<div style="font-size:9.5px;color:#fca5a5;font-weight:700;">${esc(keyPanelError)}</div>` : ''}
-              <button id="zad-btn-savekey" style="padding:6px;background:#10b981;color:#020617;font-weight:800;border:none;border-radius:6px;cursor:pointer;font-size:10.5px;">💾 حفظ وتفعيل الاشتراك</button>
+            <div style="padding:6px;background:#0f172a;border:1px solid #334155;border-radius:7px;display:flex;flex-direction:column;gap:4px;">
+              <label style="font-size:9px;color:#cbd5e1;font-weight:700;">مفتاح العضو (API Key):</label>
+              <input id="zad-inp-key" dir="ltr" value="${esc(apiKey)}" placeholder="QX-ZAD-XXXX-XXXX-XXXX" style="width:100%;box-sizing:border-box;padding:4px 6px;background:#020617;border:1px solid #475569;border-radius:5px;color:#fbbf24;font-family:monospace;font-size:10.5px;outline:none;" />
+              ${keyPanelError ? `<div style="font-size:9px;color:#fca5a5;font-weight:700;">${esc(keyPanelError)}</div>` : ''}
+              <button id="zad-btn-savekey" style="padding:4px;background:#10b981;color:#020617;font-weight:800;border:none;border-radius:5px;cursor:pointer;font-size:10px;">💾 حفظ وتفعيل الاشتراك</button>
             </div>` : ''}
 
-          <div style="text-align:center;font-size:10px;font-weight:800;">${statusLineHtml}</div>
+          <div style="text-align:center;font-size:9px;font-weight:800;">${statusLineHtml}</div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;background:#0f172a;padding:3px;border-radius:8px;border:1px solid #1e293b;">
-            <button id="zad-mode-auto" style="padding:5px;border-radius:6px;border:none;font-weight:800;font-size:10px;cursor:pointer;background:${tradeMode === 'AUTO' ? '#10b981' : 'transparent'};color:${tradeMode === 'AUTO' ? '#020617' : '#94a3b8'};">🤖 تداول آلي</button>
-            <button id="zad-mode-manual" style="padding:5px;border-radius:6px;border:none;font-weight:800;font-size:10px;cursor:pointer;background:${tradeMode === 'MANUAL' ? '#fbbf24' : 'transparent'};color:${tradeMode === 'MANUAL' ? '#020617' : '#94a3b8'};">🖐️ تداول يدوي</button>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:3px;background:#0f172a;padding:2px;border-radius:7px;border:1px solid #1e293b;">
+            <button id="zad-mode-auto" style="padding:3px 4px;border-radius:5px;border:none;font-weight:800;font-size:9.5px;cursor:pointer;background:${tradeMode === 'AUTO' ? '#10b981' : 'transparent'};color:${tradeMode === 'AUTO' ? '#020617' : '#94a3b8'};">🤖 تداول آلي</button>
+            <button id="zad-mode-manual" style="padding:3px 4px;border-radius:5px;border:none;font-weight:800;font-size:9.5px;cursor:pointer;background:${tradeMode === 'MANUAL' ? '#fbbf24' : 'transparent'};color:${tradeMode === 'MANUAL' ? '#020617' : '#94a3b8'};">🖐️ تداول يدوي</button>
           </div>
 
           ${signalHtml}
 
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;text-align:center;font-size:9.5px;">
-            <div id="zad-stat-win" title="اضغط لزيادة عداد الربح" style="padding:5px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.65);border-radius:7px;cursor:pointer;">✅ ربح<br><b style="font-size:13px;color:#fff;font-family:monospace;">${winsCount}</b></div>
-            <div id="zad-stat-loss" title="اضغط لزيادة عداد الخسارة" style="padding:5px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.65);border-radius:7px;cursor:pointer;">❌ خسارة<br><b style="font-size:13px;color:#fff;font-family:monospace;">${lossesCount}</b></div>
-            <div style="padding:5px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.65);border-radius:7px;">🎯 النسبة<br><b style="font-size:13px;color:#fbbf24;font-family:monospace;">${rate}%</b></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:4px;text-align:center;font-size:9px;">
+            <div id="zad-stat-win" title="اضغط لزيادة عداد الربح" style="padding:3px 4px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.65);border-radius:6px;cursor:pointer;white-space:nowrap;">✅ ربح <b style="font-size:11px;color:#fff;font-family:monospace;">${winsCount}</b></div>
+            <div id="zad-stat-loss" title="اضغط لزيادة عداد الخسارة" style="padding:3px 4px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.65);border-radius:6px;cursor:pointer;white-space:nowrap;">❌ خسارة <b style="font-size:11px;color:#fff;font-family:monospace;">${lossesCount}</b></div>
+            <div style="padding:3px 4px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.65);border-radius:6px;white-space:nowrap;">🎯 <b style="font-size:11px;color:#fbbf24;font-family:monospace;">${rate}%</b></div>
           </div>
 
-          <div style="display:flex;justify-content:space-between;align-items:center;padding-top:4px;border-top:1px solid #1e293b;font-size:9.5px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;padding-top:3px;border-top:1px solid #1e293b;font-size:9px;">
             <div style="display:flex;gap:3px;">
-              ${[1, 5, 10, 20].map(a => `<button class="zad-stake-btn" data-amt="${a}" style="padding:2px 6px;border-radius:4px;border:none;font-weight:800;cursor:pointer;font-family:monospace;background:${stakeUsd === a ? '#34d399' : '#1e293b'};color:${stakeUsd === a ? '#020617' : '#cbd5e1'};">$${a}</button>`).join('')}
+              ${[1, 5, 10, 20].map(a => `<button class="zad-stake-btn" data-amt="${a}" style="padding:2px 5px;border-radius:4px;border:none;font-weight:800;cursor:pointer;font-family:monospace;background:${stakeUsd === a ? '#34d399' : '#1e293b'};color:${stakeUsd === a ? '#020617' : '#cbd5e1'};">$${a}</button>`).join('')}
             </div>
-            <button id="zad-btn-sound" style="padding:2px 6px;border-radius:4px;border:none;cursor:pointer;background:#1e293b;color:${soundOn ? '#38bdf8' : '#64748b'};font-weight:700;font-size:9.5px;">${soundOn ? '🔔 تنبيه' : '🔕 صامت'}</button>
-          </div>
-
-          <div style="padding:7px;background:#090d16;border:1px solid #1e293b;border-radius:8px;display:flex;flex-direction:column;gap:5px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:9.5px;">
-              <span style="color:#38bdf8;font-weight:800;">🛠️ اختبار أزرار المنصة:</span>
-              <button id="zad-btn-pin" style="padding:2px 6px;border-radius:5px;border:1px solid rgba(245,158,11,0.55);background:${pinStep > 0 ? '#f59e0b' : 'rgba(120,53,15,0.45)'};color:${pinStep > 0 ? '#020617' : '#fbbf24'};font-size:8.5px;font-weight:800;cursor:pointer;">${pinStep > 0 ? '⏳ اختر من الشاشة...' : '📌 تثبيت يدوي'}</button>
-            </div>
-            <div style="display:flex;justify-content:space-around;font-size:9px;color:#cbd5e1;">
-              <span>🟢 شراء: <b style="color:${callBtnDetected ? '#34d399' : '#fbbf24'};">${callBtnDetected ? ('مكتشف' + (callBtnText ? ' (' + esc(callBtnText) + ')' : '') + ' ✓') : 'غير مكتشف ⚠️'}</b></span>
-              <span>🔴 بيع: <b style="color:${putBtnDetected ? '#34d399' : '#fbbf24'};">${putBtnDetected ? ('مكتشف' + (putBtnText ? ' (' + esc(putBtnText) + ')' : '') + ' ✓') : 'غير مكتشف ⚠️'}</b></span>
-            </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;color:#94a3b8;padding:0 2px;">
-              <span>📊 الزوج الحالي: <b style="color:#38bdf8;font-family:monospace;">${esc(currentQuotexPair || 'غير محدد')}</b></span>
-              <button id="zad-test-pair" style="padding:1px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:#0c4a6e;color:#bae6fd;font-size:8.5px;font-weight:700;cursor:pointer;">🔄 اختبار تبديل الزوج</button>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-              <button id="zad-test-call" style="padding:4px;border-radius:5px;border:1px solid #10b981;background:#022c22;color:#6ee7b7;font-weight:800;font-size:9.5px;cursor:pointer;">🟢 شراء (CALL)</button>
-              <button id="zad-test-put" style="padding:4px;border-radius:5px;border:1px solid #ef4444;background:#450a0a;color:#fca5a5;font-weight:800;font-size:9.5px;cursor:pointer;">🔴 بيع (PUT)</button>
-            </div>
-            ${testFeedback ? `<div style="padding:4px;border-radius:5px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.4);color:#6ee7b7;font-size:8.5px;text-align:center;font-weight:700;">${esc(testFeedback)}</div>` : ''}
+            <button id="zad-btn-sound" style="padding:2px 5px;border-radius:4px;border:none;cursor:pointer;background:#1e293b;color:${soundOn ? '#38bdf8' : '#64748b'};font-weight:700;font-size:9px;">${soundOn ? '🔔 تنبيه' : '🔕 صامت'}</button>
           </div>
         </div>`}
     `;
 
+    if (!hidden && (showToolsPanel || showInfoPanel)) {
+      detachedPanel.style.display = 'block';
+      detachedPanel.innerHTML = `
+        <div style="padding:5px 8px;background:linear-gradient(90deg,#0c4a6e,#0f172a);border-bottom:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;">
+          <span style="color:${showToolsPanel ? '#38bdf8' : '#7dd3fc'};font-weight:800;font-size:9.5px;">${showToolsPanel ? '🛠️ اختبار أزرار المنصة' : 'ℹ️ معلومات الروبوت'}</span>
+          <button id="zad-detached-close" style="padding:0px 4px;border:none;background:transparent;color:#94a3b8;font-size:11px;font-weight:700;cursor:pointer;">✕</button>
+        </div>
+        ${showToolsPanel ? `
+          <div style="padding:7px;display:flex;flex-direction:column;gap:5px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;">
+              <span style="color:#94a3b8;">الحالة التلقائية:</span>
+              <button id="zad-btn-pin" style="padding:2px 6px;border-radius:4px;border:1px solid rgba(245,158,11,0.55);background:${pinStep > 0 ? '#f59e0b' : 'rgba(120,53,15,0.45)'};color:${pinStep > 0 ? '#020617' : '#fbbf24'};font-size:8.5px;font-weight:800;cursor:pointer;">${pinStep > 0 ? '⏳ اختر من الشاشة...' : '📌 تثبيت يدوي'}</button>
+            </div>
+            <div style="display:flex;justify-content:space-around;font-size:8.5px;color:#cbd5e1;background:#090d16;padding:4px;border-radius:6px;border:1px solid #1e293b;">
+              <span>🟢 شراء: <b style="color:${callBtnDetected ? '#34d399' : '#fbbf24'};">${callBtnDetected ? ('مكتشف' + (callBtnText ? ' (' + esc(callBtnText) + ')' : '') + ' ✓') : 'غير مكتشف ⚠️'}</b></span>
+              <span>🔴 بيع: <b style="color:${putBtnDetected ? '#34d399' : '#fbbf24'};">${putBtnDetected ? ('مكتشف' + (putBtnText ? ' (' + esc(putBtnText) + ')' : '') + ' ✓') : 'غير مكتشف ⚠️'}</b></span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:8.5px;color:#94a3b8;padding:0 1px;">
+              <span>📊 الزوج: <b style="color:#38bdf8;font-family:monospace;">${esc(currentQuotexPair || 'غير محدد')}</b></span>
+              <button id="zad-test-pair" style="padding:2px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:#0c4a6e;color:#bae6fd;font-size:8.5px;font-weight:700;cursor:pointer;">🔄 اختبار تبديل الزوج</button>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+              <button id="zad-test-call" style="padding:4px;border-radius:5px;border:1px solid #10b981;background:#022c22;color:#6ee7b7;font-weight:800;font-size:9px;cursor:pointer;">🟢 شراء (CALL)</button>
+              <button id="zad-test-put" style="padding:4px;border-radius:5px;border:1px solid #ef4444;background:#450a0a;color:#fca5a5;font-weight:800;font-size:9px;cursor:pointer;">🔴 بيع (PUT)</button>
+            </div>
+            ${testFeedback ? `<div style="padding:4px;border-radius:4px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.4);color:#6ee7b7;font-size:8.5px;text-align:center;font-weight:700;">${esc(testFeedback)}</div>` : ''}
+          </div>
+        ` : `
+          <div style="padding:8px 10px;font-size:9.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:5px;">
+            <div style="display:flex;justify-content:space-between;"><span>🌐 الموقع:</span><a href="https://fx.zadtoo.com" target="_blank" style="color:#34d399;font-weight:700;text-decoration:none;">fx.zadtoo.com</a></div>
+            <div style="display:flex;justify-content:space-between;"><span>📢 القناة:</span><a href="https://t.me/ZadNBFX" target="_blank" style="color:#38bdf8;font-weight:700;text-decoration:none;">@ZadNBFX</a></div>
+            <div style="display:flex;justify-content:space-between;border-top:1px solid #1e293b;padding-top:4px;"><span>👨‍💻 برمجة:</span><strong style="color:#fbbf24;">Nabil Barakat</strong></div>
+          </div>
+        `}
+      `;
+      positionDetachedPanel();
+    } else {
+      detachedPanel.style.display = 'none';
+    }
+
     const hdr = root.querySelector('#zad-hud-hdr');
     if (hdr) attachDrag(hdr);
+    const bTools = root.querySelector('#zad-btn-tools');
+    if (bTools) bTools.onclick = () => {
+      showToolsPanel = !showToolsPanel;
+      if (showToolsPanel) showInfoPanel = false;
+      renderHud();
+    };
     const bInfo = root.querySelector('#zad-btn-info');
-    if (bInfo) bInfo.onclick = () => { showInfoPanel = !showInfoPanel; renderHud(); };
+    if (bInfo) bInfo.onclick = () => {
+      showInfoPanel = !showInfoPanel;
+      if (showInfoPanel) showToolsPanel = false;
+      renderHud();
+    };
+    const bDetachedClose = detachedPanel.querySelector('#zad-detached-close');
+    if (bDetachedClose) bDetachedClose.onclick = () => {
+      showToolsPanel = false;
+      showInfoPanel = false;
+      renderHud();
+    };
     const bQuran = root.querySelector('#zad-btn-quran');
     if (bQuran) bQuran.onclick = toggleQuran;
     const bQuranPlay = root.querySelector('#zad-quran-play');
@@ -1683,7 +1810,7 @@
     const bMin = root.querySelector('#zad-btn-min');
     if (bMin) bMin.onclick = () => { minimized = !minimized; writeStore('minimized', minimized); renderHud(); };
     const bClose = root.querySelector('#zad-btn-close');
-    if (bClose) bClose.onclick = () => { hidden = true; root.style.display = 'none'; restorePill.style.display = 'block'; };
+    if (bClose) bClose.onclick = () => { hidden = true; root.style.display = 'none'; detachedPanel.style.display = 'none'; restorePill.style.display = 'block'; };
     const kInpField = root.querySelector('#zad-inp-key');
     const bSaveKey = root.querySelector('#zad-btn-savekey');
     if (kInpField && bSaveKey) {
@@ -1733,7 +1860,7 @@
     root.querySelectorAll('.zad-stake-btn').forEach(btn => {
       btn.onclick = () => { stakeUsd = Number(btn.getAttribute('data-amt')) || 5; writeStore('stakeUsd', stakeUsd); renderHud(); };
     });
-    const bPin = root.querySelector('#zad-btn-pin');
+    const bPin = detachedPanel.querySelector('#zad-btn-pin');
     if (bPin) {
       bPin.onclick = () => {
         pinStep = 1;
@@ -1741,7 +1868,7 @@
         renderHud();
       };
     }
-    const bTestPair = root.querySelector('#zad-test-pair');
+    const bTestPair = detachedPanel.querySelector('#zad-test-pair');
     if (bTestPair) {
       bTestPair.onclick = () => {
         const curP = getCurrentActivePairOnQuotex();
@@ -1761,7 +1888,7 @@
         }
       };
     }
-    const bTestCall = root.querySelector('#zad-test-call');
+    const bTestCall = detachedPanel.querySelector('#zad-test-call');
     if (bTestCall) {
       bTestCall.onclick = () => {
         const ok = clickTradeButton('CALL');
@@ -1770,7 +1897,7 @@
         setTimeout(() => { testFeedback = ''; renderHud(); }, 4000);
       };
     }
-    const bTestPut = root.querySelector('#zad-test-put');
+    const bTestPut = detachedPanel.querySelector('#zad-test-put');
     if (bTestPut) {
       bTestPut.onclick = () => {
         const ok = clickTradeButton('PUT');
@@ -1804,6 +1931,7 @@
 
     try {
       // 1. Fast path: check cross-tab Express/Cloud bridge ONLY if it holds an authorized session within 8s
+      let fromBridge = false;
       try {
         if (typeof GM_getValue === 'function') {
           const bridgeRaw = GM_getValue('zad_robot_live_payload_v5', '');
@@ -1819,15 +1947,16 @@
             ) {
               resolvedData = parsedBridge.data;
               resolvedOrigin = parsedBridge.origin || activeServerOrigin;
+              fromBridge = true;
             }
           }
         }
       } catch (_) {}
 
-      // 2. Direct Google Cloud Firestore verification FIRST (zero proxy walls, instant across all sites)
+      // 2. Direct Google Cloud Firestore verification FIRST (cached license + adaptive low-quota polling)
       let fsRejectData = null;
       if (!resolvedData) {
-        const fsData = await fetchDirectFromFirestore(apiKey).catch(() => null);
+        const fsData = await fetchDirectFromFirestore(apiKey, Boolean(force)).catch(() => null);
         if (fsData && fsData.authorized === true) {
           resolvedData = fsData;
           resolvedOrigin = 'fx.zadtoo.com (Cloud)';
@@ -1836,16 +1965,16 @@
         }
       }
 
-      // 3. Fast non-blocking Express race: resolves IMMEDIATELY on first valid/signal origin without waiting 2.5s for slow fallbacks
+      // 3. Fast non-blocking Express race: skip if fresh same-browser Express bridge already answered; never probe static zadtoo.com
       let expressRejectData = null;
       const needClockCalib = Date.now() - lastExpressClockSyncMs >= 120000;
-      const shouldProbeExpress = !resolvedData || (resolvedData.authorized === true && (!resolvedData.activeSignal || needClockCalib));
+      const shouldProbeExpress = !fromBridge && (!resolvedData || (resolvedData.authorized === true && (!resolvedData.activeSignal || needClockCalib)));
       if (shouldProbeExpress) {
         const nowMs = Date.now();
         const orderedOrigins = [
           activeServerOrigin,
           ...CANDIDATE_ORIGINS.filter(o => o !== activeServerOrigin)
-        ].filter(o => o && o !== 'fx.zadtoo.com (Cloud)' && (originCooldownUntil.get(o) || 0) <= nowMs);
+        ].filter(o => o && o !== 'fx.zadtoo.com (Cloud)' && !o.includes('zadtoo.com') && (originCooldownUntil.get(o) || 0) <= nowMs);
 
         if (orderedOrigins.length > 0) {
           const raceResult = await new Promise((resolveRace) => {

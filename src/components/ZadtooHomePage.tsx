@@ -18,6 +18,11 @@ import {
 } from 'lucide-react';
 import { ForexNewsItem, INITIAL_WEEKLY_FOREX_NEWS, filterActiveForexNews } from '../types/forexNews';
 import { loadCloudForexNews } from '../firebase';
+import {
+  DEFAULT_TELEGRAM_SUPPORT_URL,
+  extractTelegramHandle,
+  normalizeTelegramSupportUrl
+} from '../types/platformConfig';
 
 interface ZadtooHomePageProps {
   onStartNow: () => void;
@@ -25,6 +30,7 @@ interface ZadtooHomePageProps {
   onExploreAutoTrade: () => void;
   onExploreNews?: () => void;
   telegramChannelLink?: string;
+  telegramSupportLink?: string;
 }
 
 export const ZadtooHomePage: React.FC<ZadtooHomePageProps> = ({
@@ -32,8 +38,11 @@ export const ZadtooHomePage: React.FC<ZadtooHomePageProps> = ({
   onExploreSignals,
   onExploreAutoTrade,
   onExploreNews,
-  telegramChannelLink = 'https://t.me/ZadNBFX'
+  telegramChannelLink = 'https://t.me/ZadNBFX',
+  telegramSupportLink = DEFAULT_TELEGRAM_SUPPORT_URL
 }) => {
+  const resolvedSupportUrl = normalizeTelegramSupportUrl(telegramSupportLink);
+  const resolvedSupportHandle = extractTelegramHandle(resolvedSupportUrl);
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [newsList, setNewsList] = useState<ForexNewsItem[]>(() => filterActiveForexNews(INITIAL_WEEKLY_FOREX_NEWS, 0));
   const [nowMs, setNowMs] = useState<number>(Date.now());
@@ -568,12 +577,12 @@ export const ZadtooHomePage: React.FC<ZadtooHomePageProps> = ({
                 </a>
 
                 <a
-                  href="https://t.me/thrayanabil"
+                  href={resolvedSupportUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-6 py-3 text-center text-xs font-bold text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 border border-slate-700 rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <span>💬 تواصل مباشر مع المشرف للإشراف والتفعيل</span>
+                  <span>💬 تواصل مباشر مع الدعم الفني ({resolvedSupportHandle}) للإشراف والتفعيل</span>
                 </a>
               </div>
             </div>

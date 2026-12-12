@@ -2,6 +2,7 @@ import React from 'react';
 import { Send, Mail, Phone, ShieldCheck, Award, MessageCircle, ExternalLink, X } from 'lucide-react';
 import { ZadtooLogo } from './ZadtooNavbar';
 import type { PlatformContactLinks } from '../types/platformConfig';
+import { extractTelegramHandle, normalizeTelegramSupportUrl } from '../types/platformConfig';
 
 interface ZadtooAboutContactModalProps {
   type: 'about' | 'contact' | null;
@@ -19,7 +20,8 @@ export const ZadtooAboutContactModal: React.FC<ZadtooAboutContactModalProps> = (
   if (!type) return null;
 
   const tgChannel = contactLinks?.telegramChannelUrl || telegramLink;
-  const tgSupport = contactLinks?.telegramSupportUrl || tgChannel;
+  const tgSupport = normalizeTelegramSupportUrl(contactLinks?.telegramSupportUrl);
+  const tgSupportHandle = extractTelegramHandle(tgSupport);
   const whatsappNum = contactLinks?.whatsappSupportNumber || '';
   const email = contactLinks?.supportEmail || 'support@zadtoo.com';
   const notes = contactLinks?.contactNotes;
@@ -117,7 +119,9 @@ export const ZadtooAboutContactModal: React.FC<ZadtooAboutContactModalProps> = (
                   </div>
                   <div>
                     <strong className="block text-sm">الدعم المباشر على تليجرام</strong>
-                    <span className="text-slate-500">رد فوري على الاستفسارات والتفعيل 24/7</span>
+                    <span className="text-slate-500">
+                      <span className="font-mono-num text-indigo-700 font-bold" dir="ltr">{tgSupportHandle}</span> — رد فوري على الاستفسارات والتفعيل 24/7
+                    </span>
                   </div>
                 </div>
                 <span className="text-indigo-600 font-bold group-hover:translate-x-[-4px] transition-transform text-xs">
