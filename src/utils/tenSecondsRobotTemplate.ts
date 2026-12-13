@@ -82,8 +82,11 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
   const brandTitle = 'روبوت ابوسليم';
   const brandSite = 'FX.ZADTOO.COM';
-  const avatarUri = 'data:image/jpeg;base64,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';
-  const sealPayload = `${brandTitle}|${brandSite}|${TEN_SECONDS_BOT_VERSION}|${avatarUri}`;
+  const brandSiteUrl = 'https://fx.zadtoo.com';
+  const brandAvatarFallbackPath = '/abu-salim-avatar.jpg';
+  const lockedOutMsg = 'صلاحية المفتاح منتهية أو هناك إصدار أحدث، راجع المشرف';
+  const avatarUri = 'data:image/jpeg;base64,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';
+  const sealPayload = `${brandTitle}|${brandSite}|${brandSiteUrl}|${TEN_SECONDS_BOT_VERSION}|${brandAvatarFallbackPath}|${avatarUri}`;
   let sealHash = 2166136261;
   for (let si = 0; si < sealPayload.length; si++) {
     sealHash ^= sealPayload.charCodeAt(si);
@@ -161,6 +164,9 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
   const BRAND_TITLE = ${JSON.stringify(brandTitle)};
   const BRAND_SITE = ${JSON.stringify(brandSite)};
+  const BRAND_SITE_URL = ${JSON.stringify(brandSiteUrl)};
+  const BRAND_AVATAR_FALLBACK = CANDIDATE_ORIGINS[0] + ${JSON.stringify(brandAvatarFallbackPath)};
+  const LOCKED_OUT_MSG = ${JSON.stringify(lockedOutMsg)};
   const BRAND_SEAL_A = ${sealA};
   const BRAND_SEAL_B = ${sealB};
   const PROFIT_LOCK_PRESETS = {
@@ -171,6 +177,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
   };
   const PROFIT_LOCK_ORDER = ['BALANCED', 'FAST', 'TRAILING', 'OFF'];
   const ABU_SALIM_AVATAR_URI = ${JSON.stringify(avatarUri)};
+  const BRAND_AVATAR_FALLBACK_PATH = ${JSON.stringify(brandAvatarFallbackPath)};
 
   function readStore(key, fallback) {
     try {
@@ -1328,12 +1335,18 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       verified: false,
       checking: false,
       globalDisabled: false,
+      lockedOut: false,
+      outdatedVersion: false,
       reason: licenseKey ? 'جاري التحقق من صلاحية الترخيص...' : 'أدخل مفتاح التفعيل الصادر من المشرف لتشغيل الروبوت',
       memberLabel: '',
       expiryDate: '',
       daysLeft: 0,
+      onlineUsersCount: 0,
+      armedUsersCount: 0,
       lastVerifiedAtMs: 0,
-      lastAttemptAtMs: 0
+      lastAttemptAtMs: 0,
+      lastPresenceAtMs: 0,
+      presenceOrigin: ''
     };
 
     const _kCore = {
@@ -1378,7 +1391,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     }
 
     function isBrandConstantsIntact() {
-      const s = BRAND_TITLE + '|' + BRAND_SITE + '|' + BOT_VERSION + '|' + ABU_SALIM_AVATAR_URI;
+      const s = BRAND_TITLE + '|' + BRAND_SITE + '|' + BRAND_SITE_URL + '|' + BOT_VERSION + '|' + BRAND_AVATAR_FALLBACK_PATH + '|' + ABU_SALIM_AVATAR_URI;
       let h = 2166136261;
       for (let i = 0; i < s.length; i++) {
         h ^= s.charCodeAt(i);
@@ -1394,10 +1407,15 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       if (!txt.includes(BRAND_TITLE) || !txt.includes(BRAND_SITE) || !txt.includes('v' + BOT_VERSION)) {
         return false;
       }
-      const splashBody = root.querySelector('#zad-10s-splash-body');
+      const siteHdrEl = root.querySelector('#zad-10s-site-hdr-link');
+      if (!siteHdrEl || siteHdrEl.getAttribute('href') !== BRAND_SITE_URL || !(siteHdrEl.textContent || '').includes(BRAND_SITE)) {
+        return false;
+      }
+      const splashBody = root.querySelector('#zad-10s-splash-body') || root.querySelector('#zad-10s-lock-body');
       if (splashBody) {
-        const avImg = splashBody.querySelector('img');
-        if (!avImg || avImg.getAttribute('src') !== ABU_SALIM_AVATAR_URI) return false;
+        const avImg = splashBody.querySelector('#zad-10s-avatar-img');
+        const avSrc = avImg ? String(avImg.getAttribute('src') || '') : '';
+        if (!avImg || (avSrc !== ABU_SALIM_AVATAR_URI && avSrc !== BRAND_AVATAR_FALLBACK)) return false;
       }
       return true;
     }
@@ -1567,11 +1585,31 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       }
     }
 
-    function revokeLicenseLocally(reason, globalDisabled) {
+    function isVersionOlder(currentVer, minVer) {
+      const p = (v) => String(v || '0.0.0').replace(/^v/i, '').split('.').slice(0, 3).map((n) => parseInt(n, 10) || 0);
+      const a = p(currentVer);
+      const b = p(minVer);
+      for (let i = 0; i < 3; i++) {
+        if ((a[i] || 0) < (b[i] || 0)) return true;
+        if ((a[i] || 0) > (b[i] || 0)) return false;
+      }
+      return false;
+    }
+
+    function revokeLicenseLocally(reason, globalDisabled, lockedOut, outdatedVersion) {
       licenseState.verified = false;
       licenseState.globalDisabled = Boolean(globalDisabled);
-      licenseState.reason = reason || 'تم إيقاف صلاحية التشغيل من المشرف';
+      licenseState.lockedOut = Boolean(lockedOut);
+      licenseState.outdatedVersion = Boolean(outdatedVersion);
+      licenseState.reason = reason || LOCKED_OUT_MSG;
       resetKernelCore();
+      if (lockedOut) {
+        showEntrySplash = true;
+        isRunning = false;
+        showTools = false;
+        showSettings = false;
+        if (detachedPanel) detachedPanel.style.display = 'none';
+      }
       if (autoArmChecked) {
         autoArmChecked = false;
         autoArmUserConfirmed = false;
@@ -1602,12 +1640,24 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
       if (gateResp && gateResp.ok) {
         const gDoc = decodeFsDoc(gateResp.data);
-        if (gDoc && (gDoc.active === false || gDoc.status === 'BANNED')) {
-          return {
-            authorized: false,
-            globalDisabled: true,
-            error: '⛔ تم إيقاف روبوت 10 ثواني مؤقتاً من لوحة التحكم الرئيسية للمشرف.'
-          };
+        if (gDoc) {
+          const verM = String(gDoc.memberLabel || '').match(/\\|v(\\d+\\.\\d+(?:\\.\\d+)?)/i);
+          if (verM && isVersionOlder(BOT_VERSION, verM[1])) {
+            return {
+              authorized: false,
+              lockedOut: true,
+              outdatedVersion: true,
+              error: LOCKED_OUT_MSG
+            };
+          }
+          if (gDoc.active === false || gDoc.status === 'BANNED') {
+            return {
+              authorized: false,
+              lockedOut: true,
+              globalDisabled: true,
+              error: LOCKED_OUT_MSG
+            };
+          }
         }
       }
 
@@ -1617,26 +1667,25 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       if (keyResp.status === 404 || keyResp.status === 403 || !keyResp.ok) {
         return {
           authorized: false,
-          error: '⛔ مفتاح التفعيل غير مسجل أو تم إلغاؤه من المشرف.'
+          lockedOut: true,
+          error: LOCKED_OUT_MSG
         };
       }
 
       const kDoc = decodeFsDoc(keyResp.data);
       if (!kDoc) {
-        return { authorized: false, error: '⛔ تعذر قراءة بيانات الترخيص.' };
+        return { authorized: false, lockedOut: true, error: LOCKED_OUT_MSG };
       }
-      if (kDoc.status === 'PENDING') {
-        return { authorized: false, error: '⏳ هذا المفتاح بانتظار التفعيل من قِبل المشرف.' };
-      }
-      if (kDoc.status === 'BANNED' || kDoc.active === false) {
-        return { authorized: false, error: '⛔ تم إيقاف صلاحية هذا المفتاح من المشرف.' };
+      if (kDoc.status === 'PENDING' || kDoc.status === 'BANNED' || kDoc.active === false) {
+        return { authorized: false, lockedOut: true, error: LOCKED_OUT_MSG };
       }
       const exp = String(kDoc.expiryDate || '').trim();
       const todayStr = getCairoTodayStr();
       if (!exp || !/^\\d{4}-\\d{2}-\\d{2}$/.test(exp) || exp < todayStr) {
         return {
           authorized: false,
-          error: exp ? '⛔ انتهت صلاحية هذا المفتاح بتاريخ (' + exp + ').' : '⛔ صلاحية المفتاح غير محددة.'
+          lockedOut: true,
+          error: LOCKED_OUT_MSG
         };
       }
 
@@ -1679,18 +1728,26 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
       try {
         let result = null;
-        // 1. Prefer Express verification endpoints first (supports single-device lock + HMAC kernel)
+        let hitOrigin = '';
+        // 1. Prefer Express verification endpoints first (supports single-device lock + HMAC kernel + live presence)
         for (let oi = 0; oi < CANDIDATE_ORIGINS.length; oi++) {
           const base = CANDIDATE_ORIGINS[oi];
           if (!base) continue;
           const resp = await requestJsonCross(
             base + '/api/ten-seconds-robot/verify',
             'POST',
-            { licenseKey: cleanKey, deviceId, botVersion: BOT_VERSION },
+            {
+              licenseKey: cleanKey,
+              deviceId,
+              botVersion: BOT_VERSION,
+              armed: Boolean(typeof autoArmChecked !== 'undefined' && autoArmChecked && typeof isRunning !== 'undefined' && isRunning),
+              pair: typeof openPairName !== 'undefined' ? (openPairName || '') : ''
+            },
             4500
           );
           if (resp && resp.status > 0 && resp.data && typeof resp.data.authorized === 'boolean') {
             result = resp.data;
+            hitOrigin = base;
             break;
           }
         }
@@ -1706,24 +1763,36 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         if (result && result.authorized === true && applyRuntimeMatrix(result.execMatrix)) {
           licenseState.verified = true;
           licenseState.globalDisabled = false;
+          licenseState.lockedOut = false;
+          licenseState.outdatedVersion = false;
           licenseState.memberLabel = String(result.memberLabel || 'عضو 10 ثواني');
           licenseState.expiryDate = String(result.expiryDate || '');
           licenseState.daysLeft = Number(result.daysLeft || 0);
           licenseState.reason = '';
           licenseState.lastVerifiedAtMs = Date.now();
+          if (hitOrigin) licenseState.presenceOrigin = hitOrigin;
+          if (typeof result.onlineUsersCount === 'number' && Number.isFinite(result.onlineUsersCount)) {
+            licenseState.onlineUsersCount = Math.max(1, Math.round(result.onlineUsersCount));
+            licenseState.armedUsersCount = Math.max(0, Math.round(Number(result.armedUsersCount) || 0));
+            licenseState.lastPresenceAtMs = Date.now();
+          } else {
+            licenseState.onlineUsersCount = Math.max(1, licenseState.onlineUsersCount || 1);
+            setTimeout(() => { sendPresenceHeartbeat(false); }, 300);
+          }
           writeStore('licenseKey', cleanKey);
           renderHud();
           return true;
         }
 
         if (result && result.authorized === true) {
-          revokeLicenseLocally('⛔ تعذر تهيئة نواة التشغيل الأمنية — حدّث الصفحة وأعد المحاولة', false);
+          revokeLicenseLocally('⛔ تعذر تهيئة نواة التشغيل الأمنية — حدّث الصفحة وأعد المحاولة', false, false, false);
           renderHud();
           return false;
         }
 
         if (result && result.authorized === false) {
-          revokeLicenseLocally(result.error || '⛔ غير مصرح بتشغيل الروبوت.', result.globalDisabled);
+          const isLocked = result.lockedOut !== false;
+          revokeLicenseLocally(result.error || LOCKED_OUT_MSG, result.globalDisabled, isLocked, result.outdatedVersion);
           renderHud();
           return false;
         }
@@ -1732,13 +1801,82 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         if (licenseState.verified && Date.now() - licenseState.lastVerifiedAtMs < 180000) {
           return true;
         }
-        revokeLicenseLocally('⚠️ تعذر التحقق من الخادم — تأكد من اتصال الإنترنت وأعد المحاولة', false);
+        revokeLicenseLocally('⚠️ تعذر التحقق من الخادم — تأكد من اتصال الإنترنت وأعد المحاولة', false, false, false);
         renderHud();
         return false;
       } finally {
         licenseState.checking = false;
       }
     }
+
+    let presenceInFlight = false;
+    async function sendPresenceHeartbeat(isLeaving) {
+      const cleanKey = cleanLicKey(licenseKey);
+      if (!cleanKey || cleanKey.length < 4) return;
+      if (!isLeaving && presenceInFlight) return;
+      presenceInFlight = true;
+      licenseState.lastPresenceAtMs = Date.now();
+      const orderedOrigins = [];
+      if (licenseState.presenceOrigin) orderedOrigins.push(licenseState.presenceOrigin);
+      for (let oi = 0; oi < CANDIDATE_ORIGINS.length; oi++) {
+        const u = CANDIDATE_ORIGINS[oi];
+        if (u && orderedOrigins.indexOf(u) === -1) orderedOrigins.push(u);
+      }
+      const payload = {
+        licenseKey: cleanKey,
+        deviceId,
+        armed: Boolean(!isLeaving && typeof autoArmChecked !== 'undefined' && autoArmChecked && typeof isRunning !== 'undefined' && isRunning),
+        pair: typeof openPairName !== 'undefined' ? (openPairName || '') : '',
+        botVersion: BOT_VERSION,
+        leave: Boolean(isLeaving)
+      };
+      try {
+        if (isLeaving) {
+          const targetBase = orderedOrigins[0];
+          if (targetBase && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+            try {
+              const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+              navigator.sendBeacon(targetBase + '/api/ten-seconds-robot/presence', blob);
+              return;
+            } catch (_) {}
+          }
+        }
+        for (let oi = 0; oi < orderedOrigins.length; oi++) {
+          const base = orderedOrigins[oi];
+          if (!base) continue;
+          const resp = await requestJsonCross(
+            base + '/api/ten-seconds-robot/presence',
+            'POST',
+            payload,
+            3500
+          );
+          if (resp && resp.status === 403) {
+            const errTxt = (resp.data && resp.data.error) || LOCKED_OUT_MSG;
+            revokeLicenseLocally(errTxt, Boolean(resp.data && resp.data.globalDisabled), true, Boolean(resp.data && resp.data.outdatedVersion));
+            renderHud();
+            break;
+          }
+          if (resp && resp.ok && resp.data && resp.data.ok) {
+            licenseState.presenceOrigin = base;
+            if (!isLeaving) {
+              licenseState.onlineUsersCount = Math.max(1, Number(resp.data.onlineUsersCount) || 1);
+              licenseState.armedUsersCount = Math.max(0, Number(resp.data.armedUsersCount) || 0);
+              renderHud();
+            }
+            break;
+          }
+        }
+      } catch (_) {} finally {
+        presenceInFlight = false;
+      }
+    }
+
+    window.addEventListener('pagehide', () => {
+      if (licenseState.verified) sendPresenceHeartbeat(true);
+    });
+    window.addEventListener('beforeunload', () => {
+      if (licenseState.verified) sendPresenceHeartbeat(true);
+    });
 
     if (licenseKey) {
       setTimeout(() => { verifyLicenseNow(false); }, 150);
@@ -3695,6 +3833,12 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       x: Number(savedDrag && savedDrag.x) || 0,
       y: Number(savedDrag && savedDrag.y) || 0
     };
+    if (document.head && !document.getElementById('zad-10s-pulse-style')) {
+      const pulseStyle = document.createElement('style');
+      pulseStyle.id = 'zad-10s-pulse-style';
+      pulseStyle.textContent = '@keyframes zad10sOnlinePulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:0.45;transform:scale(0.84);}}';
+      document.head.appendChild(pulseStyle);
+    }
     const root = document.createElement('div');
     root.id = 'zad-10s-floating-hud';
     root.dir = 'rtl';
@@ -3787,11 +3931,11 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       };
 
       el.onmousedown = (e) => {
-        if (e.target && (e.target.tagName === 'BUTTON' || e.target.closest('button'))) return;
+        if (e.target && (e.target.tagName === 'BUTTON' || e.target.tagName === 'A' || e.target.closest('button, a'))) return;
         startDrag(e.clientX, e.clientY);
       };
       el.ontouchstart = (e) => {
-        if (e.target && (e.target.tagName === 'BUTTON' || e.target.closest('button'))) return;
+        if (e.target && (e.target.tagName === 'BUTTON' || e.target.tagName === 'A' || e.target.closest('button, a'))) return;
         if (!e.touches || !e.touches[0]) return;
         startDrag(e.touches[0].clientX, e.touches[0].clientY);
       };
@@ -3856,6 +4000,16 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       const rising = pts[pts.length - 1] >= pts[0];
       const stroke = rising ? '#10b981' : '#ef4444';
       return \`<svg width="100%" height="28" viewBox="0 0 \${w} \${h}" style="display:block;"><polyline fill="none" stroke="\${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="\${coords}" /></svg>\`;
+    }
+
+    function getOnlineDisplayNum() {
+      const realOnline = Math.max(0, Number(licenseState.onlineUsersCount) || 0);
+      return 10 + Math.max(0, realOnline - 1);
+    }
+
+    function buildOnlineBadgeHtml(small) {
+      const n = getOnlineDisplayNum();
+      return \`<span id="zad-10s-online-num" style="display:inline-flex;align-items:center;justify-content:center;padding:\${small ? '0 4.5px' : '0.5px 5px'};border-radius:4px;background:rgba(16,185,129,0.22);border:1px solid rgba(52,211,153,0.55);color:#6ee7b7;font-family:monospace;font-size:\${small ? '8.2px' : '8.8px'};font-weight:900;font-variant-numeric:tabular-nums;line-height:1.35;">\${n}</span>\`;
     }
 
     function renderHud() {
@@ -3957,6 +4111,8 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         const recentMinRes = !activeTrade && lastTradeResult && (Date.now() - lastTradeResult.atMs < 3200) ? lastTradeResult : null;
         const suitDotColor = pairSuitability.status === 'GOOD' ? '#10b981' : pairSuitability.status === 'BAD' ? '#ef4444' : '#f59e0b';
         const suitDotHtml = \`<span id="zad-10s-min-dot" title="\${esc(pairSuitability.badge)}" style="display:inline-block;width:8px;height:8px;border-radius:999px;flex-shrink:0;background:\${suitDotColor};box-shadow:0 0 6px \${suitDotColor};"></span>\`;
+        const headerOnlineBadgeSmall = buildOnlineBadgeHtml(true);
+        const headerOnlineBadgeFull = buildOnlineBadgeHtml(false);
         let minimizedBodyHtml = '';
         if (activeTrade) {
           const minRemMs = Math.max(0, activeTrade.endsAtMs - Date.now());
@@ -3979,7 +4135,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           const isMinWin = recentMinRes.status === 'WIN';
           const isMinLoss = recentMinRes.status === 'LOSS';
           minimizedBodyHtml = \`
-            <div id="zad-10s-min-body" style="padding:5px 7px;cursor:move;touch-action:none;">
+            <div id="zad-10s-min-body" style="padding:5px 7px;display:flex;flex-direction:column;gap:4px;cursor:move;touch-action:none;">
               <div style="padding:5px 7px;border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;background:\${isMinWin ? 'rgba(16,185,129,0.2)' : isMinLoss ? 'rgba(239,68,68,0.2)' : 'rgba(148,163,184,0.18)'};border:1.5px solid \${isMinWin ? '#10b981' : isMinLoss ? '#ef4444' : '#64748b'};">
                 <span style="font-weight:900;font-size:10.5px;color:\${isMinWin ? '#6ee7b7' : isMinLoss ? '#fca5a5' : '#e2e8f0'};white-space:nowrap;">
                   \${isMinWin ? '✅ نجاح' : isMinLoss ? '❌ خسارة' : '⚖️ تعادل'}
@@ -4004,17 +4160,93 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
             </div>\`;
         }
 
+        if (licenseState.lockedOut && !isKernelLive()) {
+          root.style.width = minimized ? '228px' : '256px';
+          root.style.borderColor = '#38bdf8';
+          root.innerHTML = \`
+            <div id="zad-10s-hdr" style="padding:5px 8px;background:linear-gradient(135deg,#072152 0%,#0d3a8a 100%);border-bottom:1px solid rgba(56,189,248,0.55);display:flex;justify-content:space-between;align-items:center;cursor:move;touch-action:none;gap:4px;">
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;" dir="ltr">
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" style="font-size:8.8px;font-weight:900;color:#fbbf24;font-family:monospace;text-decoration:none;cursor:pointer;">\${BRAND_SITE} · v\${BOT_VERSION}</a>
+                \${headerOnlineBadgeSmall}
+              </div>
+              <button id="zad-10s-btn-min" style="padding:1.5px 6px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
+            </div>
+            \${minimized ? \`
+              <div id="zad-10s-min-body" style="padding:6px 8px;background:linear-gradient(165deg,#071e4b 0%,#0d3a8a 100%);display:flex;flex-direction:column;gap:4px;font-size:9.5px;cursor:move;touch-action:none;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <span style="font-weight:900;color:#ffffff;">\${BRAND_TITLE} <span style="color:#fbbf24;font-family:monospace;font-size:8.5px;">v\${BOT_VERSION}</span></span>
+                  <span style="padding:2px 6px;border-radius:4px;background:rgba(56,189,248,0.22);border:1px solid #38bdf8;color:#e0f2fe;font-size:8px;font-weight:900;">🔒 مقفل</span>
+                </div>
+                <div style="font-size:8.2px;font-weight:800;color:#e0f2fe;text-align:center;line-height:1.35;">\${LOCKED_OUT_MSG}</div>
+              </div>\` : \`
+              <div id="zad-10s-lock-body" style="padding:14px 12px 12px;background:linear-gradient(165deg,#071e4b 0%,#0d3a8a 52%,#06183d 100%);display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;cursor:move;touch-action:none;">
+                <div style="width:74px;height:74px;min-width:74px;min-height:74px;flex-shrink:0;border-radius:999px;padding:3px;box-sizing:border-box;background:linear-gradient(135deg,#38bdf8,#fbbf24);box-shadow:0 8px 22px rgba(0,0,0,0.45);">
+                  <img id="zad-10s-avatar-img" src="\${ABU_SALIM_AVATAR_URI}" alt="\${BRAND_TITLE}" width="68" height="68" onerror="this.onerror=null;this.src='\${BRAND_AVATAR_FALLBACK}';" style="width:68px;height:68px;min-width:68px;min-height:68px;border-radius:999px;object-fit:cover;display:block;background:#071b3c;" />
+                </div>
+                <div style="display:flex;flex-direction:column;gap:2px;align-items:center;">
+                  <div style="font-size:15px;font-weight:900;color:#ffffff;letter-spacing:0.2px;line-height:1.25;display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:center;">
+                    <span>\${BRAND_TITLE}</span>
+                    <span style="display:inline-block;padding:0.5px 5px;border-radius:4px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.55);color:#fbbf24;font-family:monospace;font-size:10px;">v\${BOT_VERSION}</span>
+                    \${headerOnlineBadgeFull}
+                  </div>
+                </div>
+                <div style="width:100%;box-sizing:border-box;padding:10px 9px;border-radius:9px;background:rgba(12,74,110,0.62);border:1.5px solid #38bdf8;box-shadow:0 6px 18px rgba(2,132,199,0.28);display:flex;flex-direction:column;gap:6px;">
+                  <div style="font-size:16px;line-height:1;">🔒</div>
+                  <div style="font-size:11px;font-weight:900;color:#ffffff;line-height:1.55;">
+                    \${LOCKED_OUT_MSG}
+                  </div>
+                </div>
+                <div style="width:100%;box-sizing:border-box;padding:6px 7px;border-radius:7px;background:rgba(2,6,23,0.45);border:1px solid rgba(56,189,248,0.35);display:flex;flex-direction:column;gap:4px;">
+                  <input id="zad-10s-lic-input" type="text" value="\${esc(licenseKey)}" placeholder="ZAD10S-XXXX-XXXX-XXXX" dir="ltr" style="width:100%;box-sizing:border-box;padding:4.5px 6px;border-radius:5px;border:1px solid #1e3a8a;background:#020617;color:#fbbf24;font-family:monospace;font-size:9.5px;font-weight:800;outline:none;text-align:center;" />
+                  <button id="zad-10s-lic-activate" style="width:100%;padding:5px 8px;border-radius:5px;border:1px solid #38bdf8;background:linear-gradient(90deg,#0369a1,#0284c7);color:#ffffff;font-weight:900;font-size:9px;cursor:pointer;">
+                    \${licenseState.checking ? '⏳ جاري التحقق...' : '🔄 إعادة فحص المفتاح'}
+                  </button>
+                </div>
+              </div>\`}
+          \`;
+          detachedPanel.style.display = 'none';
+          const hdrLk = root.querySelector('#zad-10s-hdr');
+          if (hdrLk) attachDrag(hdrLk);
+          const bodyLk = root.querySelector('#zad-10s-lock-body') || root.querySelector('#zad-10s-min-body');
+          if (bodyLk) attachDrag(bodyLk);
+          const minLk = root.querySelector('#zad-10s-btn-min');
+          if (minLk) minLk.onclick = () => { lastHudTouchAtMs = 0; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); };
+          const licInpLk = root.querySelector('#zad-10s-lic-input');
+          if (licInpLk) {
+            licInpLk.oninput = () => {
+              licenseKey = cleanLicKey(licInpLk.value);
+              writeStore('licenseKey', licenseKey);
+            };
+          }
+          const licBtnLk = root.querySelector('#zad-10s-lic-activate');
+          if (licBtnLk) {
+            licBtnLk.onclick = () => {
+              lastHudTouchAtMs = 0;
+              if (licInpLk) {
+                licenseKey = cleanLicKey(licInpLk.value);
+                writeStore('licenseKey', licenseKey);
+              }
+              verifyLicenseNow(true).then((ok) => {
+                if (ok) playBeep('open');
+                renderHud();
+                applyDragTransform();
+              });
+            };
+          }
+          return;
+        }
+
         if (showEntrySplash || !isKernelLive()) {
           const licOk = isKernelLive();
           root.style.width = minimized ? '228px' : '256px';
-          root.style.borderColor = licOk ? '#38bdf8' : (licenseState.globalDisabled ? '#ef4444' : '#f59e0b');
+          root.style.borderColor = licOk ? '#38bdf8' : '#38bdf8';
           const licStatusHtml = licOk
             ? \`<div style="width:100%;padding:5px 7px;border-radius:7px;background:rgba(16,185,129,0.16);border:1px solid rgba(52,211,153,0.6);color:#a7f3d0;font-size:9px;font-weight:800;line-height:1.35;">
                  ✅ مرخّص: <b style="color:#fff;">\${esc(licenseState.memberLabel || 'عضو معتمد')}</b><br/>
                  <span style="color:#6ee7b7;font-family:monospace;font-size:8.5px;">الصلاحية: \${esc(licenseState.expiryDate || 'مفتوح')} (متبقي \${licenseState.daysLeft} يوم)</span>
                </div>\`
-            : \`<div style="width:100%;padding:6px 7px;border-radius:7px;background:rgba(15,23,42,0.82);border:1px solid \${licenseState.globalDisabled ? '#ef4444' : 'rgba(251,191,36,0.55)'};display:flex;flex-direction:column;gap:5px;text-align:right;">
-                 <div style="font-size:8.8px;font-weight:900;color:\${licenseState.globalDisabled ? '#fca5a5' : '#fde68a'};line-height:1.35;">
+            : \`<div style="width:100%;padding:6px 7px;border-radius:7px;background:rgba(15,23,42,0.82);border:1px solid rgba(251,191,36,0.55);display:flex;flex-direction:column;gap:5px;text-align:right;">
+                 <div style="font-size:8.8px;font-weight:900;color:#fde68a;line-height:1.35;">
                    \${esc(licenseState.reason || 'أدخل مفتاح التفعيل الصادر من المشرف')}
                  </div>
                  <input id="zad-10s-lic-input" type="text" value="\${esc(licenseKey)}" placeholder="ZAD10S-XXXX-XXXX-XXXX" dir="ltr" style="width:100%;box-sizing:border-box;padding:5px 7px;border-radius:5px;border:1px solid #334155;background:#020617;color:#fbbf24;font-family:monospace;font-size:10px;font-weight:800;outline:none;text-align:center;" />
@@ -4025,23 +4257,30 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
           root.innerHTML = \`
             <div id="zad-10s-hdr" style="padding:5px 8px;background:linear-gradient(135deg,#092452 0%,#0f3575 100%);border-bottom:1px solid rgba(56,189,248,0.4);display:flex;justify-content:space-between;align-items:center;cursor:move;touch-action:none;gap:4px;">
-              <span style="font-size:9px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;" dir="ltr">\${BRAND_SITE} · v\${BOT_VERSION}</span>
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;" dir="ltr">
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" style="font-size:9px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;text-decoration:none;cursor:pointer;">\${BRAND_SITE} · v\${BOT_VERSION}</a>
+                \${headerOnlineBadgeSmall}
+              </div>
               <button id="zad-10s-btn-min" style="padding:1.5px 6px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
             </div>
             \${minimized ? \`
-              <div id="zad-10s-min-body" style="padding:5px 8px;background:#0a2657;display:flex;justify-content:space-between;align-items:center;font-size:9.5px;cursor:move;touch-action:none;">
-                <span style="font-weight:900;color:#ffffff;">\${BRAND_TITLE} <span style="color:#fbbf24;font-family:monospace;font-size:8.5px;">v\${BOT_VERSION}</span></span>
-                \${licOk
-                  ? '<button id="zad-10s-enter-btn" style="padding:2px 10px;border-radius:5px;border:1px solid #fde68a;background:#f59e0b;color:#020617;font-weight:900;font-size:9px;cursor:pointer;">دخول</button>'
-                  : '<span style="padding:2px 6px;border-radius:4px;background:rgba(239,68,68,0.22);border:1px solid #ef4444;color:#fecaca;font-size:8px;font-weight:800;">🔒 مقفل</span>'}
+              <div id="zad-10s-min-body" style="padding:5px 8px;background:#0a2657;display:flex;flex-direction:column;gap:4px;font-size:9.5px;cursor:move;touch-action:none;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <span style="font-weight:900;color:#ffffff;display:inline-flex;align-items:center;gap:4px;">\${BRAND_TITLE} <span style="color:#fbbf24;font-family:monospace;font-size:8.5px;">v\${BOT_VERSION}</span></span>
+                  \${licOk
+                    ? '<button id="zad-10s-enter-btn" style="padding:2px 10px;border-radius:5px;border:1px solid #fde68a;background:#f59e0b;color:#020617;font-weight:900;font-size:9px;cursor:pointer;">دخول</button>'
+                    : '<span style="padding:2px 6px;border-radius:4px;background:rgba(239,68,68,0.22);border:1px solid #ef4444;color:#fecaca;font-size:8px;font-weight:800;">🔒 مقفل</span>'}
+                </div>
               </div>\` : \`
               <div id="zad-10s-splash-body" style="padding:12px 11px 12px;background:linear-gradient(165deg,#0b2a5b 0%,#12428f 50%,#071b3c 100%);display:flex;flex-direction:column;align-items:center;text-align:center;gap:7px;cursor:move;touch-action:none;">
-                <div style="width:74px;height:74px;border-radius:999px;padding:2.5px;background:linear-gradient(135deg,#fbbf24,#38bdf8);box-shadow:0 8px 22px rgba(0,0,0,0.5);">
-                  <img src="\${ABU_SALIM_AVATAR_URI}" alt="\${BRAND_TITLE}" style="width:100%;height:100%;border-radius:999px;object-fit:cover;display:block;background:#071b3c;" />
+                <div style="width:74px;height:74px;min-width:74px;min-height:74px;flex-shrink:0;border-radius:999px;padding:3px;box-sizing:border-box;background:linear-gradient(135deg,#fbbf24,#38bdf8);box-shadow:0 8px 22px rgba(0,0,0,0.5);">
+                  <img id="zad-10s-avatar-img" src="\${ABU_SALIM_AVATAR_URI}" alt="\${BRAND_TITLE}" width="68" height="68" onerror="this.onerror=null;this.src='\${BRAND_AVATAR_FALLBACK}';" style="width:68px;height:68px;min-width:68px;min-height:68px;border-radius:999px;object-fit:cover;display:block;background:#071b3c;" />
                 </div>
                 <div style="display:flex;flex-direction:column;gap:2px;align-items:center;">
-                  <div style="font-size:15px;font-weight:900;color:#ffffff;letter-spacing:0.2px;line-height:1.25;">
-                    \${BRAND_TITLE} <span style="display:inline-block;padding:0.5px 5px;border-radius:4px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.55);color:#fbbf24;font-family:monospace;font-size:10px;vertical-align:middle;">v\${BOT_VERSION}</span>
+                  <div style="font-size:15px;font-weight:900;color:#ffffff;letter-spacing:0.2px;line-height:1.25;display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:center;">
+                    <span>\${BRAND_TITLE}</span>
+                    <span style="display:inline-block;padding:0.5px 5px;border-radius:4px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.55);color:#fbbf24;font-family:monospace;font-size:10px;">v\${BOT_VERSION}</span>
+                    \${headerOnlineBadgeFull}
                   </div>
                   <div style="font-size:11px;font-weight:800;color:#bae6fd;line-height:1.3;">تداول الي</div>
                   <div style="font-size:10px;font-weight:900;color:#fbbf24;line-height:1.3;">OTC و السوق العالمي</div>
@@ -4107,8 +4346,9 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 <div style="font-size:11px;font-weight:900;color:#ffffff;letter-spacing:0.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:4px;">
                   <span>\${BRAND_TITLE}</span>
                   <span style="padding:0 4px;border-radius:3px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.45);color:#fbbf24;font-family:monospace;font-size:8.2px;font-weight:800;">v\${BOT_VERSION}</span>
+                  \${headerOnlineBadgeSmall}
                 </div>
-                <div style="font-size:8.6px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;white-space:nowrap;" dir="ltr">\${BRAND_SITE}</div>
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" style="display:inline-block;font-size:8.6px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;white-space:nowrap;text-decoration:none;cursor:pointer;" dir="ltr">\${BRAND_SITE}</a>
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
@@ -4633,6 +4873,9 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
               verifyLicenseNow(false);
             }
           }
+          if (licenseState.verified) {
+            setTimeout(() => { sendPresenceHeartbeat(false); }, 60);
+          }
           renderHud();
         };
       }
@@ -4716,19 +4959,25 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         }
         if (!detachedPanel.isConnected && document.body) document.body.appendChild(detachedPanel);
 
-        // Background cloud/server license heartbeat (every 75s when armed, 4m when idle)
+        // Background cloud/server license heartbeat (every 75s when armed, 4m when idle) + live presence heartbeat (every 45s)
         const nowCheckMs = Date.now();
         const licIntervalMs = autoArmChecked ? 75000 : 240000;
         if (licenseKey && !licenseState.checking && nowCheckMs - licenseState.lastAttemptAtMs >= licIntervalMs) {
           verifyLicenseNow(false);
         }
+        if (licenseState.verified && nowCheckMs - licenseState.lastPresenceAtMs >= 45000) {
+          sendPresenceHeartbeat(false);
+        }
         if (!isBrandDomIntact()) {
-          revokeLicenseLocally('⛔ تم اكتشاف تعديل في هوية أو صورة الروبوت — متوقف للحماية', false);
+          revokeLicenseLocally('⛔ تم اكتشاف تعديل في هوية أو صورة الروبوت — متوقف للحماية', false, true, false);
         }
         if (!isKernelLive()) {
           if (autoArmChecked) {
             autoArmChecked = false;
             autoArmUserConfirmed = false;
+          }
+          if (licenseState.lockedOut) {
+            showEntrySplash = true;
           }
           if (!isDragging) renderHud();
           return;

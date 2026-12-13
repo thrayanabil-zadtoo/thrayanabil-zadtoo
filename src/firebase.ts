@@ -15,11 +15,19 @@ import {
 import { initializeFirestore, doc, getDoc, getDocFromServer, setDoc, deleteDoc, setLogLevel } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
+  TEN_SECONDS_DEFAULT_MIN_VERSION,
   TEN_SECONDS_KEY_HASH_PREFIX,
   TEN_SECONDS_MASTER_GATE_KEY,
   cleanTenSecondsLicenseKey,
+  mergeTenSecondsLicenseStores,
+  normalizeSemverString,
   type TenSecondsLicenseStorePayload
 } from './types/tenSecondsLicense';
+import {
+  mergePlatformVideosStores,
+  sanitizePlatformVideosStore,
+  type PlatformVideosStorePayload
+} from './types/platformVideos';
 
 // Silence noisy internal WebChannel connection retry warnings in restricted iframe/proxy networks
 setLogLevel('silent');
@@ -438,6 +446,7 @@ export const SYSTEM_STATE_DOC_ID = 'zad_main_state_v1';
 export const PLATFORM_PLANS_DOC_ID = 'platform_plans';
 export const PLATFORM_LINKS_DOC_ID = 'platform_contact_links';
 export const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
+export const PLATFORM_VIDEOS_DOC_ID = 'platform_videos_v1';
 export const PLATFORM_SUBSCRIBERS_DOC_ID = 'platform_subscribers';
 export const TELEGRAM_BOT_STATE_DOC_ID = 'telegram_bot_state';
 export const TEN_SECONDS_LICENSES_DOC_ID = 'ten_seconds_licenses_v1';
@@ -445,11 +454,13 @@ export const TEN_SECONDS_LICENSES_DOC_ID = 'ten_seconds_licenses_v1';
 let inMemoryCachedPlans: any[] | null = null;
 let inMemoryCachedLinks: any | null = null;
 let inMemoryCachedForexNews: any[] | null = null;
+let inMemoryCachedVideos: PlatformVideosStorePayload | null = null;
 let inMemoryCachedSubscribers: any[] | null = null;
 let lastSyncedAdminMirrorSig = '';
 let lastSyncedPlansSig = '';
 let lastSyncedLinksSig = '';
 let lastSyncedForexNewsSig = '';
+let lastSyncedVideosSig = '';
 let lastSyncedSubscribersSig = '';
 let lastSyncedRobotFeedSig = '';
 let lastSyncedTenSecLicensesSig = '';
@@ -661,6 +672,65 @@ export async function loadCloudForexNews<T = any[]>(): Promise<T | null> {
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, fullPath);
     return inMemoryCachedForexNews as T | null;
+  }
+}
+
+export async function saveCloudPlatformVideos(
+  store: PlatformVideosStorePayload
+): Promise<boolean> {
+  const sanitized = sanitizePlatformVideosStore(store);
+  inMemoryCachedVideos = sanitized;
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
+
+  const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_VIDEOS_DOC_ID}`;
+  try {
+    const nowIso = new Date().toISOString();
+    const serialized = JSON.stringify(sanitized);
+    if (serialized.length > 495000) return false;
+    if (serialized !== lastSyncedVideosSig) {
+      await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_VIDEOS_DOC_ID), {
+        updatedAt: nowIso,
+        payload: serialized,
+      });
+      lastSyncedVideosSig = serialized;
+    }
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, fullPath);
+    return false;
+  }
+}
+
+export async function loadCloudPlatformVideos(): Promise<PlatformVideosStorePayload | null> {
+  const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_VIDEOS_DOC_ID}`;
+  try {
+    let publicStore: PlatformVideosStorePayload | null = null;
+    const publicDoc = await fetchFirestoreDocRestOrSdk(SYSTEM_STATE_DOC_PATH, PLATFORM_VIDEOS_DOC_ID);
+    if (publicDoc && typeof publicDoc.payload === 'string') {
+      const parsed = JSON.parse(publicDoc.payload);
+      if (parsed && typeof parsed === 'object') {
+        publicStore = sanitizePlatformVideosStore(parsed);
+      }
+    }
+    let mainStore: PlatformVideosStorePayload | null = null;
+    if (isFirebaseAdminSignedIn()) {
+      const parsedMain = await readMainStateDoc();
+      if (parsedMain && parsedMain.platformVideosStore && typeof parsedMain.platformVideosStore === 'object') {
+        mainStore = sanitizePlatformVideosStore(parsedMain.platformVideosStore);
+      }
+    }
+    const resolved =
+      publicStore && mainStore
+        ? mergePlatformVideosStores(publicStore, mainStore)
+        : publicStore || mainStore;
+    if (resolved) {
+      inMemoryCachedVideos = resolved;
+      return resolved;
+    }
+    return inMemoryCachedVideos;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, fullPath);
+    return inMemoryCachedVideos;
   }
 }
 
@@ -1592,21 +1662,36 @@ export async function loadCloudTenSecondsLicenses(): Promise<TenSecondsLicenseSt
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TEN_SECONDS_LICENSES_DOC_ID}`;
   try {
-    const snap = await getDoc(doc(db, SYSTEM_STATE_DOC_PATH, TEN_SECONDS_LICENSES_DOC_ID));
-    if (snap.exists()) {
+    let docStore: TenSecondsLicenseStorePayload | null = null;
+    const snap = await getDocFromServer(doc(db, SYSTEM_STATE_DOC_PATH, TEN_SECONDS_LICENSES_DOC_ID)).catch(() =>
+      getDoc(doc(db, SYSTEM_STATE_DOC_PATH, TEN_SECONDS_LICENSES_DOC_ID))
+    );
+    if (snap && snap.exists()) {
       const d = snap.data();
       if (d?.payload && typeof d.payload === 'string') {
         const parsed = JSON.parse(d.payload);
         if (parsed && typeof parsed === 'object') {
-          return {
+          docStore = {
             globalEnabled: parsed.globalEnabled !== false,
+            minBotVersion: normalizeSemverString(parsed.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION),
             updatedAt: String(parsed.updatedAt || d.updatedAt || new Date().toISOString()),
-            licenses: Array.isArray(parsed.licenses) ? parsed.licenses : []
+            licenses: Array.isArray(parsed.licenses) ? parsed.licenses : [],
+            deletedKeys: Array.isArray(parsed.deletedKeys) ? parsed.deletedKeys : []
           };
         }
       }
     }
-    return null;
+
+    const mainState = await readMainStateDoc().catch(() => null);
+    const mainStore =
+      mainState?.tenSecondsLicenseStore && typeof mainState.tenSecondsLicenseStore === 'object'
+        ? (mainState.tenSecondsLicenseStore as TenSecondsLicenseStorePayload)
+        : null;
+
+    if (docStore && mainStore) {
+      return mergeTenSecondsLicenseStores(docStore, mainStore);
+    }
+    return docStore || mainStore;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, fullPath);
     return null;
@@ -1617,8 +1702,10 @@ export async function saveCloudTenSecondsLicenses(store: TenSecondsLicenseStoreP
   if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs || !store) return false;
 
   const nowIso = new Date().toISOString();
+  const minVer = normalizeSemverString(store.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION);
   const normalizedStore: TenSecondsLicenseStorePayload = {
     globalEnabled: store.globalEnabled !== false,
+    minBotVersion: minVer,
     updatedAt: store.updatedAt || nowIso,
     licenses: (Array.isArray(store.licenses) ? store.licenses : []).slice(0, 200).map((item) => {
       const cleanKey = cleanTenSecondsLicenseKey(item.key);
@@ -1639,7 +1726,8 @@ export async function saveCloudTenSecondsLicenses(store: TenSecondsLicenseStoreP
         createdAt: String(item.createdAt || nowIso).slice(0, 64),
         updatedAt: String(item.updatedAt || nowIso).slice(0, 64)
       };
-    })
+    }),
+    deletedKeys: Array.isArray(store.deletedKeys) ? store.deletedKeys.slice(-200) : []
   };
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TEN_SECONDS_LICENSES_DOC_ID}`;
@@ -1654,11 +1742,25 @@ export async function saveCloudTenSecondsLicenses(store: TenSecondsLicenseStoreP
       lastSyncedTenSecLicensesSig = serialized;
     }
 
-    // 1. Sync Global Master Kill Switch doc in robot_licenses/{sha256(TEN_SECONDS_MASTER_GATE_KEY)}
+    // Also mirror safely into zad_main_state_v1 so main-state snapshots never revert to empty licenses
+    try {
+      const existingMain = await readMainStateDoc();
+      if (existingMain) {
+        const mergedMainLic = mergeTenSecondsLicenseStores(
+          normalizedStore,
+          existingMain.tenSecondsLicenseStore || null
+        );
+        existingMain.tenSecondsLicenseStore = mergedMainLic;
+        await writeMainStateDoc(existingMain);
+      }
+    } catch (_ignoreMain) {}
+
+    // 1. Sync Global Master Kill Switch & MinVersion gate doc in robot_licenses/{sha256(TEN_SECONDS_MASTER_GATE_KEY)}
     const gateHash = await sha256Utf8Hex(TEN_SECONDS_MASTER_GATE_KEY);
     if (gateHash) {
       const gateStatus = normalizedStore.globalEnabled ? 'ACTIVE' : 'BANNED';
-      const gateSig = `GATE|${normalizedStore.globalEnabled}|${gateStatus}`;
+      const gateMemberLabel = `ZAD 10S GLOBAL GATE|v${minVer}`;
+      const gateSig = `GATE|${normalizedStore.globalEnabled}|${gateStatus}|${minVer}`;
       if (syncedLicenseSignatures.get(gateHash) !== gateSig) {
         try {
           await setDoc(doc(db, ROBOT_LICENSES_COLLECTION, gateHash), {
@@ -1667,7 +1769,7 @@ export async function saveCloudTenSecondsLicenses(store: TenSecondsLicenseStoreP
             expiryDate: '2099-12-31',
             defaultMode: 'AUTO',
             tradeStake: 1,
-            memberLabel: 'ZAD 10S GLOBAL GATE',
+            memberLabel: gateMemberLabel,
             updatedAt: nowIso
           });
           syncedLicenseSignatures.set(gateHash, gateSig);

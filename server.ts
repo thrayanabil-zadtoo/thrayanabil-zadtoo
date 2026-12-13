@@ -34,12 +34,27 @@ import {
   sanitizeLegacyContactLinks
 } from './src/types/platformConfig.ts';
 import {
+  TEN_SECONDS_DEFAULT_MIN_VERSION,
   TEN_SECONDS_KEY_HASH_PREFIX,
+  TEN_SECONDS_LOCKED_OUT_MSG,
   TEN_SECONDS_MASTER_GATE_KEY,
   cleanTenSecondsLicenseKey,
+  isBotVersionOutdated,
+  mergeTenSecondsLicenseStores,
+  normalizeSemverString,
   type TenSecondsLicenseItem,
-  type TenSecondsLicenseStorePayload
+  type TenSecondsLicenseStorePayload,
+  type TenSecondsTrialRequest
 } from './src/types/tenSecondsLicense.ts';
+import {
+  mergePlatformVideosStores,
+  parseVideoSourceUrl,
+  sanitizePlatformVideosStore,
+  seedRandomViewsCount,
+  type PlatformVideoItem,
+  type PlatformVideosStorePayload,
+  type VideoCategory
+} from './src/types/platformVideos.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -358,6 +373,8 @@ function decodeFirestoreRestFields(fields: Record<string, any> | undefined): Rec
 const SERVER_INSTANCE_ID = crypto.randomUUID().slice(0, 8);
 const MAIN_STATE_DOC_ID = 'zad_main_state_v1';
 const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
+const PLATFORM_VIDEOS_DOC_ID = 'platform_videos_v1';
+const TEN_SECONDS_LICENSES_DOC_ID = 'ten_seconds_licenses_v1';
 const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
 let firestoreWriteBackoffUntilMs = 0;
 let firestoreReadBackoffUntilMs = 0;
@@ -1246,6 +1263,7 @@ export interface TelegramBotConfig {
   botToken: string;
   botUsername: string;
   adminTelegramUsername: string;
+  adminNotificationChatId?: string;
   freeChannelLink: string;
   officialWebsiteUrl: string;
   quotexReferralUrl: string;
@@ -1348,6 +1366,8 @@ interface PersistedState {
   lastDispatchedEpochMinute?: number;
   lastOnboardingBotUpdateId?: number;
   tenSecondsLicenseStore?: TenSecondsLicenseStorePayload;
+  tenSecondsTrialRequests?: TenSecondsTrialRequest[];
+  platformVideosStore?: PlatformVideosStorePayload;
 }
 
 const defaultRobotSettings: QuotexRobotSettings = {
@@ -2642,6 +2662,7 @@ const defaultTelegramBotConfig: TelegramBotConfig = {
   botToken: '9229198517:AAH026I-mlMHGtCZakEwxQuQQ6P341wKnkY',
   botUsername: '@Zadfx_bot',
   adminTelegramUsername: DEFAULT_TELEGRAM_SUPPORT_HANDLE,
+  adminNotificationChatId: '',
   freeChannelLink: 'https://t.me/ZadNBFX',
   officialWebsiteUrl: 'https://fx.zadtoo.com',
   quotexReferralUrl: 'https://broker-qx.pro/sign-up/?lid=893976',
@@ -2918,19 +2939,70 @@ let isCloudStateLoaded = false;
 let currentStateUpdatedAt = '';
 let tenSecondsLicenseStore: TenSecondsLicenseStorePayload = {
   globalEnabled: true,
+  minBotVersion: TEN_SECONDS_DEFAULT_MIN_VERSION,
   updatedAt: '',
-  licenses: []
+  licenses: [],
+  deletedKeys: []
 };
+let tenSecondsTrialRequestsStore: TenSecondsTrialRequest[] = [];
+let platformVideosStore: PlatformVideosStorePayload = sanitizePlatformVideosStore({});
 const firestoreTenSecHashCache = new Map<string, { ts: number; doc: Record<string, any> | null }>();
+
+const TEN_SECONDS_PRESENCE_TTL_MS = 150_000;
+interface TenSecondsPresenceEntry {
+  deviceId: string;
+  keyHash: string;
+  memberLabel: string;
+  armed: boolean;
+  pair: string;
+  botVersion: string;
+  lastSeenMs: number;
+}
+const tenSecondsOnlinePresence = new Map<string, TenSecondsPresenceEntry>();
+
+function pruneAndCountTenSecondsPresence(nowMs = Date.now()): {
+  onlineUsersCount: number;
+  armedUsersCount: number;
+} {
+  let armed = 0;
+  for (const [k, entry] of tenSecondsOnlinePresence.entries()) {
+    if (nowMs - entry.lastSeenMs > TEN_SECONDS_PRESENCE_TTL_MS) {
+      tenSecondsOnlinePresence.delete(k);
+    } else if (entry.armed) {
+      armed++;
+    }
+  }
+  return {
+    onlineUsersCount: tenSecondsOnlinePresence.size,
+    armedUsersCount: armed
+  };
+}
 
 function sanitizeTenSecondsLicenseStore(raw: any): TenSecondsLicenseStorePayload {
   const nowIso = new Date().toISOString();
   const listRaw: any[] = Array.isArray(raw?.licenses) ? raw.licenses : [];
+  const delMap = new Map<string, string>();
+  if (Array.isArray(raw?.deletedKeys)) {
+    for (const d of raw.deletedKeys) {
+      if (!d || typeof d !== 'object') continue;
+      const k = cleanTenSecondsLicenseKey(String(d.key || ''));
+      const dt = String(d.deletedAt || nowIso).slice(0, 64);
+      if (k && dt) {
+        const prev = delMap.get(k);
+        if (!prev || dt > prev) delMap.set(k, dt);
+      }
+    }
+  }
+
   const deduped = new Map<string, TenSecondsLicenseItem>();
   for (const item of listRaw) {
     if (!item || typeof item !== 'object') continue;
     const key = cleanTenSecondsLicenseKey(String(item.key || ''));
     if (!key || key.length < 4) continue;
+    const updatedAt = String(item.updatedAt || item.createdAt || nowIso).slice(0, 64);
+    const delAt = delMap.get(key);
+    if (delAt && delAt >= updatedAt) continue;
+
     const expRaw = String(item.expiryDate || '').trim();
     const expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(expRaw) ? expRaw : '2099-12-31';
     const status = item.status === 'PENDING' || item.status === 'BANNED' ? item.status : 'ACTIVE';
@@ -2946,14 +3018,16 @@ function sanitizeTenSecondsLicenseStore(raw: any): TenSecondsLicenseStorePayload
       boundDeviceSeenAt: String(item.boundDeviceSeenAt || '').trim().slice(0, 64),
       notes: String(item.notes || '').trim().slice(0, 240),
       createdAt: String(item.createdAt || nowIso).slice(0, 64),
-      updatedAt: String(item.updatedAt || nowIso).slice(0, 64)
+      updatedAt
     };
     deduped.set(key, cleanItem);
   }
   return {
     globalEnabled: raw?.globalEnabled !== false,
+    minBotVersion: normalizeSemverString(raw?.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION),
     updatedAt: String(raw?.updatedAt || nowIso).slice(0, 64),
-    licenses: Array.from(deduped.values()).slice(0, 200)
+    licenses: Array.from(deduped.values()).slice(0, 200),
+    deletedKeys: Array.from(delMap.entries()).map(([key, deletedAt]) => ({ key, deletedAt })).slice(-200)
   };
 }
 
@@ -2991,13 +3065,14 @@ async function lookupTenSecondsLicenseHashInFirestore(rawString: string, bypassC
   }
 }
 
-async function syncTenSecondsLicensesToFirestoreServer(store: TenSecondsLicenseStorePayload): Promise<void> {
-  if (Date.now() < firestoreWriteBackoffUntilMs) return;
+async function syncTenSecondsLicensesToFirestoreServer(store: TenSecondsLicenseStorePayload): Promise<boolean> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return false;
   const idToken = await getServerAdminFirebaseIdToken();
-  if (!idToken) return;
+  if (!idToken) return false;
   const nowIso = new Date().toISOString();
+  const minVer = normalizeSemverString(store.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION);
   try {
-    await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/ten_seconds_licenses_v1`, {
+    await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TEN_SECONDS_LICENSES_DOC_ID}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -3013,13 +3088,14 @@ async function syncTenSecondsLicensesToFirestoreServer(store: TenSecondsLicenseS
 
     const gateHash = crypto.createHash('sha256').update(TEN_SECONDS_MASTER_GATE_KEY, 'utf8').digest('hex');
     const gateStatus = store.globalEnabled ? 'ACTIVE' : 'BANNED';
+    const gateMemberLabel = `ZAD 10S GLOBAL GATE|v${minVer}`;
     const gateDocFields = {
       active: toFirestoreRestValue(store.globalEnabled),
       status: toFirestoreRestValue(gateStatus),
       expiryDate: toFirestoreRestValue('2099-12-31'),
       defaultMode: toFirestoreRestValue('AUTO'),
       tradeStake: toFirestoreRestValue(1),
-      memberLabel: toFirestoreRestValue('ZAD 10S GLOBAL GATE'),
+      memberLabel: toFirestoreRestValue(gateMemberLabel),
       updatedAt: toFirestoreRestValue(nowIso)
     };
     await fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${gateHash}`, {
@@ -3038,7 +3114,7 @@ async function syncTenSecondsLicensesToFirestoreServer(store: TenSecondsLicenseS
         expiryDate: '2099-12-31',
         defaultMode: 'AUTO',
         tradeStake: 1,
-        memberLabel: 'ZAD 10S GLOBAL GATE',
+        memberLabel: gateMemberLabel,
         updatedAt: nowIso
       }
     });
@@ -3078,7 +3154,37 @@ async function syncTenSecondsLicensesToFirestoreServer(store: TenSecondsLicenseS
         }
       });
     }
-  } catch (_e) {}
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function syncPlatformVideosToFirestoreServer(store: PlatformVideosStorePayload): Promise<boolean> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return false;
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (!idToken) return false;
+  const nowIso = new Date().toISOString();
+  const payloadStr = JSON.stringify(sanitizePlatformVideosStore(store));
+  if (payloadStr.length > 495_000) return false;
+  try {
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${PLATFORM_VIDEOS_DOC_ID}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        fields: {
+          updatedAt: toFirestoreRestValue(nowIso),
+          payload: toFirestoreRestValue(payloadStr)
+        }
+      })
+    });
+    return resp.ok;
+  } catch (_e) {
+    return false;
+  }
 }
 
 function applyParsedState(parsed: Partial<PersistedState>) {
@@ -3094,6 +3200,10 @@ function applyParsedState(parsed: Partial<PersistedState>) {
       telegramBotConfigStore.adminTelegramUsername,
       DEFAULT_TELEGRAM_SUPPORT_HANDLE
     );
+    const parsedAdminChat = String(telegramBotConfigStore.adminNotificationChatId || '').trim();
+    if (!/^-?\d{5,20}$/.test(parsedAdminChat)) {
+      telegramBotConfigStore.adminNotificationChatId = '';
+    }
   }
   if (parsed.pushRelayConfig && typeof parsed.pushRelayConfig === 'object') {
     pushRelayConfigStore = {
@@ -3173,9 +3283,31 @@ function applyParsedState(parsed: Partial<PersistedState>) {
   }
   if (parsed.tenSecondsLicenseStore && typeof parsed.tenSecondsLicenseStore === 'object') {
     const incomingStore = sanitizeTenSecondsLicenseStore(parsed.tenSecondsLicenseStore);
-    if (!tenSecondsLicenseStore.updatedAt || incomingStore.updatedAt >= tenSecondsLicenseStore.updatedAt) {
-      tenSecondsLicenseStore = incomingStore;
+    tenSecondsLicenseStore = sanitizeTenSecondsLicenseStore(
+      mergeTenSecondsLicenseStores(incomingStore, tenSecondsLicenseStore)
+    );
+  }
+  if (parsed.platformVideosStore && typeof parsed.platformVideosStore === 'object') {
+    platformVideosStore = mergePlatformVideosStores(platformVideosStore, parsed.platformVideosStore);
+  }
+  if (parsed.tenSecondsTrialRequests && Array.isArray(parsed.tenSecondsTrialRequests)) {
+    const byId = new Map<string, TenSecondsTrialRequest>();
+    for (const r of [...tenSecondsTrialRequestsStore, ...parsed.tenSecondsTrialRequests]) {
+      if (!r || typeof r !== 'object' || !r.id || !r.name) continue;
+      byId.set(String(r.id), {
+        id: String(r.id).slice(0, 64),
+        name: String(r.name || '').trim().slice(0, 120),
+        country: String(r.country || '').trim().slice(0, 80),
+        brokerType: String(r.brokerType || '').trim().slice(0, 80),
+        telegramUsername: String(r.telegramUsername || '').trim().slice(0, 80),
+        telegramDelivered: Boolean(r.telegramDelivered),
+        telegramError: r.telegramError ? String(r.telegramError).slice(0, 200) : undefined,
+        createdAt: String(r.createdAt || new Date().toISOString()).slice(0, 64)
+      });
     }
+    tenSecondsTrialRequestsStore = Array.from(byId.values())
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 200);
   }
   if (parsed.dailyStats && Array.isArray(parsed.dailyStats)) {
     for (const item of parsed.dailyStats) {
@@ -3559,6 +3691,43 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
           const errTxt = await resp.text().catch(() => '');
           handleServerFirestoreReadStatus('loadStateFromCloudAndDisk', resp.status, errTxt);
         }
+
+        // Also hydrate dedicated system_state/ten_seconds_licenses_v1 so accounts stored there are never dropped
+        try {
+          const licResp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TEN_SECONDS_LICENSES_DOC_ID}`, {
+            headers: { Authorization: `Bearer ${idToken}` }
+          });
+          if (licResp.ok) {
+            const licDoc: any = await licResp.json().catch(() => null);
+            const licPayload = String(licDoc?.fields?.payload?.stringValue || '');
+            if (licPayload) {
+              const parsedLic = JSON.parse(licPayload);
+              if (parsedLic && typeof parsedLic === 'object') {
+                const cloudTenSec = sanitizeTenSecondsLicenseStore(parsedLic);
+                tenSecondsLicenseStore = sanitizeTenSecondsLicenseStore(
+                  mergeTenSecondsLicenseStores(tenSecondsLicenseStore, cloudTenSec)
+                );
+              }
+            }
+          }
+        } catch (_licErr) {}
+
+        // Also hydrate dedicated system_state/platform_videos_v1
+        try {
+          const vidResp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${PLATFORM_VIDEOS_DOC_ID}`, {
+            headers: { Authorization: `Bearer ${idToken}` }
+          });
+          if (vidResp.ok) {
+            const vidDoc: any = await vidResp.json().catch(() => null);
+            const vidPayload = String(vidDoc?.fields?.payload?.stringValue || '');
+            if (vidPayload) {
+              const parsedVid = JSON.parse(vidPayload);
+              if (parsedVid && typeof parsedVid === 'object') {
+                platformVideosStore = mergePlatformVideosStores(platformVideosStore, parsedVid);
+              }
+            }
+          }
+        } catch (_vidErr) {}
       }
     } catch (_e) {
       // Do not mark hasCloudStateHydrated on transient failure so next poll retries cleanly without overwriting cloud
@@ -3822,7 +3991,9 @@ async function saveState(opts?: { forceCloud?: boolean; skipCloud?: boolean }): 
       paymentTransactions: paymentTransactionsStore.slice(0, 150),
       lastDispatchedEpochMinute,
       lastOnboardingBotUpdateId,
-      tenSecondsLicenseStore
+      tenSecondsLicenseStore,
+      tenSecondsTrialRequests: tenSecondsTrialRequestsStore.slice(0, 200),
+      platformVideosStore
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
     if (!opts?.skipCloud) {
@@ -7319,6 +7490,50 @@ async function processInteractiveTelegramBotUpdate(update: any, token: string) {
     const firstName = msg.chat.first_name || '';
     const lastName = msg.chat.last_name || '';
     const fallbackName = [firstName, lastName].filter(Boolean).join(' ') || 'عضو جديد';
+
+    const expectedAdminLinkToken = crypto
+      .createHmac('sha256', ADMIN_SESSION_SECRET)
+      .update('zad_admin_tg_link_v1')
+      .digest('hex')
+      .slice(0, 14);
+    const normalizedAdminHandle = extractTelegramHandle(
+      telegramBotConfigStore.adminTelegramUsername,
+      DEFAULT_TELEGRAM_SUPPORT_HANDLE
+    ).replace(/^@+/, '').toLowerCase();
+
+    if (text && text.startsWith(`/start zadadm_${expectedAdminLinkToken}`)) {
+      telegramBotConfigStore.adminNotificationChatId = chatId;
+      await saveState();
+      await sendTelegramInlineMessage(
+        token,
+        chatId,
+        `✅ <b>تم ربط حسابك كمشرف للموقع بنجاح!</b>\n\n` +
+          `🆔 <b>رقم المحادثة المربوط:</b> <code>${escapeTgHtml(chatId)}</code>\n` +
+          `🚀 ستصلك هنا فوراً جميع طلبات تجربة <b>روبوت العشر ثواني</b> الواردة من زوار الموقع.`,
+        undefined,
+        'HTML'
+      );
+      return;
+    }
+
+    if (
+      msg.chat.username &&
+      normalizedAdminHandle &&
+      String(msg.chat.username).trim().toLowerCase() === normalizedAdminHandle &&
+      telegramBotConfigStore.adminNotificationChatId !== chatId
+    ) {
+      telegramBotConfigStore.adminNotificationChatId = chatId;
+      saveState();
+      if (text.startsWith('/start')) {
+        await sendTelegramInlineMessage(
+          token,
+          chatId,
+          `✅ <b>تم ربط حساب المشرف (${escapeTgHtml(tgUsername)}) بنجاح!</b>\n🆔 <code>${escapeTgHtml(chatId)}</code>\nستصلك هنا فوراً طلبات تجربة روبوت العشر ثواني.`,
+          undefined,
+          'HTML'
+        );
+      }
+    }
 
     if (!text) return;
 
@@ -10918,6 +11133,7 @@ async function startServer() {
       req.path === '/api/quotex-robot/feed' ||
       req.path === '/api/quotex-robot/report-trade' ||
       req.path === '/api/ten-seconds-robot/verify' ||
+      req.path === '/api/ten-seconds-robot/presence' ||
       req.path.endsWith('.user.js');
 
     if (origin && isTrustedAppOrigin(origin)) {
@@ -12490,47 +12706,379 @@ async function startServer() {
   });
 
   // --- 10-Second OTC Sniper Robot License Management & Remote Kill-Switch ---
+  function getAdminTelegramLinkToken(): string {
+    return crypto
+      .createHmac('sha256', ADMIN_SESSION_SECRET)
+      .update('zad_admin_tg_link_v1')
+      .digest('hex')
+      .slice(0, 14);
+  }
+
+  function getValidAdminNotificationChatId(): string {
+    const raw = String(telegramBotConfigStore.adminNotificationChatId || '').trim();
+    return /^-?\d{5,20}$/.test(raw) ? raw : '';
+  }
+
+  function getTenSecondsNotifyBotTokens(): string[] {
+    return Array.from(
+      new Set(
+        [
+          String(telegramBotConfigStore.botToken || '').trim(),
+          String(DEFAULT_FREE_BOT_TOKEN || '').trim(),
+          String(autoPilot.vipBotToken || '').trim()
+        ].filter(Boolean)
+      )
+    );
+  }
+
+  async function resolveAdminTelegramChatId(
+    botTokens: string[],
+    targetUsernameOverride?: string
+  ): Promise<{ chatId: string; botToken: string }> {
+    const cleanAdminHandle = (
+      targetUsernameOverride ||
+      extractTelegramHandle(telegramBotConfigStore.adminTelegramUsername, DEFAULT_TELEGRAM_SUPPORT_HANDLE)
+    )
+      .replace(/^@+/, '')
+      .trim()
+      .toLowerCase();
+
+    if (!targetUsernameOverride) {
+      const storedAdminChatId = getValidAdminNotificationChatId();
+      if (storedAdminChatId) {
+        return { chatId: storedAdminChatId, botToken: botTokens[0] || '' };
+      }
+    }
+
+    const matchedKnownUser = telegramBotUsersStore.find(
+      (u) =>
+        u.username &&
+        u.username.replace(/^@+/, '').trim().toLowerCase() === cleanAdminHandle &&
+        /^-?\d{5,20}$/.test(String(u.telegramChatId || '').trim())
+    );
+    if (matchedKnownUser) {
+      telegramBotConfigStore.adminNotificationChatId = String(matchedKnownUser.telegramChatId).trim();
+      saveState().catch(() => {});
+      return { chatId: telegramBotConfigStore.adminNotificationChatId, botToken: botTokens[0] || '' };
+    }
+
+    const expectedDeepLink = `/start zadadm_${getAdminTelegramLinkToken()}`;
+
+    // Read-only recent updates lookup across available bots (never passes offset, safe for poller)
+    for (const tok of botTokens) {
+      if (!tok) continue;
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 5000);
+        const resp = await fetch(`https://api.telegram.org/bot${tok}/getUpdates?limit=40`, {
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
+        const data: any = await resp.json().catch(() => null);
+        const updates: any[] = Array.isArray(data?.result) ? data.result : [];
+        for (let i = updates.length - 1; i >= 0; i--) {
+          const msgObj = updates[i]?.message;
+          const msgText = String(msgObj?.text || '').trim();
+          const chat = msgObj?.chat || updates[i]?.callback_query?.message?.chat || updates[i]?.callback_query?.from;
+          const uname = String(chat?.username || '').trim().toLowerCase();
+          const cid = chat?.id ? String(chat.id) : '';
+          if (
+            cid &&
+            /^-?\d{5,20}$/.test(cid) &&
+            ((msgText && msgText.startsWith(expectedDeepLink)) || (uname && uname === cleanAdminHandle))
+          ) {
+            telegramBotConfigStore.adminNotificationChatId = cid;
+            saveState().catch(() => {});
+            return { chatId: cid, botToken: tok };
+          }
+        }
+      } catch (_e) {}
+    }
+
+    return { chatId: '', botToken: botTokens[0] || '' };
+  }
+
+  async function deliverTrialRequestToAdminTelegram(item: TenSecondsTrialRequest): Promise<{ ok: boolean; error?: string }> {
+    const candidateTokens = getTenSecondsNotifyBotTokens();
+    if (candidateTokens.length === 0) {
+      return { ok: false, error: 'لم يتم ضبط توكن البوت بعد' };
+    }
+
+    const { chatId, botToken } = await resolveAdminTelegramChatId(candidateTokens);
+    const activeToken = botToken || candidateTokens[0];
+    if (!chatId) {
+      return { ok: false, error: 'بانتظار ربط حساب المشرف عبر بوت التليجرام' };
+    }
+
+    const cleanHandle = item.telegramUsername.replace(/^@+/, '').trim();
+    const formattedMsg =
+      `🚀 <b>طلب جديد لتجربة روبوت العشر ثواني مجاناً</b>\n\n` +
+      `👤 <b>الاسم:</b> ${escapeTgHtml(item.name)}\n` +
+      `🌍 <b>الدولة:</b> ${escapeTgHtml(item.country)}\n` +
+      `🏦 <b>نوع البروكر:</b> ${escapeTgHtml(item.brokerType)}\n` +
+      `📱 <b>تليجرام الزائر:</b> @${escapeTgHtml(cleanHandle)}\n` +
+      `🕒 <b>الوقت:</b> ${escapeTgHtml(new Date(item.createdAt).toLocaleString('ar-EG'))}\n\n` +
+      `<i>يمكنك التواصل مباشرة مع الزائر عبر الزر بالأسفل:</i>`;
+
+    const buttons = /^[A-Za-z0-9_]{3,64}$/.test(cleanHandle)
+      ? [[{ text: `💬 تواصل مع @${cleanHandle}`, url: `https://t.me/${cleanHandle}` }]]
+      : undefined;
+
+    for (const tok of [activeToken, ...candidateTokens.filter((t) => t !== activeToken)]) {
+      const sent = await sendTelegramInlineMessage(tok, chatId, formattedMsg, buttons, 'HTML');
+      if (sent?.ok) {
+        return { ok: true };
+      }
+    }
+
+    return { ok: false, error: 'تعذر الإرسال إلى تليجرام المشرف' };
+  }
+
   app.get('/api/ten-seconds-robot/licenses', requireAdminAuth, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    await loadStateFromCloudAndDisk(!isCloudStateLoaded);
+    const presenceStats = pruneAndCountTenSecondsPresence();
+    const botHandle = (telegramBotConfigStore.botUsername || '@Zadfx_bot').replace(/^@+/, '').trim() || 'Zadfx_bot';
+    const adminLinkUrl = `https://t.me/${botHandle}?start=zadadm_${getAdminTelegramLinkToken()}`;
+    res.json({
+      ok: true,
+      store: tenSecondsLicenseStore,
+      onlineUsersCount: presenceStats.onlineUsersCount,
+      armedUsersCount: presenceStats.armedUsersCount,
+      trialRequests: tenSecondsTrialRequestsStore.slice(0, 60),
+      adminNotificationChatId: getValidAdminNotificationChatId(),
+      botUsername: `@${botHandle}`,
+      adminLinkUrl
+    });
+  });
+
+  app.post('/api/ten-seconds-robot/admin-notify-chat', requireAdminAuth, async (req, res) => {
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
+    const candidateTokens = getTenSecondsNotifyBotTokens();
+    const botHandle = (telegramBotConfigStore.botUsername || '@Zadfx_bot').replace(/^@+/, '').trim() || 'Zadfx_bot';
+    const adminLinkUrl = `https://t.me/${botHandle}?start=zadadm_${getAdminTelegramLinkToken()}`;
+
+    await pollOnboardingTelegramBotUpdates().catch(() => {});
+
+    if (req.body?.autoDetect === true) {
+      const detected = await resolveAdminTelegramChatId(candidateTokens);
+      if (!detected.chatId) {
+        return res.status(404).json({
+          ok: false,
+          adminLinkUrl,
+          error: `لم نرصد ضغطتك على ابدأ (Start) في @${botHandle} بعد — اضغط زر «فتح البوت للربط التلقائي» ثم اضغط Start في تليجرام، ثم اضغط فحص وتأكيد الربط.`
+        });
+      }
+      telegramBotConfigStore.adminNotificationChatId = detected.chatId;
+      await saveState();
+      const tok = detected.botToken || candidateTokens[0];
+      const testSend = tok
+        ? await sendTelegramInlineMessage(
+            tok,
+            detected.chatId,
+            `✅ <b>تم الربط التلقائي بنجاح!</b>\n🆔 <code>${escapeTgHtml(detected.chatId)}</code>\nستصلك هنا فوراً جميع طلبات تجربة روبوت العشر ثواني.`,
+            undefined,
+            'HTML'
+          )
+        : { ok: false, description: '' };
+      return res.json({
+        ok: true,
+        adminNotificationChatId: detected.chatId,
+        adminLinkUrl,
+        testSent: Boolean(testSend?.ok),
+        testError: testSend?.ok ? '' : String(testSend?.description || '')
+      });
+    }
+
+    const rawInput = String(req.body?.chatId || '').trim();
+    if (!rawInput) {
+      return res.status(400).json({ ok: false, error: 'يرجى كتابة رقم الـ Chat ID أو استخدام زر الربط التلقائي عبر البوت' });
+    }
+
+    // If user typed a @username like @NBFX2021, do NOT strip letters into fake numbers!
+    if (/[a-zA-Z@]/.test(rawInput)) {
+      const cleanHandle = rawInput.replace(/^https?:\/\/t\.me\//i, '').replace(/^@+/, '').trim();
+      const found = cleanHandle ? await resolveAdminTelegramChatId(candidateTokens, cleanHandle) : { chatId: '', botToken: '' };
+      if (!found.chatId) {
+        return res.status(400).json({
+          ok: false,
+          adminLinkUrl,
+          error: `تليجرام لا يسمح للبوت بمراسلة المعرّف (@${cleanHandle}) مباشرة بالأحرف. اضغط زر «فتح @${botHandle} للربط التلقائي» ثم اضغط Start في تليجرام ليتم جلب رقم حسابك تلقائياً دون كتابة أي أرقام!`
+        });
+      }
+      telegramBotConfigStore.adminNotificationChatId = found.chatId;
+      await saveState();
+      const tok = found.botToken || candidateTokens[0];
+      const testSend = tok
+        ? await sendTelegramInlineMessage(
+            tok,
+            found.chatId,
+            `✅ <b>تم ربط الحساب (@${escapeTgHtml(cleanHandle)}) بنجاح!</b>\n🆔 <code>${escapeTgHtml(found.chatId)}</code>\nستصلك هنا فوراً جميع طلبات تجربة روبوت العشر ثواني.`,
+            undefined,
+            'HTML'
+          )
+        : { ok: false, description: '' };
+      return res.json({
+        ok: true,
+        adminNotificationChatId: found.chatId,
+        adminLinkUrl,
+        testSent: Boolean(testSend?.ok),
+        testError: testSend?.ok ? '' : String(testSend?.description || '')
+      });
+    }
+
+    const numericId = rawInput.replace(/[^0-9-]/g, '');
+    if (!/^-?\d{5,20}$/.test(numericId)) {
+      return res.status(400).json({
+        ok: false,
+        adminLinkUrl,
+        error: 'رقم Chat ID غير مكتمل (يجب أن يتكون من أرقام حسابك في تليجرام مثل 589124011، أو استخدم زر الربط التلقائي بالضغط على Start داخل البوت).'
+      });
+    }
+
+    let delivered = false;
+    let lastError = '';
+    for (const tok of candidateTokens) {
+      const testSend = await sendTelegramInlineMessage(
+        tok,
+        numericId,
+        '✅ <b>تم ربط حساب المشرف بنجاح!</b>\nستصلك هنا فوراً جميع طلبات تجربة <b>روبوت العشر ثواني</b> الواردة من زوار الموقع.',
+        undefined,
+        'HTML'
+      );
+      if (testSend?.ok) {
+        delivered = true;
+        break;
+      }
+      lastError = String(testSend?.description || '');
+    }
+
+    if (!delivered) {
+      return res.status(400).json({
+        ok: false,
+        adminLinkUrl,
+        error: `تعذر إرسال رسالة اختبار للرقم (${numericId}): تأكد من أنك ضغطت Start في بوت @${botHandle} بهذا الحساب وأن الرقم صحيح (${lastError || 'chat not found'}).`
+      });
+    }
+
+    telegramBotConfigStore.adminNotificationChatId = numericId;
+    await saveState();
     res.json({
       ok: true,
-      store: tenSecondsLicenseStore
+      adminNotificationChatId: numericId,
+      adminLinkUrl,
+      testSent: true,
+      testError: ''
+    });
+  });
+
+  app.post('/api/ten-seconds-robot/request-trial', async (req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+    const country = typeof req.body?.country === 'string' ? req.body.country.trim().slice(0, 80) : '';
+    const brokerType = typeof req.body?.brokerType === 'string' ? req.body.brokerType.trim().slice(0, 80) : '';
+    const rawTg = typeof req.body?.telegramUsername === 'string' ? req.body.telegramUsername.trim().slice(0, 80) : '';
+    const telegramUsername = rawTg.replace(/^https?:\/\/t\.me\//i, '').replace(/^@+/, '');
+
+    if (!name || name.length < 2) {
+      return res.status(400).json({ ok: false, error: 'يرجى كتابة الاسم الكامل' });
+    }
+    if (!country || country.length < 2) {
+      return res.status(400).json({ ok: false, error: 'يرجى تحديد الدولة' });
+    }
+    if (!brokerType || brokerType.length < 2) {
+      return res.status(400).json({ ok: false, error: 'يرجى اختيار نوع البروكر' });
+    }
+    if (!telegramUsername || telegramUsername.length < 3) {
+      return res.status(400).json({ ok: false, error: 'يرجى كتابة معرف التليجرام الخاص بك' });
+    }
+
+    const requestItem: TenSecondsTrialRequest = {
+      id: `trial_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      name,
+      country,
+      brokerType,
+      telegramUsername: `@${telegramUsername}`,
+      telegramDelivered: false,
+      createdAt: new Date().toISOString()
+    };
+
+    const tgResult = await deliverTrialRequestToAdminTelegram(requestItem);
+    requestItem.telegramDelivered = Boolean(tgResult.ok);
+    if (!tgResult.ok && tgResult.error) {
+      requestItem.telegramError = tgResult.error;
+    }
+
+    tenSecondsTrialRequestsStore.unshift(requestItem);
+    if (tenSecondsTrialRequestsStore.length > 200) {
+      tenSecondsTrialRequestsStore = tenSecondsTrialRequestsStore.slice(0, 200);
+    }
+    await saveState();
+
+    res.json({
+      ok: true,
+      telegramDelivered: requestItem.telegramDelivered,
+      adminTelegram: extractTelegramHandle(telegramBotConfigStore.adminTelegramUsername, DEFAULT_TELEGRAM_SUPPORT_HANDLE),
+      request: requestItem
     });
   });
 
   app.post('/api/ten-seconds-robot/licenses', requireAdminAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     if (!isCloudStateLoaded) {
-      await loadStateFromCloudAndDisk();
+      await loadStateFromCloudAndDisk(true);
     }
     const incoming = req.body?.store ?? req.body;
     if (!incoming || typeof incoming !== 'object') {
       return res.status(400).json({ ok: false, error: 'بيانات التراخيص غير صالحة' });
     }
+    const nowIso = new Date().toISOString();
     const deletedKeys: string[] = Array.isArray(req.body?.deletedKeys)
       ? req.body.deletedKeys.map((k: any) => cleanTenSecondsLicenseKey(String(k || ''))).filter(Boolean)
       : [];
 
-    const nextStore = sanitizeTenSecondsLicenseStore({
+    const extraTombstones = deletedKeys.map((key) => ({ key, deletedAt: nowIso }));
+    const incomingWithDeleted = {
       ...incoming,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso,
+      deletedKeys: [
+        ...(Array.isArray(incoming.deletedKeys) ? incoming.deletedKeys : []),
+        ...extraTombstones
+      ]
+    };
+
+    const mergedStore = mergeTenSecondsLicenseStores(incomingWithDeleted, tenSecondsLicenseStore);
+    const nextStore = sanitizeTenSecondsLicenseStore({
+      ...mergedStore,
+      globalEnabled: incoming.globalEnabled !== undefined ? incoming.globalEnabled !== false : mergedStore.globalEnabled,
+      minBotVersion: incoming.minBotVersion
+        ? normalizeSemverString(incoming.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION)
+        : mergedStore.minBotVersion,
+      updatedAt: nowIso
     });
     tenSecondsLicenseStore = nextStore;
     firestoreTenSecHashCache.clear();
-    await saveState();
-    syncTenSecondsLicensesToFirestoreServer(nextStore).catch(() => {});
+    await saveState({ forceCloud: true });
+    await syncTenSecondsLicensesToFirestoreServer(nextStore).catch(() => false);
 
     if (deletedKeys.length > 0) {
       const idToken = await getServerAdminFirebaseIdToken().catch(() => '');
       if (idToken) {
-        for (const dk of deletedKeys.slice(0, 20)) {
-          const dHash = crypto.createHash('sha256').update(`${TEN_SECONDS_KEY_HASH_PREFIX}${dk}`, 'utf8').digest('hex');
-          fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${dHash}`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${idToken}` }
-          }).catch(() => {});
-        }
+        await Promise.all(
+          deletedKeys.slice(0, 20).map((dk) => {
+            const dHash = crypto.createHash('sha256').update(`${TEN_SECONDS_KEY_HASH_PREFIX}${dk}`, 'utf8').digest('hex');
+            return fetch(`${FIRESTORE_SERVER_REST_BASE}/robot_licenses/${dHash}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${idToken}` }
+            }).catch(() => {});
+          })
+        );
       }
     }
 
@@ -12545,6 +13093,8 @@ async function startServer() {
   });
 
   app.post('/api/ten-seconds-robot/verify', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
@@ -12552,26 +13102,47 @@ async function startServer() {
     const deviceId = typeof req.body?.deviceId === 'string'
       ? req.body.deviceId.replace(/[^A-Za-z0-9_.\-:]/g, '').slice(0, 120)
       : '';
+    const clientBotVersion = typeof req.body?.botVersion === 'string' ? req.body.botVersion.trim().slice(0, 24) : '';
     const cleanKey = cleanTenSecondsLicenseKey(rawKey);
 
     if (!cleanKey || cleanKey.length < 4) {
       return res.status(401).json({
         ok: false,
         authorized: false,
+        lockedOut: false,
         error: 'أدخل مفتاح التفعيل الصادر من المشرف لتشغيل روبوت 10 ثواني.'
       });
     }
 
-    // 1. Check Global Master Kill Switch (Express local state + Firestore gate fallback)
+    // 1. Check Global Master Kill Switch & Min Version (Express local state + Firestore gate fallback)
     const gateDoc = await lookupTenSecondsLicenseHashInFirestore(TEN_SECONDS_MASTER_GATE_KEY);
     const localGlobalDisabled = tenSecondsLicenseStore.globalEnabled === false;
     const cloudGlobalDisabled = Boolean(gateDoc && (gateDoc.active === false || gateDoc.status === 'BANNED'));
+    const gateLabelVerMatch = String(gateDoc?.memberLabel || '').match(/\|v(\d+\.\d+(?:\.\d+)?)/i);
+    const effectiveMinVersion = normalizeSemverString(
+      tenSecondsLicenseStore.minBotVersion || (gateLabelVerMatch ? gateLabelVerMatch[1] : TEN_SECONDS_DEFAULT_MIN_VERSION),
+      TEN_SECONDS_DEFAULT_MIN_VERSION
+    );
+
     if (localGlobalDisabled || cloudGlobalDisabled) {
       return res.status(403).json({
         ok: false,
         authorized: false,
+        lockedOut: true,
         globalDisabled: true,
-        error: '⛔ تم إيقاف روبوت 10 ثواني مؤقتاً من لوحة التحكم الرئيسية للمشرف.'
+        minBotVersion: effectiveMinVersion,
+        error: TEN_SECONDS_LOCKED_OUT_MSG
+      });
+    }
+
+    if (isBotVersionOutdated(clientBotVersion, effectiveMinVersion)) {
+      return res.status(403).json({
+        ok: false,
+        authorized: false,
+        lockedOut: true,
+        outdatedVersion: true,
+        minBotVersion: effectiveMinVersion,
+        error: TEN_SECONDS_LOCKED_OUT_MSG
       });
     }
 
@@ -12596,7 +13167,8 @@ async function startServer() {
       return res.status(403).json({
         ok: false,
         authorized: false,
-        error: '⛔ مفتاح التفعيل غير مسجل أو تم إلغاؤه من المشرف.'
+        lockedOut: true,
+        error: TEN_SECONDS_LOCKED_OUT_MSG
       });
     }
 
@@ -12610,16 +13182,18 @@ async function startServer() {
       return res.status(403).json({
         ok: false,
         authorized: false,
+        lockedOut: true,
         memberLabel: resolvedLabel,
-        error: '⏳ هذا المفتاح بانتظار التفعيل من قِبل المشرف.'
+        error: TEN_SECONDS_LOCKED_OUT_MSG
       });
     }
     if (resolvedStatus === 'BANNED' || !resolvedActive) {
       return res.status(403).json({
         ok: false,
         authorized: false,
+        lockedOut: true,
         memberLabel: resolvedLabel,
-        error: '⛔ تم إيقاف صلاحية هذا المفتاح من المشرف.'
+        error: TEN_SECONDS_LOCKED_OUT_MSG
       });
     }
 
@@ -12628,12 +13202,11 @@ async function startServer() {
       return res.status(403).json({
         ok: false,
         authorized: false,
+        lockedOut: true,
         memberLabel: resolvedLabel,
         expiryDate: resolvedExpiry,
         daysLeft: 0,
-        error: resolvedExpiry
-          ? `⛔ انتهت صلاحية هذا المفتاح بتاريخ (${resolvedExpiry}). يرجى مراجعة المشرف للتجديد.`
-          : '⛔ لم يتم تحديد مدة صلاحية لهذا المفتاح.'
+        error: TEN_SECONDS_LOCKED_OUT_MSG
       });
     }
 
@@ -12643,9 +13216,10 @@ async function startServer() {
         return res.status(403).json({
           ok: false,
           authorized: false,
+          lockedOut: true,
           deviceLockedMismatch: true,
           memberLabel: resolvedLabel,
-          error: '🔒 هذا المفتاح مربوط بجهاز آخر ولا يمكن تشغيله على أكثر من جهاز — تواصل مع المشرف لفك الربط.'
+          error: TEN_SECONDS_LOCKED_OUT_MSG
         });
       }
       if (!item.boundDeviceId || !item.boundDeviceSeenAt) {
@@ -12667,14 +13241,35 @@ async function startServer() {
       .slice(0, 32);
     const execMask = crypto.randomInt(0x1200, 0x7EFF);
 
+    const keyHashForPresence = crypto
+      .createHash('sha256')
+      .update(`${TEN_SECONDS_KEY_HASH_PREFIX}${cleanKey}`, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+    const presenceKey = deviceId || `ip-${String(req.ip || '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 48)}-${keyHashForPresence}`;
+    tenSecondsOnlinePresence.set(presenceKey, {
+      deviceId: presenceKey,
+      keyHash: keyHashForPresence,
+      memberLabel: resolvedLabel,
+      armed: Boolean(req.body?.armed),
+      pair: typeof req.body?.pair === 'string' ? req.body.pair.slice(0, 40) : '',
+      botVersion: clientBotVersion,
+      lastSeenMs: Date.now()
+    });
+    const presenceStats = pruneAndCountTenSecondsPresence();
+
     res.json({
       ok: true,
       authorized: true,
+      lockedOut: false,
       globalEnabled: true,
+      minBotVersion: effectiveMinVersion,
       memberLabel: resolvedLabel,
       expiryDate: resolvedExpiry,
       daysLeft,
       deviceLocked: Boolean(item?.deviceLockEnabled),
+      onlineUsersCount: presenceStats.onlineUsersCount,
+      armedUsersCount: presenceStats.armedUsersCount,
       serverTimeIso: new Date().toISOString(),
       execMatrix: {
         permit,
@@ -12687,7 +13282,111 @@ async function startServer() {
     });
   });
 
+  app.options('/api/ten-seconds-robot/presence', (_req, res) => {
+    res.sendStatus(204);
+  });
+
+  app.post('/api/ten-seconds-robot/presence', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const rawKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey : '';
+    const cleanKey = cleanTenSecondsLicenseKey(rawKey);
+    const deviceId = typeof req.body?.deviceId === 'string'
+      ? req.body.deviceId.replace(/[^A-Za-z0-9_.\-:]/g, '').slice(0, 120)
+      : '';
+    const clientBotVersion = typeof req.body?.botVersion === 'string' ? req.body.botVersion.trim().slice(0, 24) : '';
+    if (!cleanKey || cleanKey.length < 4) {
+      return res.status(401).json({ ok: false, error: 'مفتاح التفعيل مطلوب' });
+    }
+
+    const keyHashForPresence = crypto
+      .createHash('sha256')
+      .update(`${TEN_SECONDS_KEY_HASH_PREFIX}${cleanKey}`, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+    const presenceKey = deviceId || `ip-${String(req.ip || '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 48)}-${keyHashForPresence}`;
+
+    if (req.body?.leave === true) {
+      tenSecondsOnlinePresence.delete(presenceKey);
+      const presenceStats = pruneAndCountTenSecondsPresence();
+      return res.json({
+        ok: true,
+        onlineUsersCount: presenceStats.onlineUsersCount,
+        armedUsersCount: presenceStats.armedUsersCount
+      });
+    }
+
+    const localGlobalDisabled = tenSecondsLicenseStore.globalEnabled === false;
+    if (localGlobalDisabled) {
+      tenSecondsOnlinePresence.delete(presenceKey);
+      const presenceStats = pruneAndCountTenSecondsPresence();
+      return res.status(403).json({
+        ok: false,
+        lockedOut: true,
+        globalDisabled: true,
+        error: TEN_SECONDS_LOCKED_OUT_MSG,
+        onlineUsersCount: presenceStats.onlineUsersCount,
+        armedUsersCount: presenceStats.armedUsersCount
+      });
+    }
+
+    const effectiveMinVersion = normalizeSemverString(tenSecondsLicenseStore.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION);
+    if (isBotVersionOutdated(clientBotVersion, effectiveMinVersion)) {
+      tenSecondsOnlinePresence.delete(presenceKey);
+      const presenceStats = pruneAndCountTenSecondsPresence();
+      return res.status(403).json({
+        ok: false,
+        lockedOut: true,
+        outdatedVersion: true,
+        minBotVersion: effectiveMinVersion,
+        error: TEN_SECONDS_LOCKED_OUT_MSG,
+        onlineUsersCount: presenceStats.onlineUsersCount,
+        armedUsersCount: presenceStats.armedUsersCount
+      });
+    }
+
+    const item = tenSecondsLicenseStore.licenses.find((l) => l.key === cleanKey) || null;
+    const cloudKeyDoc = item ? null : await lookupTenSecondsLicenseHashInFirestore(`${TEN_SECONDS_KEY_HASH_PREFIX}${cleanKey}`);
+    const isActive = item
+      ? item.active && item.status === 'ACTIVE'
+      : Boolean(cloudKeyDoc && cloudKeyDoc.active !== false && cloudKeyDoc.status === 'ACTIVE');
+    const expiryDate = item ? item.expiryDate : String(cloudKeyDoc?.expiryDate || '').trim();
+    const todayStr = getCurrentEgyptDateString(new Date());
+
+    if (!isActive || !expiryDate || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate) || expiryDate < todayStr) {
+      tenSecondsOnlinePresence.delete(presenceKey);
+      const presenceStats = pruneAndCountTenSecondsPresence();
+      return res.status(403).json({
+        ok: false,
+        lockedOut: true,
+        error: TEN_SECONDS_LOCKED_OUT_MSG,
+        onlineUsersCount: presenceStats.onlineUsersCount,
+        armedUsersCount: presenceStats.armedUsersCount
+      });
+    }
+
+    tenSecondsOnlinePresence.set(presenceKey, {
+      deviceId: presenceKey,
+      keyHash: keyHashForPresence,
+      memberLabel: item?.label || String(cloudKeyDoc?.memberLabel || 'عضو 10 ثواني').trim(),
+      armed: Boolean(req.body?.armed),
+      pair: typeof req.body?.pair === 'string' ? req.body.pair.slice(0, 40) : '',
+      botVersion: clientBotVersion,
+      lastSeenMs: Date.now()
+    });
+    const presenceStats = pruneAndCountTenSecondsPresence();
+    return res.json({
+      ok: true,
+      onlineUsersCount: presenceStats.onlineUsersCount,
+      armedUsersCount: presenceStats.armedUsersCount
+    });
+  });
+
   app.post('/api/ten-seconds-robot/build-protected-script', requireAdminAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     try {
       const rawCfg = (req.body?.config && typeof req.body.config === 'object') ? req.body.config : {};
       const shouldObfuscate = req.body?.obfuscate !== false;
@@ -12741,7 +13440,7 @@ async function startServer() {
         identifierNamesGenerator: 'hexadecimal',
         renameGlobals: false,
         reservedNames: ['^GM_', '^GM$', '^unsafeWindow$', '^zad-', '^ZAD'],
-        selfDefending: true,
+        selfDefending: false,
         splitStrings: false,
         stringArray: true,
         stringArrayCallsTransform: true,
@@ -12761,6 +13460,242 @@ async function startServer() {
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || 'تعذر تشفير السكربت' });
     }
+  });
+
+  // --- Platform Videos & Tutorials Endpoints ---
+  async function resolveVideoUrlServer(rawUrl: string) {
+    let parsed = parseVideoSourceUrl(rawUrl);
+    if (!parsed) return null;
+    if (parsed.platform === 'tiktok' && !parsed.videoId) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 5000);
+        const r = await fetch(parsed.normalizedUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+          signal: ctrl.signal
+        });
+        clearTimeout(t);
+        if (r?.url) {
+          const resolved = parseVideoSourceUrl(r.url);
+          if (resolved && resolved.platform === 'tiktok' && resolved.videoId) {
+            parsed = resolved;
+          }
+        }
+      } catch (_e) {}
+    }
+    return parsed;
+  }
+
+  app.get('/api/videos', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    await loadStateFromCloudAndDisk(!isCloudStateLoaded);
+    platformVideosStore = sanitizePlatformVideosStore(platformVideosStore);
+    res.json({
+      ok: true,
+      store: platformVideosStore
+    });
+  });
+
+  app.post('/api/videos/categories', requireAdminAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk(true);
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+    if (!name || name.length < 2) {
+      return res.status(400).json({ ok: false, error: 'أدخل اسم القسم (حرفين على الأقل)' });
+    }
+    const existing = platformVideosStore.categories.find(
+      (c) => c.name.trim().toLowerCase() === name.toLowerCase()
+    );
+    if (existing) {
+      return res.status(400).json({ ok: false, error: 'هذا القسم موجود بالفعل' });
+    }
+    const nowIso = new Date().toISOString();
+    const maxOrder = platformVideosStore.categories.reduce((acc, c) => Math.max(acc, c.order || 0), 0);
+    const category: VideoCategory = {
+      id: `cat_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      name,
+      order: maxOrder + 1,
+      createdAt: nowIso
+    };
+    platformVideosStore = sanitizePlatformVideosStore({
+      ...platformVideosStore,
+      updatedAt: nowIso,
+      categories: [...platformVideosStore.categories, category]
+    });
+    await saveState({ forceCloud: true });
+    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, category, store: platformVideosStore });
+  });
+
+  app.delete('/api/videos/categories/:id', requireAdminAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk(true);
+    }
+    const catId = String(req.params.id || '').trim().slice(0, 64);
+    if (!catId) {
+      return res.status(400).json({ ok: false, error: 'معرف القسم غير صالح' });
+    }
+    const exists = platformVideosStore.categories.some((c) => c.id === catId);
+    if (!exists) {
+      return res.status(404).json({ ok: false, error: 'القسم غير موجود' });
+    }
+    if (platformVideosStore.categories.length <= 1) {
+      return res.status(400).json({ ok: false, error: 'يجب الإبقاء على قسم واحد على الأقل' });
+    }
+    const nowIso = new Date().toISOString();
+    const remainingCats = platformVideosStore.categories.filter((c) => c.id !== catId);
+    const removedVideoTombstones = platformVideosStore.videos
+      .filter((v) => v.categoryId === catId)
+      .map((v) => ({ id: v.id, deletedAt: nowIso }));
+    const remainingVideos = platformVideosStore.videos.filter((v) => v.categoryId !== catId);
+
+    platformVideosStore = sanitizePlatformVideosStore({
+      ...platformVideosStore,
+      updatedAt: nowIso,
+      categories: remainingCats,
+      videos: remainingVideos,
+      deletedCategoryIds: [
+        ...(platformVideosStore.deletedCategoryIds || []),
+        { id: catId, deletedAt: nowIso }
+      ],
+      deletedVideoIds: [
+        ...(platformVideosStore.deletedVideoIds || []),
+        ...removedVideoTombstones
+      ]
+    });
+    await saveState({ forceCloud: true });
+    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, store: platformVideosStore });
+  });
+
+  app.post('/api/videos', requireAdminAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk(true);
+    }
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 400) : '';
+    const categoryId = typeof req.body?.categoryId === 'string' ? req.body.categoryId.trim().slice(0, 64) : '';
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim().slice(0, 600) : '';
+
+    if (!title || title.length < 2) {
+      return res.status(400).json({ ok: false, error: 'يرجى كتابة عنوان الفيديو' });
+    }
+    if (!rawUrl) {
+      return res.status(400).json({ ok: false, error: 'يرجى لصق رابط يوتيوب أو تيك توك صحيح' });
+    }
+
+    const parsed = await resolveVideoUrlServer(rawUrl);
+    if (!parsed) {
+      return res.status(400).json({ ok: false, error: 'الرابط غير مدعوم — يُسمح فقط بروابط YouTube أو TikTok' });
+    }
+    if (parsed.platform === 'tiktok' && !parsed.videoId) {
+      return res.status(400).json({
+        ok: false,
+        error: 'تعذر استخراج رقم فيديو تيك توك من الرابط المختصر — يرجى نسخ رابط الفيديو الكامل الذي يحتوي على /video/'
+      });
+    }
+
+    const targetCatId = platformVideosStore.categories.some((c) => c.id === categoryId)
+      ? categoryId
+      : (platformVideosStore.categories[0]?.id || 'cat_abusalim_10s');
+
+    const nowIso = new Date().toISOString();
+    const video: PlatformVideoItem = {
+      id: `vid_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      categoryId: targetCatId,
+      title,
+      description,
+      platform: parsed.platform,
+      originalUrl: parsed.normalizedUrl,
+      embedUrl: parsed.embedUrl,
+      videoId: parsed.videoId,
+      thumbnailUrl: parsed.thumbnailUrl || '',
+      viewsCount: seedRandomViewsCount(),
+      likesCount: 0,
+      sharesCount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+
+    platformVideosStore = sanitizePlatformVideosStore({
+      ...platformVideosStore,
+      updatedAt: nowIso,
+      videos: [video, ...platformVideosStore.videos]
+    });
+    await saveState({ forceCloud: true });
+    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, video, store: platformVideosStore });
+  });
+
+  app.delete('/api/videos/:id', requireAdminAuth, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk(true);
+    }
+    const vidId = String(req.params.id || '').trim().slice(0, 64);
+    const exists = platformVideosStore.videos.some((v) => v.id === vidId);
+    if (!exists) {
+      return res.status(404).json({ ok: false, error: 'الفيديو غير موجود' });
+    }
+    const nowIso = new Date().toISOString();
+    platformVideosStore = sanitizePlatformVideosStore({
+      ...platformVideosStore,
+      updatedAt: nowIso,
+      videos: platformVideosStore.videos.filter((v) => v.id !== vidId),
+      deletedVideoIds: [
+        ...(platformVideosStore.deletedVideoIds || []),
+        { id: vidId, deletedAt: nowIso }
+      ]
+    });
+    await saveState({ forceCloud: true });
+    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, store: platformVideosStore });
+  });
+
+  app.post('/api/videos/:id/interact', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const vidId = String(req.params.id || '').trim().slice(0, 64);
+    const action = req.body?.action;
+    if (!['view', 'like', 'unlike', 'share'].includes(String(action))) {
+      return res.status(400).json({ ok: false, error: 'إجراء غير صالح' });
+    }
+    const idx = platformVideosStore.videos.findIndex((v) => v.id === vidId);
+    if (idx === -1) {
+      return res.status(404).json({ ok: false, error: 'الفيديو غير موجود' });
+    }
+    const target = platformVideosStore.videos[idx];
+    const updated: PlatformVideoItem = {
+      ...target,
+      viewsCount: action === 'view' ? target.viewsCount + 1 : target.viewsCount,
+      likesCount:
+        action === 'like'
+          ? target.likesCount + 1
+          : action === 'unlike'
+          ? Math.max(0, target.likesCount - 1)
+          : target.likesCount,
+      sharesCount: action === 'share' ? target.sharesCount + 1 : target.sharesCount,
+      updatedAt: new Date().toISOString()
+    };
+    const nextVideos = [...platformVideosStore.videos];
+    nextVideos[idx] = updated;
+    platformVideosStore = sanitizePlatformVideosStore({
+      ...platformVideosStore,
+      updatedAt: updated.updatedAt,
+      videos: nextVideos
+    });
+    saveState().catch(() => {});
+    syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => {});
+    res.json({ ok: true, video: updated });
   });
 
   // Get live preview of the End-of-Day Final Trading Report

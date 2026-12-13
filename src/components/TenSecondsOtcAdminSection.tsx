@@ -12,6 +12,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  Send,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -29,11 +30,15 @@ import {
 } from '../utils/tenSecondsRobotTemplate';
 import {
   TEN_SECONDS_BOT_VERSION,
+  TEN_SECONDS_DEFAULT_MIN_VERSION,
   addDaysIsoDate,
   cleanTenSecondsLicenseKey,
   generateTenSecondsLicenseKey,
+  mergeTenSecondsLicenseStores,
+  normalizeSemverString,
   type TenSecondsLicenseItem,
-  type TenSecondsLicenseStorePayload
+  type TenSecondsLicenseStorePayload,
+  type TenSecondsTrialRequest
 } from '../types/tenSecondsLicense';
 import {
   deleteTenSecondsLicenseDocFromFirestore,
@@ -182,9 +187,12 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
   const [firebaseSignedIn, setFirebaseSignedIn] = useState<boolean>(() => isFirebaseAdminSignedIn());
   const [licenseStore, setLicenseStore] = useState<TenSecondsLicenseStorePayload>({
     globalEnabled: true,
+    minBotVersion: TEN_SECONDS_DEFAULT_MIN_VERSION,
     updatedAt: '',
-    licenses: []
+    licenses: [],
+    deletedKeys: []
   });
+  const [minVerDraft, setMinVerDraft] = useState<string>(TEN_SECONDS_DEFAULT_MIN_VERSION);
   const [loadingLicenses, setLoadingLicenses] = useState(false);
   const [savingLicenses, setSavingLicenses] = useState(false);
   const [licenseStatusMsg, setLicenseStatusMsg] = useState('');
@@ -200,6 +208,15 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
   const [obfuscateOnExport, setObfuscateOnExport] = useState(true);
   const [exportingScript, setExportingScript] = useState(false);
   const [protectedScriptPreview, setProtectedScriptPreview] = useState('');
+  const [onlineUsersCount, setOnlineUsersCount] = useState(0);
+  const [armedUsersCount, setArmedUsersCount] = useState(0);
+  const [trialRequests, setTrialRequests] = useState<TenSecondsTrialRequest[]>([]);
+  const [adminNotifyChatId, setAdminNotifyChatId] = useState('');
+  const [notifyBotUsername, setNotifyBotUsername] = useState('@Zadfx_bot');
+  const [adminLinkUrl, setAdminLinkUrl] = useState('https://t.me/Zadfx_bot');
+  const [savingNotifyChat, setSavingNotifyChat] = useState(false);
+  const [notifyChatFeedback, setNotifyChatFeedback] = useState('');
+  const [notifyChatIsError, setNotifyChatIsError] = useState(false);
 
   useEffect(() => {
     const unsub = subscribeFirebaseAdminAuth((user) => {
@@ -226,6 +243,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
       try {
         const res = await fetch('/api/ten-seconds-robot/licenses', {
           method: 'POST',
+          cache: 'no-store',
           credentials: 'include',
           headers: buildAuthHeaders(),
           body: JSON.stringify({ store: nextStore, deletedKeys })
@@ -234,6 +252,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
           const data = await res.json().catch(() => null);
           if (data?.ok && data?.store) {
             setLicenseStore(data.store);
+            setMinVerDraft(normalizeSemverString(data.store.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION));
             serverOk = true;
           }
         }
@@ -284,6 +303,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
     try {
       const res = await fetch('/api/ten-seconds-robot/licenses', {
         method: 'GET',
+        cache: 'no-store',
         credentials: 'include',
         headers: buildAuthHeaders()
       });
@@ -291,6 +311,24 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
         const data = await res.json().catch(() => null);
         if (data?.ok && data?.store) {
           serverStore = data.store;
+          if (typeof data.onlineUsersCount === 'number') {
+            setOnlineUsersCount(Math.max(0, Math.round(data.onlineUsersCount)));
+          }
+          if (typeof data.armedUsersCount === 'number') {
+            setArmedUsersCount(Math.max(0, Math.round(data.armedUsersCount)));
+          }
+          if (Array.isArray(data.trialRequests)) {
+            setTrialRequests(data.trialRequests);
+          }
+          if (typeof data.adminNotificationChatId === 'string') {
+            setAdminNotifyChatId(data.adminNotificationChatId);
+          }
+          if (typeof data.botUsername === 'string' && data.botUsername) {
+            setNotifyBotUsername(data.botUsername);
+          }
+          if (typeof data.adminLinkUrl === 'string' && data.adminLinkUrl) {
+            setAdminLinkUrl(data.adminLinkUrl);
+          }
         }
       }
     } catch {
@@ -307,26 +345,28 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
 
     let chosen: TenSecondsLicenseStorePayload | null = null;
     if (serverStore && cloudStore) {
-      chosen =
-        (cloudStore.updatedAt || '') > (serverStore.updatedAt || '') &&
-        (cloudStore.licenses.length > 0 || serverStore.licenses.length === 0)
-          ? cloudStore
-          : serverStore;
+      chosen = mergeTenSecondsLicenseStores(serverStore, cloudStore);
     } else {
       chosen = serverStore || cloudStore;
     }
 
     if (chosen) {
       setLicenseStore(chosen);
-      // Heal whichever store was behind
-      if (serverStore && !cloudStore && isFirebaseAdminSignedIn()) {
-        saveCloudTenSecondsLicenses(serverStore).catch(() => {});
-      } else if (cloudStore && (!serverStore || (cloudStore.updatedAt || '') > (serverStore.updatedAt || ''))) {
+      setMinVerDraft(normalizeSemverString(chosen.minBotVersion, TEN_SECONDS_DEFAULT_MIN_VERSION));
+      // Heal whichever store was behind or missing keys without overwriting newer edits
+      const serverCount = serverStore?.licenses?.length || 0;
+      const cloudCount = cloudStore?.licenses?.length || 0;
+      const mergedCount = chosen.licenses.length;
+      if (isFirebaseAdminSignedIn() && (!cloudStore || cloudCount !== mergedCount || chosen.updatedAt > (cloudStore.updatedAt || ''))) {
+        saveCloudTenSecondsLicenses(chosen).catch(() => {});
+      }
+      if (!serverStore || serverCount !== mergedCount || chosen.updatedAt > (serverStore.updatedAt || '')) {
         fetch('/api/ten-seconds-robot/licenses', {
           method: 'POST',
+          cache: 'no-store',
           credentials: 'include',
           headers: buildAuthHeaders(),
-          body: JSON.stringify({ store: cloudStore })
+          body: JSON.stringify({ store: chosen })
         }).catch(() => {});
       }
     }
@@ -337,6 +377,79 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
   useEffect(() => {
     loadAllLicenses();
   }, [loadAllLicenses, firebaseSignedIn]);
+
+  const handleSaveAdminNotifyChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = adminNotifyChatId.trim();
+    if (!trimmed) {
+      setNotifyChatIsError(true);
+      setNotifyChatFeedback('أدخل رقم الـ Chat ID بالأرقام أو استخدم زر الربط التلقائي أدناه');
+      return;
+    }
+    setSavingNotifyChat(true);
+    setNotifyChatFeedback('');
+    setNotifyChatIsError(false);
+    try {
+      const resp = await fetch('/api/ten-seconds-robot/admin-notify-chat', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders(),
+        body: JSON.stringify({ chatId: trimmed })
+      });
+      const data = await resp.json().catch(() => null);
+      if (data?.adminLinkUrl) {
+        setAdminLinkUrl(data.adminLinkUrl);
+      }
+      if (resp.ok && data?.ok) {
+        setAdminNotifyChatId(data.adminNotificationChatId || trimmed);
+        setNotifyChatIsError(false);
+        setNotifyChatFeedback(
+          data.testSent
+            ? `✓ تم الربط بنجاح (${data.adminNotificationChatId}) وأُرسلت رسالة تأكيد على تليجرام!`
+            : `✓ تم الحفظ (${data.adminNotificationChatId})`
+        );
+      } else {
+        setNotifyChatIsError(true);
+        setNotifyChatFeedback(data?.error || 'تعذر الربط — استخدم زر فتح البوت للربط التلقائي');
+      }
+    } catch {
+      setNotifyChatIsError(true);
+      setNotifyChatFeedback('تعذر الاتصال بالخادم');
+    } finally {
+      setSavingNotifyChat(false);
+    }
+  };
+
+  const handleAutoDetectAdminTelegram = async () => {
+    setSavingNotifyChat(true);
+    setNotifyChatFeedback('');
+    setNotifyChatIsError(false);
+    try {
+      const resp = await fetch('/api/ten-seconds-robot/admin-notify-chat', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders(),
+        body: JSON.stringify({ autoDetect: true })
+      });
+      const data = await resp.json().catch(() => null);
+      if (data?.adminLinkUrl) {
+        setAdminLinkUrl(data.adminLinkUrl);
+      }
+      if (resp.ok && data?.ok) {
+        setAdminNotifyChatId(data.adminNotificationChatId || '');
+        setNotifyChatIsError(false);
+        setNotifyChatFeedback(`✓ تم ربط حسابك تلقائياً بنجاح! (رقم المحادثة: ${data.adminNotificationChatId})`);
+      } else {
+        setNotifyChatIsError(true);
+        setNotifyChatFeedback(data?.error || 'اضغط زر فتح البوت واضغط Start في تليجرام أولاً ثم أعد الفحص.');
+      }
+    } catch {
+      setNotifyChatIsError(true);
+      setNotifyChatFeedback('تعذر الاتصال بالخادم');
+    } finally {
+      setSavingNotifyChat(false);
+    }
+  };
 
   const handleToggleGlobalKillSwitch = async () => {
     const nextEnabled = !licenseStore.globalEnabled;
@@ -478,13 +591,33 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
       setSelectedDownloadKey('');
     }
     const nowIso = new Date().toISOString();
+    const cleanDelKey = cleanTenSecondsLicenseKey(item.key);
     const nextStore: TenSecondsLicenseStorePayload = {
       ...licenseStore,
       updatedAt: nowIso,
-      licenses: licenseStore.licenses.filter((l) => l.id !== item.id)
+      licenses: licenseStore.licenses.filter((l) => l.id !== item.id),
+      deletedKeys: [
+        ...(Array.isArray(licenseStore.deletedKeys) ? licenseStore.deletedKeys : []).filter(
+          (d) => cleanTenSecondsLicenseKey(d.key) !== cleanDelKey
+        ),
+        { key: cleanDelKey, deletedAt: nowIso }
+      ].slice(-200)
     };
     setLicenseStore(nextStore);
-    await syncToBothBackends(nextStore, [item.key]);
+    await syncToBothBackends(nextStore, [cleanDelKey]);
+  };
+
+  const handleSaveMinBotVersion = async (targetVer?: string) => {
+    const cleanVer = normalizeSemverString(targetVer || minVerDraft, TEN_SECONDS_BOT_VERSION);
+    const nowIso = new Date().toISOString();
+    const nextStore: TenSecondsLicenseStorePayload = {
+      ...licenseStore,
+      minBotVersion: cleanVer,
+      updatedAt: nowIso
+    };
+    setMinVerDraft(cleanVer);
+    setLicenseStore(nextStore);
+    await syncToBothBackends(nextStore);
   };
 
   const handleCopyKey = async (item: TenSecondsLicenseItem) => {
@@ -717,11 +850,20 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
         </div>
 
         {/* Summary Strip */}
-        <div className={`mt-4 pt-4 border-t ${isDark ? 'border-slate-800' : 'border-slate-200'} grid grid-cols-2 md:grid-cols-4 gap-4 text-xs`}>
+        <div className={`mt-4 pt-4 border-t ${isDark ? 'border-slate-800' : 'border-slate-200'} grid grid-cols-2 md:grid-cols-5 gap-4 text-xs`}>
           <div>
             <div className={mutedCls}>اسم الروبوت والإصدار</div>
             <div className="font-bold font-mono tabular-nums mt-0.5" dir="ltr">
               {config.botName} · v{TEN_SECONDS_BOT_VERSION}
+            </div>
+          </div>
+          <div>
+            <div className={mutedCls}>المتصلين الآن بالروبوت</div>
+            <div className="font-bold font-mono tabular-nums mt-0.5 text-emerald-500 flex items-center gap-1.5">
+              <span>🟢 {onlineUsersCount} متصل</span>
+              {armedUsersCount > 0 && (
+                <span className="text-[11px] text-amber-500">({armedUsersCount} نشط)</span>
+              )}
             </div>
           </div>
           <div>
@@ -816,6 +958,50 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
               {licenseErrorMsg || licenseStatusMsg}
             </span>
           )}
+        </div>
+
+        {/* Minimum Allowed Version Gate (Blocks Outdated Copies with Blue Lock Screen) */}
+        <div className={`p-3.5 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${subSurfaceCls}`}>
+          <div className="space-y-0.5">
+            <div className="font-bold flex items-center gap-1.5">
+              <Shield className="w-4 h-4 text-sky-500 shrink-0" />
+              <span>بوابة الإصدار الأحدث (منع تشغيل النسخ القديمة)</span>
+            </div>
+            <p className={`text-[11px] ${mutedCls}`}>
+              أي نسخة أقدم من هذا الإصدار ستُقفل فوراً بشاشة زرقاء تطلب مراجعة المشرف.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className={`text-[11px] font-bold ${mutedCls}`}>الحد الأدنى:</span>
+            <input
+              type="text"
+              value={minVerDraft}
+              onChange={(e) => setMinVerDraft(e.target.value)}
+              dir="ltr"
+              placeholder={TEN_SECONDS_BOT_VERSION}
+              className={`w-24 px-2.5 py-1.5 rounded-lg font-mono text-xs font-bold text-center outline-none ${inputCls}`}
+            />
+            <button
+              type="button"
+              disabled={savingLicenses}
+              onClick={() => handleSaveMinBotVersion()}
+              className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white font-bold cursor-pointer whitespace-nowrap"
+            >
+              تطبيق الإصدار
+            </button>
+            <button
+              type="button"
+              disabled={savingLicenses}
+              onClick={() => handleSaveMinBotVersion(TEN_SECONDS_BOT_VERSION)}
+              className={`px-2.5 py-1.5 rounded-lg border font-bold cursor-pointer whitespace-nowrap ${
+                isDark
+                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20'
+                  : 'border-amber-300 bg-amber-50 text-amber-700 hover:bg-amber-100'
+              }`}
+            >
+              فرض v{TEN_SECONDS_BOT_VERSION}
+            </button>
+          </div>
         </div>
 
         {/* Create New License Key Form */}
@@ -1048,6 +1234,147 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
             </div>
           )}
         </div>
+      </div>
+
+      {/* VISITOR TRIAL REQUESTS & ADMIN TELEGRAM LINK CARD */}
+      <div className={`rounded-xl p-5 space-y-4 ${surfaceCls}`}>
+        <div className={`flex flex-col gap-4 pb-4 border-b ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <Send className="w-4 h-4 text-sky-500" />
+                <span>طلبات الزوار لتجربة روبوت العشر ثواني ({trialRequests.length})</span>
+              </div>
+              <p className={`text-xs ${mutedCls}`}>
+                تليجرام لا يسمح للبوت بمراسلة المعرّف (@username) مباشرة بالأحرف؛ يجب الربط بضغطة واحدة عبر البوت أو إدخال رقم المحادثة (Chat ID).
+              </p>
+            </div>
+            <span
+              className={`px-3 py-1 rounded-lg text-xs font-bold border self-start ${
+                /^-?\d{5,20}$/.test(adminNotifyChatId.trim())
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-500'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-500'
+              }`}
+            >
+              {/^-?\d{5,20}$/.test(adminNotifyChatId.trim())
+                ? `🟢 مربوط (Chat ID: ${adminNotifyChatId.trim()})`
+                : '🟡 بانتظار الربط بالبوت'}
+            </span>
+          </div>
+
+          <div className={`p-3.5 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs ${subSurfaceCls}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={adminLinkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>1️⃣ افتح {notifyBotUsername} واضغط ابدأ (Start)</span>
+              </a>
+
+              <button
+                type="button"
+                disabled={savingNotifyChat}
+                onClick={handleAutoDetectAdminTelegram}
+                className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white font-bold cursor-pointer whitespace-nowrap"
+              >
+                {savingNotifyChat ? 'جاري الفحص...' : '2️⃣ تأكيد الربط التلقائي'}
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveAdminNotifyChat} className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={adminNotifyChatId}
+                onChange={(e) => setAdminNotifyChatId(e.target.value)}
+                placeholder="أو ضع رقم Chat ID (مثل 589124011)"
+                dir="ltr"
+                className={`w-56 px-2.5 py-1.5 rounded-lg font-mono text-xs outline-none ${inputCls}`}
+              />
+              <button
+                type="submit"
+                disabled={savingNotifyChat}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold cursor-pointer whitespace-nowrap"
+              >
+                حفظ واختبار
+              </button>
+            </form>
+          </div>
+        </div>
+
+        {notifyChatFeedback && (
+          <div
+            className={`p-3 rounded-lg text-xs font-bold border ${
+              notifyChatIsError
+                ? 'bg-rose-500/10 border-rose-500/40 text-rose-400'
+                : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-400'
+            }`}
+          >
+            {notifyChatFeedback}
+          </div>
+        )}
+
+        {trialRequests.length === 0 ? (
+          <div className={`p-4 rounded-lg text-center text-xs ${subSurfaceCls} ${mutedCls}`}>
+            لا توجد طلبات من الزوار بعد — أي طلب جديد من صفحة «روبوت العشر ثواني» سيظهر هنا ويصلك عبر التليجرام.
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-64 overflow-y-auto">
+            {trialRequests.map((reqItem) => {
+              const tgClean = reqItem.telegramUsername.replace(/^@+/, '');
+              return (
+                <div
+                  key={reqItem.id}
+                  className={`p-3 rounded-lg border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                    isDark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2 font-bold">
+                      <span className="text-sm">{reqItem.name}</span>
+                      <span className={mutedCls}>· {reqItem.country}</span>
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-500 border border-amber-500/30 text-[11px]">
+                        {reqItem.brokerType}
+                      </span>
+                      <span className={reqItem.telegramDelivered ? 'text-emerald-500 text-[11px]' : 'text-amber-500 text-[11px]'}>
+                        {reqItem.telegramDelivered ? '✓ وصل تليجرام' : 'محفوظ باللوحة'}
+                      </span>
+                    </div>
+                    <div className={`text-[11px] font-mono ${mutedCls}`} dir="ltr">
+                      {reqItem.telegramUsername} · {new Date(reqItem.createdAt).toLocaleString('ar-EG')}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {tgClean && (
+                      <a
+                        href={`https://t.me/${tgClean}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 text-sky-400 border border-sky-500/30 font-bold text-[11px] flex items-center gap-1"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>مراسلة</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewLabel(`${reqItem.name} (${reqItem.telegramUsername})`);
+                        setNewDurationDays('30');
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 border border-amber-500/30 font-bold text-[11px] cursor-pointer"
+                    >
+                      تجهيز مفتاح 30 يوم
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Main 2-Column Workspace */}

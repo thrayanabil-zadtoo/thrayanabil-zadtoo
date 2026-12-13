@@ -1,9 +1,36 @@
-import React from 'react';
-import { LogIn, UserCheck, Shield, Sparkles, Send } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  UserCheck,
+  Shield,
+  Send,
+  Zap,
+  PlayCircle,
+  Menu,
+  X,
+  Home,
+  Radio,
+  Flame,
+  Cpu,
+  Crown,
+  Info,
+  PhoneCall,
+  LogIn
+} from 'lucide-react';
+
+export type ZadtooTabKey =
+  | 'home'
+  | 'signals'
+  | 'news'
+  | 'autotrade'
+  | 'ten_seconds_robot'
+  | 'tutorials'
+  | 'memberships'
+  | 'admin'
+  | 'telegram_bot';
 
 interface ZadtooNavbarProps {
-  activeTab: 'home' | 'signals' | 'news' | 'autotrade' | 'memberships' | 'admin' | 'telegram_bot';
-  setActiveTab: (tab: 'home' | 'signals' | 'news' | 'autotrade' | 'memberships' | 'admin' | 'telegram_bot') => void;
+  activeTab: ZadtooTabKey;
+  setActiveTab: (tab: ZadtooTabKey) => void;
   isAdmin: boolean;
   onOpenLogin: () => void;
   onOpenAbout?: () => void;
@@ -37,23 +64,42 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
   onOpenAbout,
   onOpenContact
 }) => {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const selectMobileTab = (tab: ZadtooTabKey) => {
+    setActiveTab(tab);
+    setMobileMenuOpen(false);
+  };
+
   return (
     <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 shadow-xs">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between">
-        {/* Logo */}
-        <div
-          onClick={() => setActiveTab('home')}
-          className="cursor-pointer transition-transform hover:scale-105 active:scale-95"
-        >
-          <ZadtooLogo size="md" />
+      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 sm:h-18 flex items-center justify-between gap-2">
+        {/* Right/Start Cluster: 3-line Hamburger Button on Mobile + Brand Logo */}
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((prev) => !prev)}
+            aria-label={mobileMenuOpen ? 'إغلاق القائمة' : 'فتح القائمة'}
+            aria-expanded={mobileMenuOpen}
+            className="md:hidden inline-flex items-center justify-center w-11 h-11 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 active:bg-slate-200 text-slate-800 transition-colors cursor-pointer"
+          >
+            {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+          </button>
+
+          <div
+            onClick={() => selectMobileTab('home')}
+            className="cursor-pointer transition-transform hover:scale-105 active:scale-95"
+          >
+            <ZadtooLogo size="md" />
+          </div>
         </div>
 
         {/* Desktop Navigation Links */}
-        <nav className="hidden md:flex items-center gap-1 lg:gap-2">
+        <nav className="hidden md:flex items-center gap-1 lg:gap-1.5 overflow-x-auto">
           <button
             type="button"
             onClick={() => setActiveTab('home')}
-            className={`px-3.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer ${
+            className={`px-3 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === 'home'
                 ? 'text-emerald-700 bg-emerald-50 font-extrabold'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -65,7 +111,7 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('signals')}
-            className={`px-3.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+            className={`px-3 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               activeTab === 'signals'
                 ? 'text-emerald-700 bg-emerald-50 font-extrabold'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -75,11 +121,10 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
           </button>
 
-          {/* Forex Breaking News Tab */}
           <button
             type="button"
             onClick={() => setActiveTab('news')}
-            className={`px-3 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+            className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               activeTab === 'news'
                 ? 'text-rose-700 bg-rose-50 font-extrabold shadow-xs'
                 : 'text-slate-600 hover:text-rose-600 hover:bg-rose-50/50'
@@ -87,15 +132,12 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
           >
             <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
             <span>الأخبار العاجلة</span>
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700 font-bold border border-rose-200">
-              أسبوعي 🔴
-            </span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('autotrade')}
-            className={`px-3.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer ${
+            className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === 'autotrade'
                 ? 'text-emerald-700 bg-emerald-50 font-extrabold'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -106,8 +148,34 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
 
           <button
             type="button"
+            onClick={() => setActiveTab('ten_seconds_robot')}
+            className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+              activeTab === 'ten_seconds_robot'
+                ? 'text-amber-800 bg-amber-100/90 font-extrabold shadow-xs'
+                : 'text-amber-700 hover:text-amber-900 hover:bg-amber-50'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 text-amber-500" />
+            <span>روبوت العشر ثواني</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('tutorials')}
+            className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              activeTab === 'tutorials'
+                ? 'text-sky-700 bg-sky-50 font-extrabold shadow-xs'
+                : 'text-slate-700 hover:text-sky-700 hover:bg-sky-50/60'
+            }`}
+          >
+            <PlayCircle className="w-3.5 h-3.5 text-sky-600" />
+            <span>فيديوهات وشروحات</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('memberships')}
-            className={`px-3.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer ${
+            className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === 'memberships'
                 ? 'text-emerald-700 bg-emerald-50 font-extrabold'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -116,12 +184,11 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
             العضويات
           </button>
 
-          {/* Telegram Bot Tab (Restricted to Admin only) */}
           {isAdmin && (
             <button
               type="button"
               onClick={() => setActiveTab('telegram_bot')}
-              className={`px-3.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 ${
+              className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
                 activeTab === 'telegram_bot'
                   ? 'text-indigo-700 bg-indigo-50 font-extrabold shadow-xs'
                   : 'text-slate-600 hover:text-indigo-600 hover:bg-indigo-50/60'
@@ -129,16 +196,13 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
             >
               <Send className="w-3.5 h-3.5 text-indigo-500" />
               <span>بوت التليجرام</span>
-              <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-indigo-100 text-indigo-700 font-black border border-indigo-200">
-                مشرف ⚙️
-              </span>
             </button>
           )}
 
           <button
             type="button"
             onClick={onOpenAbout}
-            className="px-3.5 py-2 text-sm font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            className="px-2.5 py-2 text-sm font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             من نحن
           </button>
@@ -146,7 +210,7 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
           <button
             type="button"
             onClick={onOpenContact}
-            className="px-3.5 py-2 text-sm font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer"
+            className="px-2.5 py-2 text-sm font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             تواصل معنا
           </button>
@@ -155,7 +219,7 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('admin')}
-              className={`px-3.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 ${
+              className={`px-2.5 py-2 text-sm font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
                 activeTab === 'admin'
                   ? 'text-sky-700 bg-sky-50 font-extrabold'
                   : 'text-sky-600 hover:text-sky-800 hover:bg-sky-50'
@@ -167,95 +231,194 @@ export const ZadtooNavbar: React.FC<ZadtooNavbarProps> = ({
           )}
         </nav>
 
-        {/* Right Action Buttons */}
-        <div className="flex items-center gap-2 sm:gap-3">
+        {/* Action Buttons */}
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {isAdmin ? (
             <button
               type="button"
-              onClick={() => setActiveTab('admin')}
-              className="px-3.5 py-1.5 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg border border-slate-300 transition-colors cursor-pointer flex items-center gap-1.5"
+              onClick={() => selectMobileTab('admin')}
+              className="px-3 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg border border-slate-300 transition-colors cursor-pointer flex items-center gap-1.5"
             >
               <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
-              <span>مدير النظام</span>
+              <span className="hidden sm:inline">مدير النظام</span>
+              <span className="sm:hidden">الإدارة</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={onOpenLogin}
-              className="px-3.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-bold text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors cursor-pointer shadow-2xs"
+              className="px-3 sm:px-4 py-2 text-xs sm:text-sm font-bold text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors cursor-pointer shadow-2xs"
             >
-              تسجيل الدخول
+              دخول
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => setActiveTab('memberships')}
-            className="px-4 sm:px-5 py-1.5 sm:py-2 text-xs sm:text-sm font-extrabold text-white bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 rounded-lg transition-all cursor-pointer shadow-sm hover:shadow-md hover:scale-102 active:scale-98"
+            onClick={() => selectMobileTab('memberships')}
+            className="px-3.5 sm:px-5 py-2 text-xs sm:text-sm font-extrabold text-white bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 rounded-lg transition-all cursor-pointer shadow-sm"
           >
             اشترك الآن
           </button>
         </div>
       </div>
 
-      {/* Mobile Secondary Menu */}
-      <div className="md:hidden flex items-center justify-around border-t border-slate-100 px-2 py-1.5 bg-slate-50/80 text-xs font-bold text-slate-700 overflow-x-auto">
-        <button
-          type="button"
-          onClick={() => setActiveTab('home')}
-          className={`px-2.5 py-1 rounded ${activeTab === 'home' ? 'text-emerald-700 bg-emerald-100/70 font-extrabold' : ''}`}
-        >
-          الرئيسية
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('signals')}
-          className={`px-2.5 py-1 rounded ${activeTab === 'signals' ? 'text-emerald-700 bg-emerald-100/70 font-extrabold' : ''}`}
-        >
-          الإشارات
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('news')}
-          className={`px-2.5 py-1 rounded flex items-center gap-1 ${activeTab === 'news' ? 'text-rose-700 bg-rose-100/80 font-extrabold' : 'text-rose-600'}`}
-        >
-          <span>الأخبار</span>
-          <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('autotrade')}
-          className={`px-2.5 py-1 rounded ${activeTab === 'autotrade' ? 'text-emerald-700 bg-emerald-100/70 font-extrabold' : ''}`}
-        >
-          التداول الآلي
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('memberships')}
-          className={`px-2.5 py-1 rounded ${activeTab === 'memberships' ? 'text-emerald-700 bg-emerald-100/70 font-extrabold' : ''}`}
-        >
-          العضويات
-        </button>
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => setActiveTab('telegram_bot')}
-            className={`px-2.5 py-1 rounded flex items-center gap-1 ${activeTab === 'telegram_bot' ? 'text-indigo-700 bg-indigo-100 font-extrabold' : 'text-indigo-600'}`}
-          >
-            <Send className="w-3 h-3" />
-            <span>بوت التليجرام</span>
-          </button>
-        )}
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => setActiveTab('admin')}
-            className={`px-2.5 py-1 rounded ${activeTab === 'admin' ? 'text-sky-700 bg-sky-100 font-extrabold' : 'text-sky-600'}`}
-          >
-            الإدارة
-          </button>
-        )}
-      </div>
+      {/* Mobile Hamburger Slide-Down Drawer (3-line Menu) */}
+      {mobileMenuOpen && (
+        <div className="md:hidden border-t border-slate-200 bg-white shadow-xl max-h-[82vh] overflow-y-auto" dir="rtl">
+          <div className="px-4 py-3 space-y-1.5">
+            <button
+              type="button"
+              onClick={() => selectMobileTab('home')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer ${
+                activeTab === 'home' ? 'bg-emerald-50 text-emerald-700 font-extrabold' : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Home className="w-4 h-4 shrink-0" />
+              <span>الرئيسية</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectMobileTab('signals')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                activeTab === 'signals' ? 'bg-emerald-50 text-emerald-700 font-extrabold' : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Radio className="w-4 h-4 shrink-0 text-emerald-600" />
+                <span>الإشارات</span>
+              </span>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectMobileTab('news')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                activeTab === 'news' ? 'bg-rose-50 text-rose-700 font-extrabold' : 'text-slate-700 hover:bg-rose-50/60'
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Flame className="w-4 h-4 shrink-0 text-rose-500" />
+                <span>الأخبار العاجلة</span>
+              </span>
+              <span className="w-2 h-2 rounded-full bg-rose-500" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectMobileTab('autotrade')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer ${
+                activeTab === 'autotrade' ? 'bg-emerald-50 text-emerald-700 font-extrabold' : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Cpu className="w-4 h-4 shrink-0 text-slate-600" />
+              <span>التداول الآلي</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectMobileTab('ten_seconds_robot')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer ${
+                activeTab === 'ten_seconds_robot' ? 'bg-amber-50 text-amber-800 font-extrabold' : 'text-amber-700 hover:bg-amber-50/70'
+              }`}
+            >
+              <Zap className="w-4 h-4 shrink-0 text-amber-500" />
+              <span>روبوت العشر ثواني</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectMobileTab('tutorials')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer ${
+                activeTab === 'tutorials' ? 'bg-sky-50 text-sky-700 font-extrabold' : 'text-slate-700 hover:bg-sky-50/70'
+              }`}
+            >
+              <PlayCircle className="w-4 h-4 shrink-0 text-sky-600" />
+              <span>فيديوهات وشروحات</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectMobileTab('memberships')}
+              className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 transition-colors cursor-pointer ${
+                activeTab === 'memberships' ? 'bg-emerald-50 text-emerald-700 font-extrabold' : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Crown className="w-4 h-4 shrink-0 text-amber-500" />
+              <span>العضويات والاشتراكات</span>
+            </button>
+
+            <div className="border-t border-slate-100 my-2 pt-2 space-y-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  if (onOpenAbout) onOpenAbout();
+                }}
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-3 cursor-pointer"
+              >
+                <Info className="w-4 h-4 shrink-0 text-slate-500" />
+                <span>من نحن</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  if (onOpenContact) onOpenContact();
+                }}
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-3 cursor-pointer"
+              >
+                <PhoneCall className="w-4 h-4 shrink-0 text-slate-500" />
+                <span>تواصل معنا</span>
+              </button>
+            </div>
+
+            {isAdmin && (
+              <div className="border-t border-slate-100 my-2 pt-2 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => selectMobileTab('telegram_bot')}
+                  className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 cursor-pointer ${
+                    activeTab === 'telegram_bot' ? 'bg-indigo-50 text-indigo-700 font-extrabold' : 'text-indigo-700 hover:bg-indigo-50/70'
+                  }`}
+                >
+                  <Send className="w-4 h-4 shrink-0" />
+                  <span>بوت التليجرام (مشرف)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectMobileTab('admin')}
+                  className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold flex items-center gap-3 cursor-pointer ${
+                    activeTab === 'admin' ? 'bg-sky-50 text-sky-700 font-extrabold' : 'text-sky-700 hover:bg-sky-50/70'
+                  }`}
+                >
+                  <Shield className="w-4 h-4 shrink-0" />
+                  <span>لوحة التحكم والإدارة</span>
+                </button>
+              </div>
+            )}
+
+            {!isAdmin && (
+              <div className="border-t border-slate-100 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenLogin();
+                  }}
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl text-sm font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <LogIn className="w-4 h-4" />
+                  <span>تسجيل الدخول (الإدارة)</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </header>
   );
 };

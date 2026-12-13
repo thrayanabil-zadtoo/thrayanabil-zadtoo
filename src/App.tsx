@@ -62,10 +62,12 @@ import { PushRelayAndKeepAliveCard } from './components/PushRelayAndKeepAliveCar
 import FloatingRobotVisitorBanner from './components/FloatingRobotVisitorBanner';
 import RobotBrowserCheckView from './components/RobotBrowserCheckView';
 import ErrorBoundary from './components/ErrorBoundary';
-import { ZadtooNavbar } from './components/ZadtooNavbar';
+import { ZadtooNavbar, type ZadtooTabKey } from './components/ZadtooNavbar';
 import { ZadtooHomePage } from './components/ZadtooHomePage';
 import { ZadtooSignalsPage } from './components/ZadtooSignalsPage';
 import { ZadtooAutoTradePage } from './components/ZadtooAutoTradePage';
+import { ZadtooTenSecondsRobotPage } from './components/ZadtooTenSecondsRobotPage';
+import { ZadtooTutorialsPage } from './components/ZadtooTutorialsPage';
 import { ZadtooMembershipsPage } from './components/ZadtooMembershipsPage';
 import { ZadtooAdminDashboard } from './components/ZadtooAdminDashboard';
 import { ZadtooAboutContactModal } from './components/ZadtooAboutContactModal';
@@ -391,14 +393,25 @@ export default function App() {
     } catch (_e) {}
     return null;
   });
-  const [zadtooTab, setZadtooTab] = useState<'home' | 'signals' | 'news' | 'autotrade' | 'memberships' | 'admin' | 'telegram_bot'>(() => {
+  const [zadtooTab, setZadtooTab] = useState<ZadtooTabKey>(() => {
     if (typeof window !== 'undefined') {
       try {
         const sp = new URLSearchParams(window.location.search);
         if (sp.get('openRobot') === '1') return 'admin';
+        if (sp.get('tab') === 'tutorials') return 'tutorials';
+        if (sp.get('tab') === 'ten_seconds_robot') return 'ten_seconds_robot';
       } catch (_e) {}
     }
     return 'home';
+  });
+  const [initialTutorialVideoId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      return sp.get('video') || null;
+    } catch (_e) {
+      return null;
+    }
   });
   const [aboutContactType, setAboutContactType] = useState<'about' | 'contact' | null>(null);
   const [showLegacyAdminStudio, setShowLegacyAdminStudio] = useState<boolean>(() => {
@@ -3758,6 +3771,22 @@ export default function App() {
             setShowLegacyAdminStudio(true);
             setActiveView('robot');
           }}
+        />
+      )}
+
+      {/* Screen 3b: صفحة روبوت العشر ثواني للزوار */}
+      {zadtooTab === 'ten_seconds_robot' && (
+        <ZadtooTenSecondsRobotPage
+          telegramSupportLink={platformContactLinks.telegramSupportUrl}
+        />
+      )}
+
+      {/* Screen 3c: صفحة فيديوهات وشروحات المنصة */}
+      {zadtooTab === 'tutorials' && (
+        <ZadtooTutorialsPage
+          isAdmin={effectiveIsAdmin}
+          adminToken={adminToken}
+          initialVideoId={initialTutorialVideoId}
         />
       )}
 

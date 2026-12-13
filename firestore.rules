@@ -124,7 +124,7 @@ service cloud.firestore {
 
     // System state: PII & tokens isolated to verified Admin; only public non-PII docs allow single-doc get
     match /system_state/{docId} {
-      allow get: if isValidId(docId) && (isAdmin() || docId in ['platform_plans', 'platform_contact_links', 'platform_forex_news']);
+      allow get: if isValidId(docId) && (isAdmin() || docId in ['platform_plans', 'platform_contact_links', 'platform_forex_news', 'platform_videos_v1']);
       allow list: if false;
       allow create: if isValidId(docId) && isAdmin() && isValidAppState(incoming());
       allow update: if isValidId(docId) && isAdmin() && isValidAppState(incoming()) &&
