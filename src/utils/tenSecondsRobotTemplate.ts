@@ -1924,6 +1924,9 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     let cooldownUntilMs = 0;
     let pendingCompAtMs = 0;
     let isDragging = false;
+    let isPointerDownOnHud = false;
+    let pointerDownClearTimer = 0;
+    let lastStaticHudKey = '';
     let lastDetachedRenderKey = '';
     let tradeSeq = 0;
     let signalConfirmDir = null;
@@ -3842,13 +3845,37 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     const root = document.createElement('div');
     root.id = 'zad-10s-floating-hud';
     root.dir = 'rtl';
-    root.style.cssText = 'position:fixed;top:62px;left:10px;z-index:2147483647;display:block;visibility:visible;opacity:1;pointer-events:auto;width:248px;max-width:calc(100vw - 16px);background:rgba(10,14,22,0.97);backdrop-filter:blur(12px);color:#f8fafc;border:1.5px solid rgba(245,158,11,0.88);border-radius:11px;box-shadow:0 16px 38px rgba(0,0,0,0.88);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:10px;user-select:none;overflow:hidden;';
+    root.style.cssText = 'position:fixed;top:62px;left:10px;z-index:2147483647;display:block;visibility:visible;opacity:1;pointer-events:auto;width:248px;max-width:calc(100vw - 16px);background:rgba(10,14,22,0.97);color:#f8fafc;border:1.5px solid rgba(245,158,11,0.88);border-radius:11px;box-shadow:0 12px 28px rgba(0,0,0,0.85);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:10px;user-select:none;overflow:hidden;will-change:transform;touch-action:manipulation;';
     document.body.appendChild(root);
     let lastHudTouchAtMs = 0;
     let hudSelectActiveUntilMs = 0;
     let suppressNextSiteClickUntilMs = 0;
-    root.addEventListener('touchstart', () => { lastHudTouchAtMs = Date.now(); }, true);
-    root.addEventListener('mousedown', () => { lastHudTouchAtMs = Date.now(); }, true);
+    const markHudPointerDown = () => {
+      lastHudTouchAtMs = Date.now();
+      isPointerDownOnHud = true;
+      if (pointerDownClearTimer) {
+        clearTimeout(pointerDownClearTimer);
+      }
+      pointerDownClearTimer = setTimeout(() => {
+        isPointerDownOnHud = false;
+        pointerDownClearTimer = 0;
+      }, 2200);
+    };
+    const clearHudPointerDown = () => {
+      if (pointerDownClearTimer) {
+        clearTimeout(pointerDownClearTimer);
+        pointerDownClearTimer = 0;
+      }
+      if (isPointerDownOnHud) {
+        isPointerDownOnHud = false;
+        lastHudTouchAtMs = Date.now();
+      }
+    };
+    root.addEventListener('touchstart', markHudPointerDown, { capture: true, passive: true });
+    root.addEventListener('mousedown', markHudPointerDown, true);
+    window.addEventListener('touchend', clearHudPointerDown, { capture: true, passive: true });
+    window.addEventListener('touchcancel', clearHudPointerDown, { capture: true, passive: true });
+    window.addEventListener('mouseup', clearHudPointerDown, true);
     root.addEventListener('dragstart', (ev) => { ev.preventDefault(); }, true);
     root.addEventListener('click', (ev) => {
       const target = ev.target;
@@ -3859,29 +3886,35 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       }
     }, true);
 
-    function applyDragTransform() {
+    function computeDragBounds() {
       const winW = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 380;
       const winH = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 800;
       const curW = Math.min(262, root.offsetWidth || 248);
       const curH = Math.max(48, Math.min(winH - 24, root.offsetHeight || 140));
-      const minX = -6;
-      const maxX = Math.max(0, winW - curW - 12);
-      const minY = -56;
-      const maxY = Math.max(0, winH - curH - 66);
+      return {
+        minX: -6,
+        maxX: Math.max(0, winW - curW - 12),
+        minY: -56,
+        maxY: Math.max(0, winH - curH - 66)
+      };
+    }
+
+    function applyDragTransform(cachedBounds) {
+      const b = cachedBounds || computeDragBounds();
       const rawX = Number(dragPos && dragPos.x);
       const rawY = Number(dragPos && dragPos.y);
-      dragPos.x = Number.isFinite(rawX) ? Math.min(maxX, Math.max(minX, rawX)) : 0;
-      dragPos.y = Number.isFinite(rawY) ? Math.min(maxY, Math.max(minY, rawY)) : 0;
-      root.style.transform = \`translate(\${dragPos.x}px, \${dragPos.y}px)\`;
+      dragPos.x = Number.isFinite(rawX) ? Math.min(b.maxX, Math.max(b.minX, rawX)) : 0;
+      dragPos.y = Number.isFinite(rawY) ? Math.min(b.maxY, Math.max(b.minY, rawY)) : 0;
+      root.style.transform = \`translate3d(\${dragPos.x}px, \${dragPos.y}px, 0)\`;
     }
     applyDragTransform();
     window.addEventListener('resize', () => { applyDragTransform(); positionDetachedPanel(); });
-    window.addEventListener('blur', () => { isDragging = false; });
+    window.addEventListener('blur', () => { isDragging = false; clearHudPointerDown(); });
 
     const detachedPanel = document.createElement('div');
     detachedPanel.id = 'zad-10s-detached-panel';
     detachedPanel.dir = 'rtl';
-    detachedPanel.style.cssText = 'display:none;position:fixed;z-index:2147483646;width:256px;max-width:calc(100vw - 16px);background:rgba(10,14,22,0.97);backdrop-filter:blur(12px);color:#f8fafc;border:1.5px solid rgba(56,189,248,0.75);border-radius:11px;box-shadow:0 16px 38px rgba(0,0,0,0.9);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:10px;user-select:none;overflow:hidden;';
+    detachedPanel.style.cssText = 'display:none;position:fixed;z-index:2147483646;width:256px;max-width:calc(100vw - 16px);background:rgba(10,14,22,0.97);color:#f8fafc;border:1.5px solid rgba(56,189,248,0.75);border-radius:11px;box-shadow:0 12px 28px rgba(0,0,0,0.88);font-family:system-ui,-apple-system,Segoe UI,Tahoma,sans-serif;font-size:10px;user-select:none;overflow:hidden;will-change:left,top;touch-action:manipulation;';
     document.body.appendChild(detachedPanel);
 
     function positionDetachedPanel() {
@@ -3918,21 +3951,45 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         const sy = clientY;
         const ix = dragPos.x;
         const iy = dragPos.y;
+        const bounds = computeDragBounds();
+        const detVisible = detachedPanel && detachedPanel.style.display !== 'none';
+        const detStartLeft = detVisible ? parseFloat(detachedPanel.style.left || '0') || 0 : 0;
+        const detStartTop = detVisible ? parseFloat(detachedPanel.style.top || '0') || 0 : 0;
         let moved = false;
+        let pendingFrame = 0;
+        let latestX = ix;
+        let latestY = iy;
         isDragging = true;
         try { if (el.style) el.style.cursor = 'grabbing'; } catch (_) {}
+
+        const flushFrame = () => {
+          pendingFrame = 0;
+          dragPos.x = Math.min(bounds.maxX, Math.max(bounds.minX, latestX));
+          dragPos.y = Math.min(bounds.maxY, Math.max(bounds.minY, latestY));
+          root.style.transform = \`translate3d(\${dragPos.x}px, \${dragPos.y}px, 0)\`;
+          if (detVisible) {
+            detachedPanel.style.left = (detStartLeft + (dragPos.x - ix)) + 'px';
+            detachedPanel.style.top = (detStartTop + (dragPos.y - iy)) + 'px';
+          }
+        };
 
         const applyMove = (cx, cy) => {
           const dx = cx - sx;
           const dy = cy - sy;
-          if (!moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+          if (!moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
             moved = true;
           }
           if (!moved) return;
           suppressNextSiteClickUntilMs = Date.now() + 500;
-          dragPos = { x: ix + dx, y: iy + dy };
-          applyDragTransform();
-          positionDetachedPanel();
+          latestX = ix + dx;
+          latestY = iy + dy;
+          if (typeof requestAnimationFrame === 'function') {
+            if (!pendingFrame) {
+              pendingFrame = requestAnimationFrame(flushFrame);
+            }
+          } else {
+            flushFrame();
+          }
         };
 
         const onMouseMove = (ev) => {
@@ -3944,13 +4001,20 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           applyMove(ev.touches[0].clientX, ev.touches[0].clientY);
         };
         const endDrag = () => {
-          isDragging = false;
-          activeDragMode = null;
-          try { if (el.style) el.style.cursor = 'grab'; } catch (_) {}
+          if (pendingFrame && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(pendingFrame);
+            pendingFrame = 0;
+          }
           if (moved) {
+            flushFrame();
             suppressNextSiteClickUntilMs = Date.now() + 450;
             writeStore('dragPos', dragPos);
+            if (detVisible) positionDetachedPanel();
           }
+          isDragging = false;
+          activeDragMode = null;
+          clearHudPointerDown();
+          try { if (el.style) el.style.cursor = 'grab'; } catch (_) {}
           window.removeEventListener('mousemove', onMouseMove, true);
           window.removeEventListener('mouseup', endDrag, true);
           window.removeEventListener('touchmove', onTouchMove, true);
@@ -4064,13 +4128,15 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         );
         if (
           isDragging ||
+          isPointerDownOnHud ||
           isInputTyping ||
           (root.innerHTML && Date.now() < hudSelectActiveUntilMs) ||
-          (root.innerHTML && Date.now() - lastHudTouchAtMs < 450)
+          (root.innerHTML && Date.now() - lastHudTouchAtMs < 240)
         ) {
           return;
         }
-        root.style.width = minimized ? '236px' : '248px';
+        const targetMainWidth = minimized ? '236px' : '248px';
+        if (root.style.width !== targetMainWidth) root.style.width = targetMainWidth;
         const totalDecisive = winsCount + lossesCount;
         const winRate = totalDecisive > 0 ? Math.round((winsCount / totalDecisive) * 100) : 100;
         const nextStake = Math.round(baseStakeUsd * Math.pow(compMultiplier, compStep) * 100) / 100;
@@ -4201,8 +4267,21 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         }
 
         if (licenseState.lockedOut && !isKernelLive()) {
-          root.style.width = minimized ? '228px' : '256px';
+          const lockWidth = minimized ? '228px' : '256px';
+          if (root.style.width !== lockWidth) root.style.width = lockWidth;
           root.style.borderColor = '#38bdf8';
+          detachedPanel.style.display = 'none';
+          const nextLockKey = JSON.stringify([
+            'LOCK',
+            minimized,
+            Boolean(licenseState.checking),
+            getOnlineDisplayNum(),
+            licenseKey
+          ]);
+          if (root.innerHTML && nextLockKey === lastStaticHudKey) {
+            return;
+          }
+          lastStaticHudKey = nextLockKey;
           root.innerHTML = \`
             <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#072152 0%,#0d3a8a 100%);border-bottom:1px solid rgba(56,189,248,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:5px;">
               <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;" dir="ltr">
@@ -4211,7 +4290,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 <span style="font-size:8.5px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;">· v\${BOT_VERSION}</span>
                 \${headerOnlineBadgeSmall}
               </div>
-              <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;">\${minimized ? '+' : '−'}</button>
+              <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;touch-action:manipulation;">\${minimized ? '+' : '−'}</button>
             </div>
             \${minimized ? \`
               <div id="zad-10s-min-body" style="padding:6px 8px;background:linear-gradient(165deg,#071e4b 0%,#0d3a8a 100%);display:flex;flex-direction:column;gap:4px;font-size:9.5px;cursor:move;touch-action:none;">
@@ -4240,19 +4319,18 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 </div>
                 <div style="width:100%;box-sizing:border-box;padding:6px 7px;border-radius:7px;background:rgba(2,6,23,0.45);border:1px solid rgba(56,189,248,0.35);display:flex;flex-direction:column;gap:4px;">
                   <input id="zad-10s-lic-input" type="text" value="\${esc(licenseKey)}" placeholder="ZAD10S-XXXX-XXXX-XXXX" dir="ltr" style="width:100%;box-sizing:border-box;padding:4.5px 6px;border-radius:5px;border:1px solid #1e3a8a;background:#020617;color:#fbbf24;font-family:monospace;font-size:9.5px;font-weight:800;outline:none;text-align:center;" />
-                  <button id="zad-10s-lic-activate" style="width:100%;padding:5px 8px;border-radius:5px;border:1px solid #38bdf8;background:linear-gradient(90deg,#0369a1,#0284c7);color:#ffffff;font-weight:900;font-size:9px;cursor:pointer;">
+                  <button id="zad-10s-lic-activate" style="width:100%;padding:5px 8px;border-radius:5px;border:1px solid #38bdf8;background:linear-gradient(90deg,#0369a1,#0284c7);color:#ffffff;font-weight:900;font-size:9px;cursor:pointer;touch-action:manipulation;">
                     \${licenseState.checking ? '⏳ جاري التحقق...' : '🔄 إعادة فحص المفتاح'}
                   </button>
                 </div>
               </div>\`}
           \`;
-          detachedPanel.style.display = 'none';
           const hdrLk = root.querySelector('#zad-10s-hdr');
           if (hdrLk) attachDrag(hdrLk);
           const bodyLk = root.querySelector('#zad-10s-lock-body') || root.querySelector('#zad-10s-min-body');
           if (bodyLk) attachDrag(bodyLk);
           const minLk = root.querySelector('#zad-10s-btn-min');
-          if (minLk) minLk.onclick = () => { lastHudTouchAtMs = 0; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); };
+          if (minLk) minLk.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; lastStaticHudKey = ''; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); };
           const licInpLk = root.querySelector('#zad-10s-lic-input');
           if (licInpLk) {
             licInpLk.oninput = () => {
@@ -4263,16 +4341,20 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           const licBtnLk = root.querySelector('#zad-10s-lic-activate');
           if (licBtnLk) {
             licBtnLk.onclick = () => {
+              clearHudPointerDown();
               lastHudTouchAtMs = 0;
+              lastStaticHudKey = '';
               if (licInpLk) {
                 licenseKey = cleanLicKey(licInpLk.value);
                 writeStore('licenseKey', licenseKey);
               }
               verifyLicenseNow(true).then((ok) => {
+                lastStaticHudKey = '';
                 if (ok) playBeep('open');
                 renderHud();
                 applyDragTransform();
               });
+              renderHud();
             };
           }
           return;
@@ -4280,8 +4362,26 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
         if (showEntrySplash || !isKernelLive()) {
           const licOk = isKernelLive();
-          root.style.width = minimized ? '228px' : '256px';
-          root.style.borderColor = licOk ? '#38bdf8' : '#38bdf8';
+          const splashWidth = minimized ? '228px' : '256px';
+          if (root.style.width !== splashWidth) root.style.width = splashWidth;
+          root.style.borderColor = '#38bdf8';
+          detachedPanel.style.display = 'none';
+          const nextSplashKey = JSON.stringify([
+            'SPLASH',
+            minimized,
+            licOk,
+            Boolean(licenseState.checking),
+            licenseState.reason || '',
+            licenseState.memberLabel || '',
+            licenseState.expiryDate || '',
+            licenseState.daysLeft || 0,
+            getOnlineDisplayNum(),
+            licenseKey
+          ]);
+          if (root.innerHTML && nextSplashKey === lastStaticHudKey) {
+            return;
+          }
+          lastStaticHudKey = nextSplashKey;
           const licStatusHtml = licOk
             ? \`<div style="width:100%;padding:5px 7px;border-radius:7px;background:rgba(16,185,129,0.16);border:1px solid rgba(52,211,153,0.6);color:#a7f3d0;font-size:9px;font-weight:800;line-height:1.35;">
                  ✅ مرخّص: <b style="color:#fff;">\${esc(licenseState.memberLabel || 'عضو معتمد')}</b><br/>
@@ -4292,7 +4392,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                    \${esc(licenseState.reason || 'أدخل مفتاح التفعيل الصادر من المشرف')}
                  </div>
                  <input id="zad-10s-lic-input" type="text" value="\${esc(licenseKey)}" placeholder="ZAD10S-XXXX-XXXX-XXXX" dir="ltr" style="width:100%;box-sizing:border-box;padding:5px 7px;border-radius:5px;border:1px solid #334155;background:#020617;color:#fbbf24;font-family:monospace;font-size:10px;font-weight:800;outline:none;text-align:center;" />
-                 <button id="zad-10s-lic-activate" style="width:100%;padding:5.5px 8px;border-radius:5px;border:1px solid #38bdf8;background:linear-gradient(90deg,#0284c7,#0ea5e9);color:#ffffff;font-weight:900;font-size:9.5px;cursor:pointer;">
+                 <button id="zad-10s-lic-activate" style="width:100%;padding:5.5px 8px;border-radius:5px;border:1px solid #38bdf8;background:linear-gradient(90deg,#0284c7,#0ea5e9);color:#ffffff;font-weight:900;font-size:9.5px;cursor:pointer;touch-action:manipulation;">
                    \${licenseState.checking ? '⏳ جاري التحقق...' : '🔑 تفعيل وفحص الصلاحية'}
                  </button>
                </div>\`;
@@ -4305,14 +4405,14 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 <span style="font-size:8.6px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;">· v\${BOT_VERSION}</span>
                 \${headerOnlineBadgeSmall}
               </div>
-              <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;">\${minimized ? '+' : '−'}</button>
+              <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;touch-action:manipulation;">\${minimized ? '+' : '−'}</button>
             </div>
             \${minimized ? \`
               <div id="zad-10s-min-body" style="padding:5px 8px;background:#0a2657;display:flex;flex-direction:column;gap:4px;font-size:9.5px;cursor:move;touch-action:none;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                   <span style="font-weight:900;color:#ffffff;display:inline-flex;align-items:center;gap:4px;">\${BRAND_TITLE} <span style="color:#fbbf24;font-family:monospace;font-size:8.5px;">v\${BOT_VERSION}</span></span>
                   \${licOk
-                    ? '<button id="zad-10s-enter-btn" style="padding:2px 10px;border-radius:5px;border:1px solid #fde68a;background:#f59e0b;color:#020617;font-weight:900;font-size:9px;cursor:pointer;">دخول</button>'
+                    ? '<button id="zad-10s-enter-btn" style="padding:3px 12px;border-radius:5px;border:1px solid #fde68a;background:#f59e0b;color:#020617;font-weight:900;font-size:9.5px;cursor:pointer;touch-action:manipulation;">دخول</button>'
                     : '<span style="padding:2px 6px;border-radius:4px;background:rgba(239,68,68,0.22);border:1px solid #ef4444;color:#fecaca;font-size:8px;font-weight:800;">🔒 مقفل</span>'}
                 </div>
               </div>\` : \`
@@ -4331,18 +4431,17 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 </div>
                 \${licStatusHtml}
                 \${licOk ? \`
-                  <button id="zad-10s-enter-btn" style="margin-top:2px;width:100%;padding:8px 14px;border-radius:8px;border:1.5px solid #fde68a;background:linear-gradient(90deg,#f59e0b,#fbbf24);color:#020617;font-weight:900;font-size:12.5px;cursor:pointer;box-shadow:0 6px 18px rgba(245,158,11,0.38);">
+                  <button id="zad-10s-enter-btn" style="margin-top:2px;width:100%;padding:9px 14px;border-radius:8px;border:1.5px solid #fde68a;background:linear-gradient(90deg,#f59e0b,#fbbf24);color:#020617;font-weight:900;font-size:13px;cursor:pointer;box-shadow:0 6px 18px rgba(245,158,11,0.38);touch-action:manipulation;">
                     دخول
                   </button>\` : ''}
               </div>\`}
           \`;
-          detachedPanel.style.display = 'none';
           const hdrSp = root.querySelector('#zad-10s-hdr');
           if (hdrSp) attachDrag(hdrSp);
           const bodySp = root.querySelector('#zad-10s-splash-body') || root.querySelector('#zad-10s-min-body');
           if (bodySp) attachDrag(bodySp);
           const minSp = root.querySelector('#zad-10s-btn-min');
-          if (minSp) minSp.onclick = () => { lastHudTouchAtMs = 0; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); };
+          if (minSp) minSp.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; lastStaticHudKey = ''; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); };
           const licInp = root.querySelector('#zad-10s-lic-input');
           if (licInp) {
             licInp.oninput = () => {
@@ -4353,23 +4452,37 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           const licBtn = root.querySelector('#zad-10s-lic-activate');
           if (licBtn) {
             licBtn.onclick = () => {
+              clearHudPointerDown();
               lastHudTouchAtMs = 0;
+              lastStaticHudKey = '';
               if (licInp) {
                 licenseKey = cleanLicKey(licInp.value);
                 writeStore('licenseKey', licenseKey);
               }
               verifyLicenseNow(true).then((ok) => {
+                lastStaticHudKey = '';
                 if (ok) playBeep('open');
                 renderHud();
                 applyDragTransform();
               });
+              renderHud();
             };
           }
           const enterBtn = root.querySelector('#zad-10s-enter-btn');
-          if (enterBtn) enterBtn.onclick = async () => {
+          if (enterBtn) enterBtn.onclick = () => {
+            clearHudPointerDown();
             lastHudTouchAtMs = 0;
-            const ok = await verifyLicenseNow(true);
-            if (!ok) {
+            lastStaticHudKey = '';
+            if (!isKernelLive()) {
+              verifyLicenseNow(true).then((ok) => {
+                if (ok) {
+                  showEntrySplash = false;
+                  lastStaticHudKey = '';
+                  playBeep('open');
+                }
+                renderHud();
+                applyDragTransform();
+              });
               renderHud();
               return;
             }
@@ -4377,9 +4490,13 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
             playBeep('open');
             renderHud();
             applyDragTransform();
+            if (Date.now() - licenseState.lastVerifiedAtMs > 20000) {
+              verifyLicenseNow(false);
+            }
           };
           return;
         }
+        lastStaticHudKey = '';
         root.style.borderColor = 'rgba(245,158,11,0.88)';
 
         root.innerHTML = \`
@@ -4399,9 +4516,9 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:2.5px;flex-shrink:0;">
-              <button id="zad-10s-btn-tools" style="padding:2.5px 4.5px;border-radius:4px;border:1px solid \${showTools ? '#38bdf8' : '#334155'};background:\${showTools ? '#0ea5e9' : '#1e293b'};color:\${showTools ? '#020617' : '#bae6fd'};font-size:8.5px;font-weight:700;cursor:pointer;">🛠️</button>
-              <button id="zad-10s-btn-set" style="padding:2.5px 4.5px;border-radius:4px;border:1px solid \${showSettings ? '#fbbf24' : '#334155'};background:\${showSettings ? '#f59e0b' : '#1e293b'};color:\${showSettings ? '#020617' : '#fde68a'};font-size:8.5px;font-weight:700;cursor:pointer;">⚙️</button>
-              <button id="zad-10s-btn-min" style="padding:2.5px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:8.5px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
+              <button id="zad-10s-btn-tools" style="padding:2.5px 4.5px;border-radius:4px;border:1px solid \${showTools ? '#38bdf8' : '#334155'};background:\${showTools ? '#0ea5e9' : '#1e293b'};color:\${showTools ? '#020617' : '#bae6fd'};font-size:8.5px;font-weight:700;cursor:pointer;touch-action:manipulation;">🛠️</button>
+              <button id="zad-10s-btn-set" style="padding:2.5px 4.5px;border-radius:4px;border:1px solid \${showSettings ? '#fbbf24' : '#334155'};background:\${showSettings ? '#f59e0b' : '#1e293b'};color:\${showSettings ? '#020617' : '#fde68a'};font-size:8.5px;font-weight:700;cursor:pointer;touch-action:manipulation;">⚙️</button>
+              <button id="zad-10s-btn-min" style="padding:2.5px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:8.5px;font-weight:800;cursor:pointer;touch-action:manipulation;">\${minimized ? '+' : '−'}</button>
             </div>
           </div>
           \${minimized ? minimizedBodyHtml : \`
@@ -4795,11 +4912,11 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       const minBody = root.querySelector('#zad-10s-min-body');
       if (minBody) attachDrag(minBody);
       const bMin = root.querySelector('#zad-10s-btn-min');
-      if (bMin) bMin.onclick = () => { lastHudTouchAtMs = 0; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); positionDetachedPanel(); };
+      if (bMin) bMin.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; minimized = !minimized; writeStore('minimized', minimized); renderHud(); applyDragTransform(); positionDetachedPanel(); };
       const bTools = root.querySelector('#zad-10s-btn-tools');
-      if (bTools) bTools.onclick = () => { lastHudTouchAtMs = 0; showTools = !showTools; if (showTools) showSettings = false; renderHud(); };
+      if (bTools) bTools.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; showTools = !showTools; if (showTools) showSettings = false; renderHud(); };
       const bSet = root.querySelector('#zad-10s-btn-set');
-      if (bSet) bSet.onclick = () => { lastHudTouchAtMs = 0; showSettings = !showSettings; if (showSettings) showTools = false; renderHud(); };
+      if (bSet) bSet.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; showSettings = !showSettings; if (showSettings) showTools = false; renderHud(); };
       const bRapid = root.querySelector('#zad-10s-rapid-btn');
       if (bRapid) bRapid.onclick = () => {
         lastHudTouchAtMs = 0;

@@ -1612,9 +1612,35 @@ export async function saveCloudTelegramBotState(config: any, users: any[]): Prom
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TELEGRAM_BOT_STATE_DOC_ID}`;
   try {
     const nowIso = new Date().toISOString();
+    let existingDoc: any = null;
+    try {
+      const snap = await getDocFromServer(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID)).catch(() =>
+        getDoc(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID))
+      );
+      if (snap && snap.exists() && typeof snap.data()?.payload === 'string') {
+        existingDoc = JSON.parse(snap.data().payload);
+      }
+    } catch (_e) {}
+
+    const incomingChatId = String(config?.adminNotificationChatId || '').trim();
+    const existingChatId = String(existingDoc?.config?.adminNotificationChatId || '').trim();
+    const effectiveChatId = /^-?\d{5,20}$/.test(incomingChatId)
+      ? incomingChatId
+      : /^-?\d{5,20}$/.test(existingChatId)
+      ? existingChatId
+      : '';
+
+    const nextConfig = {
+      ...(existingDoc?.config && typeof existingDoc.config === 'object' ? existingDoc.config : {}),
+      ...(config && typeof config === 'object' ? config : {}),
+      botToken: '',
+      adminNotificationChatId: effectiveChatId
+    };
+
     const payload = JSON.stringify({
-      config,
-      users: Array.isArray(users) ? users.slice(0, 500) : [],
+      config: nextConfig,
+      users: Array.isArray(users) ? users.slice(0, 500) : Array.isArray(existingDoc?.users) ? existingDoc.users.slice(0, 500) : [],
+      ...(Array.isArray(existingDoc?.tenSecondsTrialRequests) ? { tenSecondsTrialRequests: existingDoc.tenSecondsTrialRequests.slice(0, 120) } : {})
     });
     if (payload.length > 495000) return false;
     await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID), {
@@ -1628,12 +1654,14 @@ export async function saveCloudTelegramBotState(config: any, users: any[]): Prom
   }
 }
 
-export async function loadCloudTelegramBotState(): Promise<{ config?: any; users?: any[] } | null> {
+export async function loadCloudTelegramBotState(): Promise<{ config?: any; users?: any[]; tenSecondsTrialRequests?: any[] } | null> {
   if (!isFirebaseAdminSignedIn()) return null;
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${TELEGRAM_BOT_STATE_DOC_ID}`;
   try {
-    const snap = await getDoc(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID));
+    const snap = await getDocFromServer(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID)).catch(() =>
+      getDoc(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID))
+    );
     if (snap.exists()) {
       const d = snap.data();
       if (d?.payload && typeof d.payload === 'string') {
@@ -1646,6 +1674,157 @@ export async function loadCloudTelegramBotState(): Promise<{ config?: any; users
     handleFirestoreError(error, OperationType.GET, fullPath);
     return null;
   }
+}
+
+export async function loadCloudTenSecondsAdminConfig(): Promise<{
+  adminNotificationChatId: string;
+  trialRequests: any[];
+}> {
+  if (!isFirebaseAdminSignedIn()) {
+    return { adminNotificationChatId: '', trialRequests: [] };
+  }
+
+  let chatId = '';
+  const mergedTrials = new Map<string, any>();
+  const absorbTrials = (arr: any) => {
+    if (!Array.isArray(arr)) return;
+    for (const r of arr) {
+      if (!r || typeof r !== 'object' || !r.id) continue;
+      const prev = mergedTrials.get(String(r.id));
+      mergedTrials.set(String(r.id), {
+        ...(prev || {}),
+        ...r,
+        telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered)
+      });
+    }
+  };
+
+  try {
+    const tgState = await loadCloudTelegramBotState().catch(() => null);
+    const tgChat = String(tgState?.config?.adminNotificationChatId || '').trim();
+    if (/^-?\d{5,20}$/.test(tgChat)) {
+      chatId = tgChat;
+    }
+    absorbTrials(tgState?.tenSecondsTrialRequests);
+  } catch (_e) {}
+
+  try {
+    const mainSnap = await getDocFromServer(doc(db, SYSTEM_STATE_DOC_PATH, SYSTEM_STATE_DOC_ID)).catch(() =>
+      getDoc(doc(db, SYSTEM_STATE_DOC_PATH, SYSTEM_STATE_DOC_ID))
+    );
+    if (mainSnap && mainSnap.exists() && typeof mainSnap.data()?.payload === 'string') {
+      const mainParsed = JSON.parse(mainSnap.data().payload);
+      const mainChat = String(mainParsed?.telegramBotConfig?.adminNotificationChatId || '').trim();
+      if (!chatId && /^-?\d{5,20}$/.test(mainChat)) {
+        chatId = mainChat;
+      }
+      absorbTrials(mainParsed?.tenSecondsTrialRequests);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `${SYSTEM_STATE_DOC_PATH}/${SYSTEM_STATE_DOC_ID}`);
+  }
+
+  const trialRequests = Array.from(mergedTrials.values())
+    .sort((a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime())
+    .slice(0, 120);
+
+  return { adminNotificationChatId: chatId, trialRequests };
+}
+
+export async function saveCloudTenSecondsAdminConfig(params: {
+  adminNotificationChatId?: string;
+  botUsername?: string;
+  trialRequests?: any[];
+}): Promise<boolean> {
+  if (!isFirebaseAdminSignedIn() || Date.now() < clientFirestoreWriteBackoffUntilMs) return false;
+
+  const cleanChatId = String(params.adminNotificationChatId || '').trim();
+  const validChatId = /^-?\d{5,20}$/.test(cleanChatId) ? cleanChatId : '';
+  const nowIso = new Date().toISOString();
+
+  let tgOk = false;
+  try {
+    const existingTg = (await loadCloudTelegramBotState().catch(() => null)) || {};
+    const existingCfg = existingTg?.config && typeof existingTg.config === 'object' ? existingTg.config : {};
+    const prevChat = String(existingCfg.adminNotificationChatId || '').trim();
+    const finalChatId = validChatId || (/^-?\d{5,20}$/.test(prevChat) ? prevChat : '');
+
+    const byId = new Map<string, any>();
+    for (const r of [
+      ...(Array.isArray(existingTg?.tenSecondsTrialRequests) ? existingTg.tenSecondsTrialRequests : []),
+      ...(Array.isArray(params.trialRequests) ? params.trialRequests : [])
+    ]) {
+      if (!r || typeof r !== 'object' || !r.id) continue;
+      const prev = byId.get(String(r.id));
+      byId.set(String(r.id), {
+        ...(prev || {}),
+        ...r,
+        telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered)
+      });
+    }
+    const mergedTrials = Array.from(byId.values())
+      .sort((a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime())
+      .slice(0, 120);
+
+    const payload = JSON.stringify({
+      config: {
+        ...existingCfg,
+        botToken: '',
+        ...(params.botUsername ? { botUsername: params.botUsername } : {}),
+        adminNotificationChatId: finalChatId
+      },
+      users: Array.isArray(existingTg?.users) ? existingTg.users.slice(0, 500) : [],
+      tenSecondsTrialRequests: mergedTrials
+    });
+    if (payload.length <= 495000) {
+      await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, TELEGRAM_BOT_STATE_DOC_ID), {
+        updatedAt: nowIso,
+        payload
+      });
+      tgOk = true;
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `${SYSTEM_STATE_DOC_PATH}/${TELEGRAM_BOT_STATE_DOC_ID}`);
+  }
+
+  try {
+    const existingMain = (await readMainStateDoc().catch(() => null)) || {};
+    const prevMainCfg =
+      existingMain.telegramBotConfig && typeof existingMain.telegramBotConfig === 'object'
+        ? existingMain.telegramBotConfig
+        : {};
+    const prevMainChat = String(prevMainCfg.adminNotificationChatId || '').trim();
+    const finalChatId = validChatId || (/^-?\d{5,20}$/.test(prevMainChat) ? prevMainChat : '');
+
+    const byId = new Map<string, any>();
+    for (const r of [
+      ...(Array.isArray(existingMain.tenSecondsTrialRequests) ? existingMain.tenSecondsTrialRequests : []),
+      ...(Array.isArray(params.trialRequests) ? params.trialRequests : [])
+    ]) {
+      if (!r || typeof r !== 'object' || !r.id) continue;
+      const prev = byId.get(String(r.id));
+      byId.set(String(r.id), {
+        ...(prev || {}),
+        ...r,
+        telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered)
+      });
+    }
+    const mergedTrials = Array.from(byId.values())
+      .sort((a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime())
+      .slice(0, 120);
+
+    await writeMainStateDoc({
+      ...existingMain,
+      telegramBotConfig: {
+        ...prevMainCfg,
+        ...(params.botUsername ? { botUsername: params.botUsername } : {}),
+        adminNotificationChatId: finalChatId
+      },
+      tenSecondsTrialRequests: mergedTrials
+    });
+  } catch (_e) {}
+
+  return tgOk;
 }
 
 async function sha256Utf8Hex(raw: string): Promise<string> {

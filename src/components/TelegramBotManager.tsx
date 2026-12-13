@@ -71,6 +71,7 @@ export interface TelegramBotConfig {
   botToken: string;
   botUsername: string;
   adminTelegramUsername: string;
+  adminNotificationChatId?: string;
   freeChannelLink: string;
   officialWebsiteUrl: string;
   quotexReferralUrl: string;
@@ -136,6 +137,7 @@ const EMPTY_CONFIG: TelegramBotConfig = {
   botToken: '',
   botUsername: '@Zadfx_bot',
   adminTelegramUsername: DEFAULT_TELEGRAM_SUPPORT_HANDLE,
+  adminNotificationChatId: '',
   freeChannelLink: '',
   officialWebsiteUrl: '',
   quotexReferralUrl: '',

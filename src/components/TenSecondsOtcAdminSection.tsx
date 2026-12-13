@@ -43,7 +43,9 @@ import {
 import {
   deleteTenSecondsLicenseDocFromFirestore,
   isFirebaseAdminSignedIn,
+  loadCloudTenSecondsAdminConfig,
   loadCloudTenSecondsLicenses,
+  saveCloudTenSecondsAdminConfig,
   saveCloudTenSecondsLicenses,
   subscribeFirebaseAdminAuth
 } from '../firebase';
@@ -215,6 +217,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
   const [notifyBotUsername, setNotifyBotUsername] = useState('@Zadfx_bot');
   const [adminLinkUrl, setAdminLinkUrl] = useState('https://t.me/Zadfx_bot');
   const [savingNotifyChat, setSavingNotifyChat] = useState(false);
+  const [resendingTrialId, setResendingTrialId] = useState('');
   const [notifyChatFeedback, setNotifyChatFeedback] = useState('');
   const [notifyChatIsError, setNotifyChatIsError] = useState(false);
 
@@ -299,6 +302,9 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
 
     let serverStore: TenSecondsLicenseStorePayload | null = null;
     let cloudStore: TenSecondsLicenseStorePayload | null = null;
+    let serverAdminChatId = '';
+    let serverBotUsername = '@Zadfx_bot';
+    let serverTrials: TenSecondsTrialRequest[] = [];
 
     try {
       const res = await fetch('/api/ten-seconds-robot/licenses', {
@@ -318,12 +324,13 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
             setArmedUsersCount(Math.max(0, Math.round(data.armedUsersCount)));
           }
           if (Array.isArray(data.trialRequests)) {
-            setTrialRequests(data.trialRequests);
+            serverTrials = data.trialRequests;
           }
           if (typeof data.adminNotificationChatId === 'string') {
-            setAdminNotifyChatId(data.adminNotificationChatId);
+            serverAdminChatId = data.adminNotificationChatId.trim();
           }
           if (typeof data.botUsername === 'string' && data.botUsername) {
+            serverBotUsername = data.botUsername;
             setNotifyBotUsername(data.botUsername);
           }
           if (typeof data.adminLinkUrl === 'string' && data.adminLinkUrl) {
@@ -335,12 +342,66 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
       // ignore
     }
 
+    let cloudAdminChatId = '';
+    let cloudTrials: TenSecondsTrialRequest[] = [];
     if (isFirebaseAdminSignedIn()) {
       try {
-        cloudStore = await loadCloudTenSecondsLicenses();
+        const [licCloud, adminCfgCloud] = await Promise.all([
+          loadCloudTenSecondsLicenses().catch(() => null),
+          loadCloudTenSecondsAdminConfig().catch(() => ({ adminNotificationChatId: '', trialRequests: [] }))
+        ]);
+        cloudStore = licCloud;
+        cloudAdminChatId = String(adminCfgCloud?.adminNotificationChatId || '').trim();
+        cloudTrials = Array.isArray(adminCfgCloud?.trialRequests) ? adminCfgCloud.trialRequests : [];
       } catch {
         // ignore
       }
+    }
+
+    const isNumericChat = (v: string) => /^-?\d{5,20}$/.test(v.trim());
+    const effectiveChatId = isNumericChat(serverAdminChatId)
+      ? serverAdminChatId
+      : isNumericChat(cloudAdminChatId)
+      ? cloudAdminChatId
+      : '';
+
+    if (effectiveChatId) {
+      setAdminNotifyChatId(effectiveChatId);
+      if (!isNumericChat(serverAdminChatId) && isNumericChat(cloudAdminChatId)) {
+        fetch('/api/ten-seconds-robot/admin-notify-chat', {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({ chatId: cloudAdminChatId, silentRestore: true })
+        }).catch(() => {});
+      }
+    }
+
+    const mergedTrialMap = new Map<string, TenSecondsTrialRequest>();
+    for (const r of [...cloudTrials, ...serverTrials]) {
+      if (!r || typeof r !== 'object' || !r.id) continue;
+      const prev = mergedTrialMap.get(r.id);
+      mergedTrialMap.set(r.id, {
+        ...(prev || {}),
+        ...r,
+        telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered)
+      });
+    }
+    const mergedTrials = Array.from(mergedTrialMap.values())
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 80);
+    setTrialRequests(mergedTrials);
+
+    if (
+      isFirebaseAdminSignedIn() &&
+      ((isNumericChat(serverAdminChatId) && serverAdminChatId !== cloudAdminChatId) ||
+        mergedTrials.length > cloudTrials.length)
+    ) {
+      saveCloudTenSecondsAdminConfig({
+        adminNotificationChatId: effectiveChatId,
+        botUsername: serverBotUsername,
+        trialRequests: mergedTrials
+      }).catch(() => false);
     }
 
     let chosen: TenSecondsLicenseStorePayload | null = null;
@@ -401,12 +462,24 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
         setAdminLinkUrl(data.adminLinkUrl);
       }
       if (resp.ok && data?.ok) {
-        setAdminNotifyChatId(data.adminNotificationChatId || trimmed);
+        const savedId = String(data.adminNotificationChatId || trimmed).trim();
+        const nextTrials = Array.isArray(data.trialRequests) ? data.trialRequests : trialRequests;
+        setAdminNotifyChatId(savedId);
+        if (Array.isArray(data.trialRequests)) {
+          setTrialRequests(data.trialRequests);
+        }
+        if (isFirebaseAdminSignedIn()) {
+          await saveCloudTenSecondsAdminConfig({
+            adminNotificationChatId: savedId,
+            botUsername: notifyBotUsername,
+            trialRequests: nextTrials
+          }).catch(() => false);
+        }
         setNotifyChatIsError(false);
         setNotifyChatFeedback(
           data.testSent
-            ? `✓ تم الربط بنجاح (${data.adminNotificationChatId}) وأُرسلت رسالة تأكيد على تليجرام!`
-            : `✓ تم الحفظ (${data.adminNotificationChatId})`
+            ? `✓ تم الربط والحفظ الدائم بنجاح (${savedId}) وأُرسلت رسالة تأكيد على تليجرام!`
+            : `✓ تم الحفظ الدائم (${savedId})`
         );
       } else {
         setNotifyChatIsError(true);
@@ -436,9 +509,21 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
         setAdminLinkUrl(data.adminLinkUrl);
       }
       if (resp.ok && data?.ok) {
-        setAdminNotifyChatId(data.adminNotificationChatId || '');
+        const savedId = String(data.adminNotificationChatId || '').trim();
+        const nextTrials = Array.isArray(data.trialRequests) ? data.trialRequests : trialRequests;
+        setAdminNotifyChatId(savedId);
+        if (Array.isArray(data.trialRequests)) {
+          setTrialRequests(data.trialRequests);
+        }
+        if (isFirebaseAdminSignedIn() && savedId) {
+          await saveCloudTenSecondsAdminConfig({
+            adminNotificationChatId: savedId,
+            botUsername: notifyBotUsername,
+            trialRequests: nextTrials
+          }).catch(() => false);
+        }
         setNotifyChatIsError(false);
-        setNotifyChatFeedback(`✓ تم ربط حسابك تلقائياً بنجاح! (رقم المحادثة: ${data.adminNotificationChatId})`);
+        setNotifyChatFeedback(`✓ تم ربط حسابك وحفظه دائماً بنجاح! (رقم المحادثة: ${savedId})`);
       } else {
         setNotifyChatIsError(true);
         setNotifyChatFeedback(data?.error || 'اضغط زر فتح البوت واضغط Start في تليجرام أولاً ثم أعد الفحص.');
@@ -448,6 +533,43 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
       setNotifyChatFeedback('تعذر الاتصال بالخادم');
     } finally {
       setSavingNotifyChat(false);
+    }
+  };
+
+  const handleResendTrialToTelegram = async (trialId: string) => {
+    setResendingTrialId(trialId);
+    setNotifyChatFeedback('');
+    setNotifyChatIsError(false);
+    try {
+      const resp = await fetch('/api/ten-seconds-robot/resend-trial', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildAuthHeaders(),
+        body: JSON.stringify({ id: trialId })
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.ok) {
+        if (Array.isArray(data.trialRequests)) {
+          setTrialRequests(data.trialRequests);
+          if (isFirebaseAdminSignedIn()) {
+            saveCloudTenSecondsAdminConfig({
+              adminNotificationChatId: adminNotifyChatId.trim(),
+              botUsername: notifyBotUsername,
+              trialRequests: data.trialRequests
+            }).catch(() => false);
+          }
+        }
+        setNotifyChatIsError(false);
+        setNotifyChatFeedback('✓ تم إرسال الطلب إلى تليجرام المشرف بنجاح!');
+      } else {
+        setNotifyChatIsError(true);
+        setNotifyChatFeedback(data?.error || 'تعذر الإرسال إلى تليجرام — تأكد من ربط حساب المشرف أولاً');
+      }
+    } catch {
+      setNotifyChatIsError(true);
+      setNotifyChatFeedback('تعذر الاتصال بالخادم');
+    } finally {
+      setResendingTrialId('');
     }
   };
 
@@ -1347,7 +1469,18 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    {!reqItem.telegramDelivered && (
+                      <button
+                        type="button"
+                        disabled={resendingTrialId === reqItem.id}
+                        onClick={() => handleResendTrialToTelegram(reqItem.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-60 text-emerald-400 border border-emerald-500/40 font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>{resendingTrialId === reqItem.id ? 'جاري الإرسال...' : 'إرسال للتليجرام'}</span>
+                      </button>
+                    )}
                     {tgClean && (
                       <a
                         href={`https://t.me/${tgClean}`}
