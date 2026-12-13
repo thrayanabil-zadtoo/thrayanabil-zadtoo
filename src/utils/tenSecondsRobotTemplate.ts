@@ -3846,17 +3846,28 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     document.body.appendChild(root);
     let lastHudTouchAtMs = 0;
     let hudSelectActiveUntilMs = 0;
+    let suppressNextSiteClickUntilMs = 0;
     root.addEventListener('touchstart', () => { lastHudTouchAtMs = Date.now(); }, true);
     root.addEventListener('mousedown', () => { lastHudTouchAtMs = Date.now(); }, true);
+    root.addEventListener('dragstart', (ev) => { ev.preventDefault(); }, true);
+    root.addEventListener('click', (ev) => {
+      const target = ev.target;
+      const siteLink = target && target.closest ? target.closest('#zad-10s-site-hdr-link') : null;
+      if (siteLink && Date.now() < suppressNextSiteClickUntilMs) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    }, true);
 
     function applyDragTransform() {
       const winW = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 380;
       const winH = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 800;
-      const curW = Math.min(262, root.offsetWidth || 262);
-      const minX = -8;
+      const curW = Math.min(262, root.offsetWidth || 248);
+      const curH = Math.max(48, Math.min(winH - 24, root.offsetHeight || 140));
+      const minX = -6;
       const maxX = Math.max(0, winW - curW - 12);
       const minY = -56;
-      const maxY = Math.max(0, winH - 120);
+      const maxY = Math.max(0, winH - curH - 66);
       const rawX = Number(dragPos && dragPos.x);
       const rawY = Number(dragPos && dragPos.y);
       dragPos.x = Number.isFinite(rawX) ? Math.min(maxX, Math.max(minX, rawX)) : 0;
@@ -3896,48 +3907,77 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
 
     function attachDrag(el) {
       if (!el) return;
-      const startDrag = (clientX, clientY) => {
-        isDragging = true;
+      const isControlEl = (target) =>
+        Boolean(target && target.closest && target.closest('button, input, select, textarea, label'));
+      let activeDragMode = null;
+
+      const startDrag = (clientX, clientY, mode) => {
+        if (activeDragMode) return;
+        activeDragMode = mode;
         const sx = clientX;
         const sy = clientY;
         const ix = dragPos.x;
         const iy = dragPos.y;
-        const onMouseMove = (ev) => {
-          dragPos = { x: ix + (ev.clientX - sx), y: iy + (ev.clientY - sy) };
+        let moved = false;
+        isDragging = true;
+        try { if (el.style) el.style.cursor = 'grabbing'; } catch (_) {}
+
+        const applyMove = (cx, cy) => {
+          const dx = cx - sx;
+          const dy = cy - sy;
+          if (!moved && (Math.abs(dx) > 4 || Math.abs(dy) > 4)) {
+            moved = true;
+          }
+          if (!moved) return;
+          suppressNextSiteClickUntilMs = Date.now() + 500;
+          dragPos = { x: ix + dx, y: iy + dy };
           applyDragTransform();
           positionDetachedPanel();
+        };
+
+        const onMouseMove = (ev) => {
+          applyMove(ev.clientX, ev.clientY);
         };
         const onTouchMove = (ev) => {
           if (!ev.touches || !ev.touches[0]) return;
           if (ev.cancelable) ev.preventDefault();
-          dragPos = { x: ix + (ev.touches[0].clientX - sx), y: iy + (ev.touches[0].clientY - sy) };
-          applyDragTransform();
-          positionDetachedPanel();
+          applyMove(ev.touches[0].clientX, ev.touches[0].clientY);
         };
         const endDrag = () => {
           isDragging = false;
-          writeStore('dragPos', dragPos);
-          window.removeEventListener('mousemove', onMouseMove);
-          window.removeEventListener('mouseup', endDrag);
-          window.removeEventListener('touchmove', onTouchMove);
-          window.removeEventListener('touchend', endDrag);
-          window.removeEventListener('touchcancel', endDrag);
+          activeDragMode = null;
+          try { if (el.style) el.style.cursor = 'grab'; } catch (_) {}
+          if (moved) {
+            suppressNextSiteClickUntilMs = Date.now() + 450;
+            writeStore('dragPos', dragPos);
+          }
+          window.removeEventListener('mousemove', onMouseMove, true);
+          window.removeEventListener('mouseup', endDrag, true);
+          window.removeEventListener('touchmove', onTouchMove, true);
+          window.removeEventListener('touchend', endDrag, true);
+          window.removeEventListener('touchcancel', endDrag, true);
         };
-        window.addEventListener('mousemove', onMouseMove);
-        window.addEventListener('mouseup', endDrag);
-        window.addEventListener('touchmove', onTouchMove, { passive: false });
-        window.addEventListener('touchend', endDrag);
-        window.addEventListener('touchcancel', endDrag);
+        window.addEventListener('mousemove', onMouseMove, true);
+        window.addEventListener('mouseup', endDrag, true);
+        window.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
+        window.addEventListener('touchend', endDrag, true);
+        window.addEventListener('touchcancel', endDrag, true);
       };
 
+      el.ondragstart = (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        return false;
+      };
       el.onmousedown = (e) => {
-        if (e.target && (e.target.tagName === 'BUTTON' || e.target.tagName === 'A' || e.target.closest('button, a'))) return;
-        startDrag(e.clientX, e.clientY);
+        if (e.button !== 0 && e.button !== undefined) return;
+        if (isControlEl(e.target)) return;
+        if (e.cancelable) e.preventDefault();
+        startDrag(e.clientX, e.clientY, 'mouse');
       };
       el.ontouchstart = (e) => {
-        if (e.target && (e.target.tagName === 'BUTTON' || e.target.tagName === 'A' || e.target.closest('button, a'))) return;
+        if (isControlEl(e.target)) return;
         if (!e.touches || !e.touches[0]) return;
-        startDrag(e.touches[0].clientX, e.touches[0].clientY);
+        startDrag(e.touches[0].clientX, e.touches[0].clientY, 'touch');
       };
     }
 
@@ -4164,12 +4204,14 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           root.style.width = minimized ? '228px' : '256px';
           root.style.borderColor = '#38bdf8';
           root.innerHTML = \`
-            <div id="zad-10s-hdr" style="padding:5px 8px;background:linear-gradient(135deg,#072152 0%,#0d3a8a 100%);border-bottom:1px solid rgba(56,189,248,0.55);display:flex;justify-content:space-between;align-items:center;cursor:move;touch-action:none;gap:4px;">
-              <div style="display:flex;align-items:center;gap:5px;min-width:0;" dir="ltr">
-                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" style="font-size:8.8px;font-weight:900;color:#fbbf24;font-family:monospace;text-decoration:none;cursor:pointer;">\${BRAND_SITE} · v\${BOT_VERSION}</a>
+            <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#072152 0%,#0d3a8a 100%);border-bottom:1px solid rgba(56,189,248,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:5px;">
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;" dir="ltr">
+                <span style="color:#7dd3fc;font-size:11px;line-height:1;opacity:0.8;letter-spacing:-1px;flex-shrink:0;" title="اسحب لتحريك الروبوت">⠿</span>
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="font-size:8.8px;font-weight:900;color:#fbbf24;font-family:monospace;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;">\${BRAND_SITE}</a>
+                <span style="font-size:8.5px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;">· v\${BOT_VERSION}</span>
                 \${headerOnlineBadgeSmall}
               </div>
-              <button id="zad-10s-btn-min" style="padding:1.5px 6px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
+              <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;">\${minimized ? '+' : '−'}</button>
             </div>
             \${minimized ? \`
               <div id="zad-10s-min-body" style="padding:6px 8px;background:linear-gradient(165deg,#071e4b 0%,#0d3a8a 100%);display:flex;flex-direction:column;gap:4px;font-size:9.5px;cursor:move;touch-action:none;">
@@ -4256,12 +4298,14 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                </div>\`;
 
           root.innerHTML = \`
-            <div id="zad-10s-hdr" style="padding:5px 8px;background:linear-gradient(135deg,#092452 0%,#0f3575 100%);border-bottom:1px solid rgba(56,189,248,0.4);display:flex;justify-content:space-between;align-items:center;cursor:move;touch-action:none;gap:4px;">
-              <div style="display:flex;align-items:center;gap:5px;min-width:0;" dir="ltr">
-                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" style="font-size:9px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;text-decoration:none;cursor:pointer;">\${BRAND_SITE} · v\${BOT_VERSION}</a>
+            <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#092452 0%,#0f3575 100%);border-bottom:1px solid rgba(56,189,248,0.4);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:5px;">
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;" dir="ltr">
+                <span style="color:#7dd3fc;font-size:11px;line-height:1;opacity:0.8;letter-spacing:-1px;flex-shrink:0;" title="اسحب لتحريك الروبوت">⠿</span>
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="font-size:9px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;">\${BRAND_SITE}</a>
+                <span style="font-size:8.6px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;">· v\${BOT_VERSION}</span>
                 \${headerOnlineBadgeSmall}
               </div>
-              <button id="zad-10s-btn-min" style="padding:1.5px 6px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
+              <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;">\${minimized ? '+' : '−'}</button>
             </div>
             \${minimized ? \`
               <div id="zad-10s-min-body" style="padding:5px 8px;background:#0a2657;display:flex;flex-direction:column;gap:4px;font-size:9.5px;cursor:move;touch-action:none;">
@@ -4339,22 +4383,25 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         root.style.borderColor = 'rgba(245,158,11,0.88)';
 
         root.innerHTML = \`
-          <div id="zad-10s-hdr" style="padding:5px 7px;background:linear-gradient(135deg,#2d1202 0%,#0f172a 68%,#082f49 100%);border-bottom:1.5px solid rgba(251,191,36,0.55);display:flex;justify-content:space-between;align-items:center;cursor:move;touch-action:none;gap:4px;">
-            <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+          <div id="zad-10s-hdr" style="padding:7px 7px;background:linear-gradient(135deg,#2d1202 0%,#0f172a 68%,#082f49 100%);border-bottom:1.5px solid rgba(251,191,36,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:4px;">
+            <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
+              <span style="color:#fbbf24;font-size:11px;line-height:1;opacity:0.78;flex-shrink:0;" title="اسحب لتحريك الروبوت">⠿</span>
               <span style="width:7px;height:7px;border-radius:999px;background:\${autoArmChecked && isRunning ? '#10b981' : '#f59e0b'};box-shadow:0 0 6px \${autoArmChecked && isRunning ? '#10b981' : '#f59e0b'};flex-shrink:0;"></span>
-              <div style="min-width:0;line-height:1.15;">
+              <div style="min-width:0;line-height:1.2;">
                 <div style="font-size:11px;font-weight:900;color:#ffffff;letter-spacing:0.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:4px;">
                   <span>\${BRAND_TITLE}</span>
                   <span style="padding:0 4px;border-radius:3px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.45);color:#fbbf24;font-family:monospace;font-size:8.2px;font-weight:800;">v\${BOT_VERSION}</span>
                   \${headerOnlineBadgeSmall}
                 </div>
-                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" style="display:inline-block;font-size:8.6px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;white-space:nowrap;text-decoration:none;cursor:pointer;" dir="ltr">\${BRAND_SITE}</a>
+                <div style="display:flex;align-items:center;">
+                  <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="display:inline-block;font-size:8.6px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;white-space:nowrap;text-decoration:none;cursor:pointer;-webkit-user-drag:none;" dir="ltr">\${BRAND_SITE}</a>
+                </div>
               </div>
             </div>
-            <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
-              <button id="zad-10s-btn-tools" style="padding:2px 4px;border-radius:4px;border:1px solid \${showTools ? '#38bdf8' : '#334155'};background:\${showTools ? '#0ea5e9' : '#1e293b'};color:\${showTools ? '#020617' : '#bae6fd'};font-size:8.5px;font-weight:700;cursor:pointer;">🛠️</button>
-              <button id="zad-10s-btn-set" style="padding:2px 4px;border-radius:4px;border:1px solid \${showSettings ? '#fbbf24' : '#334155'};background:\${showSettings ? '#f59e0b' : '#1e293b'};color:\${showSettings ? '#020617' : '#fde68a'};font-size:8.5px;font-weight:700;cursor:pointer;">⚙️</button>
-              <button id="zad-10s-btn-min" style="padding:2px 5px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:8.5px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
+            <div style="display:flex;align-items:center;gap:2.5px;flex-shrink:0;">
+              <button id="zad-10s-btn-tools" style="padding:2.5px 4.5px;border-radius:4px;border:1px solid \${showTools ? '#38bdf8' : '#334155'};background:\${showTools ? '#0ea5e9' : '#1e293b'};color:\${showTools ? '#020617' : '#bae6fd'};font-size:8.5px;font-weight:700;cursor:pointer;">🛠️</button>
+              <button id="zad-10s-btn-set" style="padding:2.5px 4.5px;border-radius:4px;border:1px solid \${showSettings ? '#fbbf24' : '#334155'};background:\${showSettings ? '#f59e0b' : '#1e293b'};color:\${showSettings ? '#020617' : '#fde68a'};font-size:8.5px;font-weight:700;cursor:pointer;">⚙️</button>
+              <button id="zad-10s-btn-min" style="padding:2.5px 6px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:8.5px;font-weight:800;cursor:pointer;">\${minimized ? '+' : '−'}</button>
             </div>
           </div>
           \${minimized ? minimizedBodyHtml : \`
