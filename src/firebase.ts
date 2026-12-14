@@ -12,7 +12,22 @@ import {
   signOut,
   type User
 } from 'firebase/auth';
-import { initializeFirestore, doc, getDoc, getDocFromServer, setDoc, deleteDoc, setLogLevel } from 'firebase/firestore';
+import {
+  initializeFirestore,
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  where,
+  setLogLevel
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
   TEN_SECONDS_DEFAULT_MIN_VERSION,
@@ -684,8 +699,23 @@ export async function saveCloudPlatformVideos(
 
   const fullPath = `${SYSTEM_STATE_DOC_PATH}/${PLATFORM_VIDEOS_DOC_ID}`;
   try {
+    let existingCloud: PlatformVideosStorePayload | null = null;
+    try {
+      const snap = await getDocFromServer(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_VIDEOS_DOC_ID)).catch(() =>
+        getDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_VIDEOS_DOC_ID))
+      );
+      if (snap && snap.exists() && typeof snap.data()?.payload === 'string') {
+        existingCloud = sanitizePlatformVideosStore(JSON.parse(snap.data().payload));
+      }
+    } catch (_e) {}
+
+    const merged = existingCloud
+      ? mergePlatformVideosStores(sanitized, existingCloud)
+      : sanitized;
+    inMemoryCachedVideos = merged;
+
     const nowIso = new Date().toISOString();
-    const serialized = JSON.stringify(sanitized);
+    const serialized = JSON.stringify(merged);
     if (serialized.length > 495000) return false;
     if (serialized !== lastSyncedVideosSig) {
       await setDoc(doc(db, SYSTEM_STATE_DOC_PATH, PLATFORM_VIDEOS_DOC_ID), {
@@ -2000,4 +2030,134 @@ export async function deleteTenSecondsLicenseDocFromFirestore(rawKey: string): P
   try {
     await deleteDoc(doc(db, ROBOT_LICENSES_COLLECTION, hash));
   } catch (_e) {}
+}
+
+export const VISITOR_REGISTRATIONS_COLLECTION = 'visitor_registrations';
+
+export interface VisitorRegistrationPayload {
+  id: string;
+  requestType: 'membership_signup' | 'ten_seconds_trial';
+  name: string;
+  country: string;
+  email: string;
+  phone: string;
+  telegramUsername: string;
+  broker: string;
+  brokerAccountId: string;
+  subscriptionType: 'quotex_referral' | 'paid_plan' | 'free_trial';
+  planDuration: string;
+  paymentMethod: string;
+  status: 'PENDING' | 'SYNCED' | 'ACTIVE' | 'REJECTED';
+  createdAtIso: string;
+}
+
+export async function submitPublicVisitorRegistration(input: {
+  requestType: 'membership_signup' | 'ten_seconds_trial';
+  name: string;
+  country?: string;
+  email?: string;
+  phone?: string;
+  telegramUsername?: string;
+  broker?: string;
+  brokerAccountId?: string;
+  subscriptionType?: 'quotex_referral' | 'paid_plan' | 'free_trial';
+  planDuration?: string;
+  paymentMethod?: string;
+}): Promise<{ ok: boolean; id?: string; error?: string }> {
+  const cleanName = String(input.name || '').trim().slice(0, 120);
+  if (cleanName.length < 2) {
+    return { ok: false, error: 'يرجى إدخال الاسم الكامل' };
+  }
+  const randSuffix = Math.random().toString(36).slice(2, 8);
+  const reqId = `vreg_${Date.now()}_${randSuffix}`;
+  const fullPath = `${VISITOR_REGISTRATIONS_COLLECTION}/${reqId}`;
+
+  const docPayload = {
+    requestType: input.requestType === 'ten_seconds_trial' ? 'ten_seconds_trial' : 'membership_signup',
+    name: cleanName,
+    country: String(input.country || 'مصر 🇪🇬').trim().slice(0, 80),
+    email: String(input.email || '').trim().slice(0, 150),
+    phone: String(input.phone || '').trim().slice(0, 50),
+    telegramUsername: String(input.telegramUsername || '').trim().slice(0, 100),
+    broker: String(input.broker || 'بدون منصة محددة').trim().slice(0, 80),
+    brokerAccountId: String(input.brokerAccountId || '').trim().slice(0, 80),
+    subscriptionType:
+      input.subscriptionType === 'quotex_referral' || input.subscriptionType === 'free_trial'
+        ? input.subscriptionType
+        : 'paid_plan',
+    planDuration: String(input.planDuration || '1_month').trim().slice(0, 64),
+    paymentMethod: String(input.paymentMethod || '').trim().slice(0, 120),
+    status: 'PENDING',
+    createdAt: serverTimestamp()
+  };
+
+  try {
+    await setDoc(doc(db, VISITOR_REGISTRATIONS_COLLECTION, reqId), docPayload);
+    return { ok: true, id: reqId };
+  } catch (error: any) {
+    handleFirestoreError(error, OperationType.CREATE, fullPath);
+    return { ok: false, error: error?.message || 'تعذر حفظ الطلب في السحابة' };
+  }
+}
+
+export async function loadCloudVisitorRegistrations(
+  statusFilter: 'PENDING' | 'SYNCED' | 'ACTIVE' | 'REJECTED' = 'PENDING'
+): Promise<VisitorRegistrationPayload[]> {
+  if (!isFirebaseAdminSignedIn()) return [];
+  try {
+    const q = query(
+      collection(db, VISITOR_REGISTRATIONS_COLLECTION),
+      where('status', '==', statusFilter),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    const items: VisitorRegistrationPayload[] = [];
+    snap.forEach((docSnap) => {
+      const d: any = docSnap.data();
+      if (!d || typeof d !== 'object') return;
+      let createdAtIso = new Date().toISOString();
+      if (d.createdAt && typeof d.createdAt.toDate === 'function') {
+        createdAtIso = d.createdAt.toDate().toISOString();
+      } else if (typeof d.createdAt === 'string') {
+        createdAtIso = d.createdAt;
+      }
+      items.push({
+        id: docSnap.id,
+        requestType: d.requestType === 'ten_seconds_trial' ? 'ten_seconds_trial' : 'membership_signup',
+        name: String(d.name || ''),
+        country: String(d.country || ''),
+        email: String(d.email || ''),
+        phone: String(d.phone || ''),
+        telegramUsername: String(d.telegramUsername || ''),
+        broker: String(d.broker || ''),
+        brokerAccountId: String(d.brokerAccountId || ''),
+        subscriptionType: d.subscriptionType || 'paid_plan',
+        planDuration: String(d.planDuration || ''),
+        paymentMethod: String(d.paymentMethod || ''),
+        status: d.status || 'PENDING',
+        createdAtIso
+      });
+    });
+    return items.sort(
+      (a, b) => new Date(b.createdAtIso).getTime() - new Date(a.createdAtIso).getTime()
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, VISITOR_REGISTRATIONS_COLLECTION);
+    return [];
+  }
+}
+
+export async function markCloudVisitorRegistrationStatus(
+  requestId: string,
+  status: 'SYNCED' | 'ACTIVE' | 'REJECTED'
+): Promise<boolean> {
+  if (!isFirebaseAdminSignedIn() || !requestId) return false;
+  const fullPath = `${VISITOR_REGISTRATIONS_COLLECTION}/${requestId}`;
+  try {
+    await updateDoc(doc(db, VISITOR_REGISTRATIONS_COLLECTION, requestId), { status });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, fullPath);
+    return false;
+  }
 }

@@ -111,6 +111,82 @@
         }
       },
       "required": ["email", "role"]
+    },
+    "VisitorRegistration": {
+      "title": "VisitorRegistration",
+      "description": "Visitor membership signup or 10-second robot free trial request submitted from static or live host.",
+      "type": "object",
+      "properties": {
+        "requestType": {
+          "type": "string",
+          "enum": ["membership_signup", "ten_seconds_trial"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "telegramUsername": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "broker": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "brokerAccountId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "subscriptionType": {
+          "type": "string",
+          "enum": ["quotex_referral", "paid_plan", "free_trial"]
+        },
+        "planDuration": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "SYNCED", "ACTIVE", "REJECTED"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when visitor submitted registration"
+        }
+      },
+      "required": [
+        "requestType",
+        "name",
+        "country",
+        "email",
+        "phone",
+        "telegramUsername",
+        "broker",
+        "brokerAccountId",
+        "subscriptionType",
+        "planDuration",
+        "paymentMethod",
+        "status",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -125,6 +201,10 @@
     "/robot_licenses/{licenseHash}": {
       "schema": "RobotLicense",
       "description": "SHA-256 hashed non-PII robot license verification documents (single-doc get by 64-hex hash only; list disabled)"
+    },
+    "/visitor_registrations/{requestId}": {
+      "schema": "VisitorRegistration",
+      "description": "Public write-only visitor registration and 10-second trial intake queue; reads/updates strictly restricted to verified administrators"
     },
     "/test/{docId}": {
       "schema": "ConnectionTest",

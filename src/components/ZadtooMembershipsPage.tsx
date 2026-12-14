@@ -25,7 +25,11 @@ import {
   normalizeTelegramSupportUrl,
   sanitizeLegacyContactLinks
 } from '../types/platformConfig';
-import { loadCloudPlans, loadCloudContactLinks } from '../firebase';
+import {
+  loadCloudPlans,
+  loadCloudContactLinks,
+  submitPublicVisitorRegistration
+} from '../firebase';
 
 interface ZadtooMembershipsPageProps {
   onSelectPlan: (planId: string, planName: string, price: number) => void;
@@ -83,6 +87,7 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
+  const [lastSubmittedSummary, setLastSubmittedSummary] = useState('');
   const [copiedText, setCopiedText] = useState(false);
 
   // Sync props or fetch from API / Cloud
@@ -191,10 +196,28 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
           ? '🎁 إحالة كيوتكس مجاناً (التسجيل بالرابط + إيداع 100$ في حسابك)'
           : 'محافظ إلكترونية / إنستاباي';
 
-      const res = await fetch('/api/register-trader', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const fallbackToCloudRegistration = async () => {
+        const cloudRes = await submitPublicVisitorRegistration({
+          requestType: 'membership_signup',
+          name: cleanName,
+          country: userCountry,
+          email: cleanEmail,
+          phone: cleanPhone,
+          telegramUsername: telegramUser,
+          broker: isReferral ? 'Quotex (كوتيكس)' : 'بدون منصة محددة',
+          brokerAccountId: brokerAccId,
+          subscriptionType: isReferral ? 'quotex_referral' : 'paid_plan',
+          planDuration: selectedPlanModal.id,
+          paymentMethod: paymentLabel
+        });
+
+        if (!cloudRes.ok || !cloudRes.id) {
+          setSubmitError(cloudRes.error || 'تعذر حفظ طلب الاشتراك، يرجى المحاولة مرة أخرى أو مراسلة المشرف.');
+          return;
+        }
+
+        const localSub = {
+          id: cloudRes.id,
           name: cleanName,
           telegramUsername: telegramUser,
           country: userCountry,
@@ -204,19 +227,64 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
           brokerAccountId: brokerAccId,
           subscriptionType: isReferral ? 'quotex_referral' : 'paid_plan',
           planDuration: selectedPlanModal.id,
-          paymentMethod: paymentLabel
-        })
-      });
-      const ct = res.headers.get('content-type') || '';
-      if (!ct.includes('application/json')) {
-        setSubmitError('الخادم الخلفي (/api) غير متصل على هذا الرابط الثابت — يرجى التسجيل عبر رابط المنصة الكامل أو مراسلة المشرف.');
+          paymentMethod: paymentLabel,
+          status: 'PENDING',
+          createdAt: new Date().toISOString(),
+          messages: []
+        };
+        try {
+          localStorage.setItem('zad_vip_member_id', localSub.id);
+          localStorage.setItem('zad_local_pending_subscriber', JSON.stringify(localSub));
+        } catch (_e) {}
+
+        setLastSubmittedSummary(
+          `مرحباً، قمت بالتسجيل في (${selectedPlanModal.name}):\nالاسم: ${cleanName}\nالدولة: ${userCountry}\nالهاتف/واتساب: ${cleanPhone}\nالبريد: ${cleanEmail}${cleanExtra ? `\nمعرف التليجرام/الحساب: ${cleanExtra}` : ''}`
+        );
+        onSubscriberRegistered?.(localSub);
+        onSelectPlan(selectedPlanModal.id, selectedPlanModal.name, selectedPlanModal.price);
+        setSubmittedSuccess(true);
+        setSubscriberName('');
+        setSubscriberEmail('');
+        setSubscriberPhone('');
+        setQuotexId('');
+      };
+
+      let res: Response | null = null;
+      try {
+        res = await fetch('/api/register-trader', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            telegramUsername: telegramUser,
+            country: userCountry,
+            email: cleanEmail,
+            phone: cleanPhone,
+            broker: isReferral ? 'Quotex (كوتيكس)' : 'بدون منصة محددة',
+            brokerAccountId: brokerAccId,
+            subscriptionType: isReferral ? 'quotex_referral' : 'paid_plan',
+            planDuration: selectedPlanModal.id,
+            paymentMethod: paymentLabel
+          })
+        });
+      } catch (_netErr) {
+        res = null;
+      }
+
+      const ct = res ? (res.headers.get('content-type') || '') : '';
+      if (!res || !ct.includes('application/json') || res.status >= 500) {
+        await fallbackToCloudRegistration();
         return;
       }
-      const data = await res.json();
+
+      const data = await res.json().catch(() => null);
       if (res.ok && data?.ok && data?.subscriber) {
         try {
           localStorage.setItem('zad_vip_member_id', data.subscriber.id);
         } catch (_e) {}
+        setLastSubmittedSummary(
+          `مرحباً، قمت بالتسجيل في (${selectedPlanModal.name}):\nالاسم: ${cleanName}\nالدولة: ${userCountry}\nالهاتف/واتساب: ${cleanPhone}\nالبريد: ${cleanEmail}${cleanExtra ? `\nمعرف التليجرام/الحساب: ${cleanExtra}` : ''}`
+        );
         onSubscriberRegistered?.(data.subscriber);
         onSelectPlan(selectedPlanModal.id, selectedPlanModal.name, selectedPlanModal.price);
         setSubmittedSuccess(true);
@@ -228,7 +296,7 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
         setSubmitError(data?.error || 'تعذر حفظ التسجيل في قاعدة البيانات، حاول مرة أخرى.');
       }
     } catch (_err) {
-      setSubmitError('تعذر الاتصال بالخادم لإتمام التسجيل.');
+      setSubmitError('تعذر إتمام التسجيل، يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSubmitting(false);
     }
@@ -477,7 +545,11 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
                 </div>
 
                 <a
-                  href={activeSupportTg}
+                  href={
+                    lastSubmittedSummary
+                      ? `${activeSupportTg}${activeSupportTg.includes('?') ? '&' : '?'}text=${encodeURIComponent(lastSubmittedSummary)}`
+                      : activeSupportTg
+                  }
                   target="_blank"
                   rel="noreferrer"
                   className="w-full py-3 px-4 bg-sky-600 hover:bg-sky-500 text-white font-extrabold text-xs sm:text-sm rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-md"

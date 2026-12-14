@@ -102,7 +102,10 @@ import {
   saveSignalToFirestore,
   deleteSignalFromFirestore,
   syncRobotPublicFeedToFirestore,
-  syncAllAdminStateToFirestore
+  syncAllAdminStateToFirestore,
+  submitPublicVisitorRegistration,
+  loadCloudVisitorRegistrations,
+  markCloudVisitorRegistrationStatus
 } from './firebase';
 
 export interface SubscriberMessage {
@@ -575,6 +578,88 @@ export default function App() {
     return false;
   };
 
+  const lastVisitorRegPollAtRef = React.useRef<number>(0);
+
+  const consumePendingCloudVisitorMemberships = async (tokOverride?: string, force = false): Promise<void> => {
+    if (!canWriteFirestoreAsAdmin()) return;
+    if (!force && Date.now() - lastVisitorRegPollAtRef.current < 15_000) return;
+    lastVisitorRegPollAtRef.current = Date.now();
+    try {
+      const pendingRegs = await loadCloudVisitorRegistrations('PENDING');
+      const memberRegs = pendingRegs.filter(r => r && r.requestType === 'membership_signup');
+      if (memberRegs.length === 0) return;
+
+      const convertedSubs: VipSubscriber[] = memberRegs
+        .filter(r => !deletedSubscriberIdsRef.current.has(r.id))
+        .map(r => ({
+          id: r.id,
+          name: r.name,
+          telegramUsername: r.telegramUsername || r.name,
+          country: r.country || 'مصر 🇪🇬',
+          email: r.email || '',
+          phone: r.phone || '',
+          broker: r.broker || 'بدون منصة محددة',
+          brokerAccountId: r.brokerAccountId || '',
+          subscriptionType: r.subscriptionType === 'quotex_referral' ? 'quotex_referral' : 'paid_plan',
+          quotexDepositConfirmed: false,
+          planDuration: r.planDuration || '1_month',
+          amountPaid: 0,
+          paymentMethod: r.paymentMethod || 'تسجيل عبر الموقع',
+          status: 'PENDING',
+          activationLink: '',
+          expiryDate: '',
+          robotApiKey: '',
+          robotExpiryDate: '',
+          robotEnabled: false,
+          robotDefaultMode: 'AUTO',
+          robotTradeStake: 5,
+          robotWins: 0,
+          robotLosses: 0,
+          messages: [],
+          createdAt: r.createdAtIso || new Date().toISOString()
+        }));
+
+      if (convertedSubs.length === 0) return;
+
+      const mergedMap = new Map<string, VipSubscriber>();
+      for (const s of [...convertedSubs, ...subscribersRef.current]) {
+        if (s && s.id && !deletedSubscriberIdsRef.current.has(s.id)) {
+          mergedMap.set(s.id, s);
+        }
+      }
+      const mergedList = Array.from(mergedMap.values());
+      setSubscribers(mergedList);
+
+      const savedToCloud = await saveCloudSubscribers(mergedList).catch(() => false);
+      let syncedToServer = false;
+      const activeTok = tokOverride || adminTokenRef.current || '';
+      if (activeTok) {
+        try {
+          const syncRes = await fetch('/api/subscribers/sync-from-cloud', {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeTok}`
+            },
+            body: JSON.stringify({ subscribers: convertedSubs })
+          });
+          const ct = syncRes.headers.get('content-type') || '';
+          if (syncRes.ok && ct.includes('application/json')) {
+            const syncJson = await syncRes.json().catch(() => null);
+            syncedToServer = Boolean(syncJson?.ok);
+          }
+        } catch (_e) {}
+      }
+
+      if (savedToCloud || syncedToServer) {
+        await Promise.all(
+          convertedSubs.map(s => markCloudVisitorRegistrationStatus(s.id, 'SYNCED').catch(() => false))
+        );
+      }
+    } catch (_e) {}
+  };
+
   useEffect(() => {
     return subscribeFirebaseAdminAuth((isFbAdmin) => {
       setIsFirebaseAdmin(isFbAdmin);
@@ -671,7 +756,18 @@ export default function App() {
   // Signals & Live Global Market Radar from backend
   const [signals, setSignals] = useState<SignalItem[]>([]);
   const [liveMarket, setLiveMarket] = useState<LivePairSnapshot[]>([]);
-  const [subscribers, setSubscribers] = useState<VipSubscriber[]>([]);
+  const [subscribers, setSubscribers] = useState<VipSubscriber[]>(() => {
+    try {
+      const raw = localStorage.getItem('zad_local_pending_subscriber');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && parsed.id) {
+          return [parsed as VipSubscriber];
+        }
+      }
+    } catch (_e) {}
+    return [];
+  });
   const subscribersRef = React.useRef<VipSubscriber[]>([]);
   useEffect(() => {
     subscribersRef.current = subscribers;
@@ -1035,6 +1131,9 @@ export default function App() {
           return [...filteredCloud, ...localOnly];
         });
       }
+      if (canWriteFirestoreAsAdmin()) {
+        await consumePendingCloudVisitorMemberships(undefined, true);
+      }
     } catch (_err) {}
   };
 
@@ -1092,6 +1191,9 @@ export default function App() {
           }).catch(() => {
             hasSyncedCloudToServerRef.current = false;
           });
+        }
+        if (data.isAdmin && canWriteFirestoreAsAdmin()) {
+          consumePendingCloudVisitorMemberships(activeToken).catch(() => {});
         }
       }
       if (data.quickNotes) {
@@ -1399,30 +1501,100 @@ export default function App() {
     setIsSubmittingReg(true);
     try {
       const isQuotex = isQuotexBrokerName(regBroker);
-      const effectiveSubType = isQuotex && regSubscriptionType === 'quotex_referral' ? 'quotex_referral' : 'paid_plan';
+      const effectiveSubType: 'quotex_referral' | 'paid_plan' =
+        isQuotex && regSubscriptionType === 'quotex_referral' ? 'quotex_referral' : 'paid_plan';
       const effectivePlan = effectiveSubType === 'quotex_referral' ? 'quotex_referral_free' : regPlanDuration;
       const effectivePayment =
         effectiveSubType === 'quotex_referral'
           ? '🎁 إحالة كيوتكس مجاناً (التسجيل بالرابط + إيداع 100$ في حسابك)'
           : regPaymentMethod;
 
-      const res = await fetch('/api/register-trader', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: regName.trim(),
-          telegramUsername: regTelegram.trim(),
-          country: regCountry,
-          email: regEmail.trim(),
-          phone: regPhone.trim(),
-          broker: regBroker,
-          brokerAccountId: regBrokerAccountId.trim(),
-          subscriptionType: effectiveSubType,
-          planDuration: effectivePlan,
-          paymentMethod: effectivePayment
-        })
-      });
-      const data = await res.json();
+      const payloadBody = {
+        name: regName.trim(),
+        telegramUsername: regTelegram.trim(),
+        country: regCountry,
+        email: regEmail.trim(),
+        phone: regPhone.trim(),
+        broker: regBroker,
+        brokerAccountId: regBrokerAccountId.trim(),
+        subscriptionType: effectiveSubType,
+        planDuration: effectivePlan,
+        paymentMethod: effectivePayment
+      };
+
+      let res: Response | null = null;
+      try {
+        res = await fetch('/api/register-trader', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payloadBody)
+        });
+      } catch (_netErr) {
+        res = null;
+      }
+
+      const ct = res ? res.headers.get('content-type') || '' : '';
+      if (!res || !ct.includes('application/json') || res.status >= 500) {
+        const cloudRes = await submitPublicVisitorRegistration({
+          requestType: 'membership_signup',
+          name: payloadBody.name,
+          country: payloadBody.country,
+          email: payloadBody.email,
+          phone: payloadBody.phone,
+          telegramUsername: payloadBody.telegramUsername,
+          broker: payloadBody.broker,
+          brokerAccountId: payloadBody.brokerAccountId,
+          subscriptionType: payloadBody.subscriptionType,
+          planDuration: payloadBody.planDuration,
+          paymentMethod: payloadBody.paymentMethod
+        });
+        if (!cloudRes.ok || !cloudRes.id) {
+          setRegError(cloudRes.error || 'تعذر حفظ التسجيل في السحابة، حاول مرة أخرى.');
+          return;
+        }
+        const localSub: VipSubscriber = {
+          id: cloudRes.id,
+          name: payloadBody.name,
+          telegramUsername: payloadBody.telegramUsername,
+          country: payloadBody.country,
+          email: payloadBody.email,
+          phone: payloadBody.phone,
+          broker: payloadBody.broker,
+          brokerAccountId: payloadBody.brokerAccountId,
+          subscriptionType: payloadBody.subscriptionType,
+          quotexDepositConfirmed: false,
+          planDuration: payloadBody.planDuration,
+          amountPaid: 0,
+          paymentMethod: payloadBody.paymentMethod,
+          status: 'PENDING',
+          activationLink: '',
+          expiryDate: '',
+          robotApiKey: '',
+          robotExpiryDate: '',
+          robotEnabled: false,
+          robotDefaultMode: 'AUTO',
+          robotTradeStake: 5,
+          robotWins: 0,
+          robotLosses: 0,
+          messages: [],
+          createdAt: new Date().toISOString()
+        };
+        setSubscribers(prev => [localSub, ...prev.filter(s => s.id !== localSub.id)]);
+        try {
+          localStorage.setItem('zad_vip_member_id', localSub.id);
+          localStorage.setItem('zad_local_pending_subscriber', JSON.stringify(localSub));
+        } catch (_e) {}
+        setCurrentMemberId(localSub.id);
+        setRegSuccess(true);
+        setRegName('');
+        setRegTelegram('');
+        setRegEmail('');
+        setRegPhone('');
+        setRegBrokerAccountId('');
+        return;
+      }
+
+      const data = await res.json().catch(() => ({}));
       if (data.ok && data.subscriber) {
         setSubscribers(prev => [
           data.subscriber,

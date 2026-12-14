@@ -12,7 +12,9 @@ import {
   Video,
   AlertCircle,
   Loader2,
-  X
+  X,
+  RefreshCw,
+  ShieldCheck
 } from 'lucide-react';
 import {
   DEFAULT_VIDEO_CATEGORIES,
@@ -20,9 +22,16 @@ import {
   PlatformVideosStorePayload,
   mergePlatformVideosStores,
   parseVideoSourceUrl,
-  sanitizePlatformVideosStore
+  sanitizePlatformVideosStore,
+  seedRandomViewsCount
 } from '../types/platformVideos';
-import { loadCloudPlatformVideos, saveCloudPlatformVideos } from '../firebase';
+import {
+  isFirebaseAdminSignedIn,
+  loadCloudPlatformVideos,
+  saveCloudPlatformVideos,
+  signInAdminWithGoogle,
+  subscribeFirebaseAdminAuth
+} from '../firebase';
 
 interface ZadtooTutorialsPageProps {
   isAdmin: boolean;
@@ -83,13 +92,56 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
   const [videoDesc, setVideoDesc] = useState<string>('');
   const [isSavingVideo, setIsSavingVideo] = useState<boolean>(false);
   const [confirmDeleteVideoId, setConfirmDeleteVideoId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string; needsGoogleLink?: boolean } | null>(null);
+  const [pendingCloudSyncStore, setPendingCloudSyncStore] = useState<PlatformVideosStorePayload | null>(null);
+  const [isLinkingGoogle, setIsLinkingGoogle] = useState<boolean>(false);
+  const [isFirebaseLinked, setIsFirebaseLinked] = useState<boolean>(() => isFirebaseAdminSignedIn());
+
+  useEffect(() => {
+    return subscribeFirebaseAdminAuth((signedIn) => {
+      setIsFirebaseLinked(Boolean(signedIn));
+    });
+  }, []);
 
   const authHeaders = (includeJson = true): Record<string, string> => {
     const h: Record<string, string> = {};
     if (includeJson) h['Content-Type'] = 'application/json';
     if (adminToken) h['Authorization'] = `Bearer ${adminToken}`;
     return h;
+  };
+
+  const handleLinkGoogleAndPublish = async () => {
+    setIsLinkingGoogle(true);
+    try {
+      const authRes = await signInAdminWithGoogle();
+      if (!authRes.ok) {
+        setFeedback({
+          type: 'error',
+          message: authRes.error || 'تعذر ربط حساب Google للمشرف.',
+          needsGoogleLink: true
+        });
+        return;
+      }
+      setIsFirebaseLinked(true);
+      const targetStore = pendingCloudSyncStore || store;
+      const saved = await saveCloudPlatformVideos(targetStore);
+      if (saved) {
+        setPendingCloudSyncStore(null);
+        await fetchVideosStore();
+        setFeedback({
+          type: 'success',
+          message: 'تم ربط حساب Google ومزامنة جميع الفيديوهات مع الموقع والرابط المختصر بنجاح ✓'
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          message: 'تم الربط ولكن تعذر الحفظ في السحابة، يرجى المحاولة مرة أخرى.',
+          needsGoogleLink: true
+        });
+      }
+    } finally {
+      setIsLinkingGoogle(false);
+    }
   };
 
   const fetchVideosStore = async () => {
@@ -184,19 +236,76 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
     setIsSavingCategory(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/videos/categories', {
-        method: 'POST',
-        cache: 'no-store',
-        credentials: 'include',
-        headers: authHeaders(true),
-        body: JSON.stringify({ name: clean })
-      });
+      let res: Response | null = null;
+      try {
+        res = await fetch('/api/videos/categories', {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'include',
+          headers: authHeaders(true),
+          body: JSON.stringify({ name: clean })
+        });
+      } catch (_netErr) {
+        res = null;
+      }
+
+      const ct = res ? res.headers.get('content-type') || '' : '';
+      if (!res || !ct.includes('application/json') || res.status >= 500) {
+        const existsLocal = store.categories.some(
+          (c) => c.name.trim().toLowerCase() === clean.toLowerCase()
+        );
+        if (existsLocal) {
+          setFeedback({ type: 'error', message: 'هذا القسم موجود بالفعل' });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const maxOrder = store.categories.reduce((acc, c) => Math.max(acc, c.order || 0), 0);
+        const newCat = {
+          id: `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: clean,
+          order: maxOrder + 1,
+          createdAt: nowIso
+        };
+        const candidateStore = sanitizePlatformVideosStore({
+          ...store,
+          updatedAt: nowIso,
+          categories: [...store.categories, newCat]
+        });
+        if (!isFirebaseAdminSignedIn()) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'لإضافة القسم ونشره على هذا الرابط الثابت، يرجى ربط حساب المشرف (Google) أولاً.',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        const cloudOk = await saveCloudPlatformVideos(candidateStore);
+        if (!cloudOk) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'تعذر حفظ القسم في السحابة، تأكد من ربط حساب Google للمشرف.',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        setStore(candidateStore);
+        setPendingCloudSyncStore(null);
+        setNewCategoryName('');
+        setShowAddCategory(false);
+        setSelectedCategoryId(newCat.id);
+        setVideoCategoryId(newCat.id);
+        setFeedback({ type: 'success', message: `تمت إضافة قسم "${clean}" ومزامنته سحابياً بنجاح ✓` });
+        return;
+      }
+
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.store) {
         setFeedback({ type: 'error', message: data?.error || 'تعذر إضافة القسم' });
         return;
       }
-      const nextStore = sanitizePlatformVideosStore(data.store);
+      const nextStore = mergePlatformVideosStores(data.store, store);
       setStore(nextStore);
       setNewCategoryName('');
       setShowAddCategory(false);
@@ -204,10 +313,21 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
         setSelectedCategoryId(data.category.id);
         setVideoCategoryId(data.category.id);
       }
-      setFeedback({ type: 'success', message: `تمت إضافة قسم "${clean}" وحفظه بنجاح ✓` });
-      saveCloudPlatformVideos(nextStore).catch(() => false);
+      const clientCloudOk = await saveCloudPlatformVideos(nextStore).catch(() => false);
+      const fullyPublished = Boolean(data?.cloudSynced) || clientCloudOk;
+      if (fullyPublished) {
+        setPendingCloudSyncStore(null);
+        setFeedback({ type: 'success', message: `تمت إضافة قسم "${clean}" ونشره سحابياً بنجاح ✓` });
+      } else {
+        setPendingCloudSyncStore(nextStore);
+        setFeedback({
+          type: 'error',
+          message: `تمت إضافة قسم "${clean}" محلياً فقط، لكنه يحتاج ربط حساب Google ليظهر على الموقع والرابط المختصر.`,
+          needsGoogleLink: true
+        });
+      }
     } catch {
-      setFeedback({ type: 'error', message: 'حدث خطأ في الاتصال بالخادم أثناء إضافة القسم' });
+      setFeedback({ type: 'error', message: 'حدث خطأ أثناء إضافة القسم' });
     } finally {
       setIsSavingCategory(false);
     }
@@ -221,24 +341,85 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
     setConfirmDeleteCatId(null);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/videos/categories/${encodeURIComponent(catId)}`, {
-        method: 'DELETE',
-        cache: 'no-store',
-        credentials: 'include',
-        headers: authHeaders(false)
-      });
+      let res: Response | null = null;
+      try {
+        res = await fetch(`/api/videos/categories/${encodeURIComponent(catId)}`, {
+          method: 'DELETE',
+          cache: 'no-store',
+          credentials: 'include',
+          headers: authHeaders(false)
+        });
+      } catch (_netErr) {
+        res = null;
+      }
+
+      const ct = res ? res.headers.get('content-type') || '' : '';
+      if (!res || !ct.includes('application/json') || res.status >= 500) {
+        if (store.categories.length <= 1) {
+          setFeedback({ type: 'error', message: 'يجب الإبقاء على قسم واحد على الأقل' });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const removedVideoTombstones = store.videos
+          .filter((v) => v.categoryId === catId)
+          .map((v) => ({ id: v.id, deletedAt: nowIso }));
+        const candidateStore = sanitizePlatformVideosStore({
+          ...store,
+          updatedAt: nowIso,
+          categories: store.categories.filter((c) => c.id !== catId),
+          videos: store.videos.filter((v) => v.categoryId !== catId),
+          deletedCategoryIds: [...(store.deletedCategoryIds || []), { id: catId, deletedAt: nowIso }],
+          deletedVideoIds: [...(store.deletedVideoIds || []), ...removedVideoTombstones]
+        });
+        if (!isFirebaseAdminSignedIn()) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'لحذف القسم من الموقع والرابط المختصر، يرجى ربط حساب المشرف (Google).',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        const cloudOk = await saveCloudPlatformVideos(candidateStore);
+        if (!cloudOk) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'تعذر حفظ الحذف في السحابة، يرجى ربط حساب Google للمشرف.',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        setStore(candidateStore);
+        setPendingCloudSyncStore(null);
+        if (selectedCategoryId === catId) setSelectedCategoryId('all');
+        setFeedback({ type: 'success', message: 'تم حذف القسم من الموقع والسحابة بنجاح ✓' });
+        return;
+      }
+
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.store) {
         setFeedback({ type: 'error', message: data?.error || 'تعذر حذف القسم' });
         return;
       }
-      const nextStore = sanitizePlatformVideosStore(data.store);
+      const nextStore = mergePlatformVideosStores(data.store, store);
       setStore(nextStore);
       if (selectedCategoryId === catId) {
         setSelectedCategoryId('all');
       }
-      setFeedback({ type: 'success', message: 'تم حذف القسم بنجاح ✓' });
-      saveCloudPlatformVideos(nextStore).catch(() => false);
+      const clientCloudOk = await saveCloudPlatformVideos(nextStore).catch(() => false);
+      const fullyPublished = Boolean(data?.cloudSynced) || clientCloudOk;
+      if (fullyPublished) {
+        setPendingCloudSyncStore(null);
+        setFeedback({ type: 'success', message: 'تم حذف القسم ومزامنته بنجاح ✓' });
+      } else {
+        setPendingCloudSyncStore(nextStore);
+        setFeedback({
+          type: 'error',
+          message: 'تم حذف القسم محلياً، اضغط ربط Google لتطبيق الحذف على الرابط المختصر والموقع.',
+          needsGoogleLink: true
+        });
+      }
     } catch {
       setFeedback({ type: 'error', message: 'تعذر حذف القسم من الخادم' });
     }
@@ -259,24 +440,105 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
     setIsSavingVideo(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/videos', {
-        method: 'POST',
-        cache: 'no-store',
-        credentials: 'include',
-        headers: authHeaders(true),
-        body: JSON.stringify({
+      let res: Response | null = null;
+      try {
+        res = await fetch('/api/videos', {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'include',
+          headers: authHeaders(true),
+          body: JSON.stringify({
+            title: cleanTitle,
+            description: videoDesc.trim(),
+            categoryId: videoCategoryId,
+            url: cleanUrl
+          })
+        });
+      } catch (_netErr) {
+        res = null;
+      }
+
+      const ct = res ? res.headers.get('content-type') || '' : '';
+      if (!res || !ct.includes('application/json') || res.status >= 500) {
+        const parsed = parseVideoSourceUrl(cleanUrl);
+        if (!parsed) {
+          setFeedback({ type: 'error', message: 'الرابط غير مدعوم — يُسمح فقط بروابط YouTube أو TikTok' });
+          return;
+        }
+        if (parsed.platform === 'tiktok' && !parsed.videoId) {
+          setFeedback({
+            type: 'error',
+            message: 'يرجى لصق رابط فيديو تيك توك الكامل الذي يحتوي على /video/ ليتم تشغيله مباشرة على هذا الرابط'
+          });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const targetCatId = store.categories.some((c) => c.id === videoCategoryId)
+          ? videoCategoryId
+          : store.categories[0]?.id || 'cat_abusalim_10s';
+        const newVideo: PlatformVideoItem = {
+          id: `vid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          categoryId: targetCatId,
           title: cleanTitle,
           description: videoDesc.trim(),
-          categoryId: videoCategoryId,
-          url: cleanUrl
-        })
-      });
+          platform: parsed.platform,
+          originalUrl: parsed.normalizedUrl,
+          embedUrl: parsed.embedUrl,
+          videoId: parsed.videoId,
+          thumbnailUrl: parsed.thumbnailUrl || '',
+          viewsCount: seedRandomViewsCount(),
+          likesCount: 0,
+          sharesCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        const candidateStore = sanitizePlatformVideosStore({
+          ...store,
+          updatedAt: nowIso,
+          videos: [newVideo, ...store.videos]
+        });
+        if (!isFirebaseAdminSignedIn()) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'لنشر الفيديو على هذا الرابط الثابت وحفظه لجميع الزوار، يرجى ربط حساب Google للمشرف أولاً.',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        const cloudOk = await saveCloudPlatformVideos(candidateStore);
+        if (!cloudOk) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'تعذر حفظ الفيديو في السحابة، يرجى ربط حساب Google للمشرف.',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        setStore(candidateStore);
+        setPendingCloudSyncStore(null);
+        setVideoTitle('');
+        setVideoUrl('');
+        setVideoDesc('');
+        setShowAddVideoForm(false);
+        if (selectedCategoryId !== 'all' && selectedCategoryId !== targetCatId) {
+          setSelectedCategoryId(targetCatId);
+        }
+        setPlayingVideoIds((prev) => new Set([...prev, newVideo.id]));
+        setFeedback({
+          type: 'success',
+          message: 'تم نشر الفيديو وحفظه في السحابة لجميع الزوار والموقع المختصر بنجاح ✓'
+        });
+        return;
+      }
+
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.store) {
         setFeedback({ type: 'error', message: data?.error || 'تعذر إضافة الفيديو — تأكد من صحة الرابط' });
         return;
       }
-      const nextStore = sanitizePlatformVideosStore(data.store);
+      const nextStore = mergePlatformVideosStores(data.store, store);
       setStore(nextStore);
       setVideoTitle('');
       setVideoUrl('');
@@ -288,11 +550,22 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
       if (data.video?.id) {
         setPlayingVideoIds((prev) => new Set([...prev, data.video.id]));
       }
-      setFeedback({
-        type: 'success',
-        message: 'تم نشر الفيديو فوراً مع تفعيل المشاهدة والإعجاب والمشاركة ✓'
-      });
-      saveCloudPlatformVideos(nextStore).catch(() => false);
+      const clientCloudOk = await saveCloudPlatformVideos(nextStore).catch(() => false);
+      const fullyPublished = Boolean(data?.cloudSynced) || clientCloudOk;
+      if (fullyPublished) {
+        setPendingCloudSyncStore(null);
+        setFeedback({
+          type: 'success',
+          message: 'تم نشر الفيديو ومزامنته سحابياً على بيئة العمل والموقع المختصر بنجاح ✓'
+        });
+      } else {
+        setPendingCloudSyncStore(nextStore);
+        setFeedback({
+          type: 'error',
+          message: 'تمت إضافة الفيديو في بيئة العمل فقط — اضغط على "ربط Google للنشر على الموقع" ليظهر على الرابط المختصر والموقع المنشور.',
+          needsGoogleLink: true
+        });
+      }
     } catch {
       setFeedback({ type: 'error', message: 'تعذر الاتصال بالخادم لإضافة الفيديو' });
     } finally {
@@ -308,21 +581,72 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
     setConfirmDeleteVideoId(null);
     setFeedback(null);
     try {
-      const res = await fetch(`/api/videos/${encodeURIComponent(vidId)}`, {
-        method: 'DELETE',
-        cache: 'no-store',
-        credentials: 'include',
-        headers: authHeaders(false)
-      });
+      let res: Response | null = null;
+      try {
+        res = await fetch(`/api/videos/${encodeURIComponent(vidId)}`, {
+          method: 'DELETE',
+          cache: 'no-store',
+          credentials: 'include',
+          headers: authHeaders(false)
+        });
+      } catch (_netErr) {
+        res = null;
+      }
+
+      const ct = res ? res.headers.get('content-type') || '' : '';
+      if (!res || !ct.includes('application/json') || res.status >= 500) {
+        const nowIso = new Date().toISOString();
+        const candidateStore = sanitizePlatformVideosStore({
+          ...store,
+          updatedAt: nowIso,
+          videos: store.videos.filter((v) => v.id !== vidId),
+          deletedVideoIds: [...(store.deletedVideoIds || []), { id: vidId, deletedAt: nowIso }]
+        });
+        if (!isFirebaseAdminSignedIn()) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'لحذف الفيديو نهائياً من الموقع والرابط المختصر، يرجى ربط حساب المشرف (Google).',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        const cloudOk = await saveCloudPlatformVideos(candidateStore);
+        if (!cloudOk) {
+          setPendingCloudSyncStore(candidateStore);
+          setFeedback({
+            type: 'error',
+            message: 'تعذر حذف الفيديو من السحابة، يرجى ربط حساب Google للمشرف.',
+            needsGoogleLink: true
+          });
+          return;
+        }
+        setStore(candidateStore);
+        setPendingCloudSyncStore(null);
+        setFeedback({ type: 'success', message: 'تم حذف الفيديو نهائياً من السحابة بنجاح ✓' });
+        return;
+      }
+
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || !data?.store) {
         setFeedback({ type: 'error', message: data?.error || 'تعذر حذف الفيديو' });
         return;
       }
-      const nextStore = sanitizePlatformVideosStore(data.store);
+      const nextStore = mergePlatformVideosStores(data.store, store);
       setStore(nextStore);
-      setFeedback({ type: 'success', message: 'تم حذف الفيديو بنجاح ✓' });
-      saveCloudPlatformVideos(nextStore).catch(() => false);
+      const clientCloudOk = await saveCloudPlatformVideos(nextStore).catch(() => false);
+      const fullyPublished = Boolean(data?.cloudSynced) || clientCloudOk;
+      if (fullyPublished) {
+        setPendingCloudSyncStore(null);
+        setFeedback({ type: 'success', message: 'تم حذف الفيديو ومزامنته بنجاح ✓' });
+      } else {
+        setPendingCloudSyncStore(nextStore);
+        setFeedback({
+          type: 'error',
+          message: 'تم حذف الفيديو محلياً، اضغط ربط Google لتطبيق الحذف على الرابط المختصر والموقع.',
+          needsGoogleLink: true
+        });
+      }
     } catch {
       setFeedback({ type: 'error', message: 'حدث خطأ أثناء حذف الفيديو' });
     }
@@ -337,15 +661,17 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action })
       });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) return;
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.ok && data.video) {
+      if (data?.ok && data.video) {
         setStore((prev) => {
           const updatedStore = sanitizePlatformVideosStore({
             ...prev,
             updatedAt: data.video.updatedAt || prev.updatedAt,
             videos: prev.videos.map((v) => (v.id === vidId ? data.video : v))
           });
-          if (isAdmin) {
+          if (isAdmin && isFirebaseAdminSignedIn()) {
             saveCloudPlatformVideos(updatedStore).catch(() => false);
           }
           return updatedStore;
@@ -451,6 +777,27 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
               <button
                 type="button"
+                onClick={() => fetchVideosStore()}
+                disabled={isLoading}
+                className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                title="تحديث الفيديوهات من السحابة"
+              >
+                <RefreshCw className={`w-4 h-4 text-emerald-600 ${isLoading ? 'animate-spin' : ''}`} />
+                <span>تحديث</span>
+              </button>
+              {!isFirebaseLinked && (
+                <button
+                  type="button"
+                  onClick={handleLinkGoogleAndPublish}
+                  disabled={isLinkingGoogle}
+                  className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs sm:text-sm font-extrabold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <ShieldCheck className="w-4 h-4 text-amber-600" />
+                  <span>{isLinkingGoogle ? 'جاري الربط...' : 'ربط Google للنشر على الموقع'}</span>
+                </button>
+              )}
+              <button
+                type="button"
                 onClick={() => {
                   setShowAddCategory((v) => !v);
                   setShowAddVideoForm(false);
@@ -478,7 +825,7 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
         {/* Feedback Banner */}
         {feedback && (
           <div
-            className={`px-4 py-3 rounded-xl border text-xs sm:text-sm font-bold flex items-center justify-between gap-3 ${
+            className={`px-4 py-3 rounded-xl border text-xs sm:text-sm font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
               feedback.type === 'success'
                 ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 : 'bg-rose-50 border-rose-200 text-rose-800'
@@ -492,13 +839,26 @@ export const ZadtooTutorialsPage: React.FC<ZadtooTutorialsPageProps> = ({
               )}
               <span>{feedback.message}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setFeedback(null)}
-              className="text-slate-500 hover:text-slate-800 cursor-pointer p-1"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+              {feedback.needsGoogleLink && isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleLinkGoogleAndPublish}
+                  disabled={isLinkingGoogle}
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold cursor-pointer flex items-center gap-1.5"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>{isLinkingGoogle ? 'جاري الربط...' : 'ربط Google ونشر الآن'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setFeedback(null)}
+                className="text-slate-500 hover:text-slate-800 cursor-pointer p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         )}
 

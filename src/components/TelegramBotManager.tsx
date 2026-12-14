@@ -205,6 +205,7 @@ function mergeBotConfig(serverCfg: any): TelegramBotConfig {
   return {
     ...EMPTY_CONFIG,
     ...s,
+    adminNotificationChatId: String(s.adminNotificationChatId || '').trim(),
     egyptPayment: {
       ...EMPTY_CONFIG.egyptPayment,
       ...(s.egyptPayment || {})

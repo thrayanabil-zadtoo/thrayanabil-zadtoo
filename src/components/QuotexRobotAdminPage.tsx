@@ -1672,7 +1672,7 @@ export default function QuotexRobotAdminPage({
                 {/* Clickable pair tabs to test auto-discovery of pair switching in real time */}
                 <div className="flex flex-wrap items-center gap-1 bg-slate-950/80 p-1 rounded-xl border border-slate-800">
                   <span className="text-[10px] text-slate-400 px-1 font-bold">أزواج الشارت:</span>
-                  {['EUR/JPY', 'EUR/USD', 'GBP/USD', 'GBP/JPY', 'AUD/USD', 'USD/CAD', 'EUR/GBP', 'GOLD (XAU/USD)'].map(pair => (
+                  {['EUR/JPY', 'EUR/USD', 'GBP/USD', 'GBP/JPY', 'AUD/USD', 'USD/CAD', 'USD/CHF', 'EUR/GBP'].map(pair => (
                     <button
                       key={pair}
                       type="button"
@@ -2170,7 +2170,7 @@ export default function QuotexRobotAdminPage({
                         </div>
                       </div>
 
-                      {/* قسم تجربة واختبار أزرار المنصة في الواجهة */}
+                      {/* قسم تجربة واختبار أزرار المنصة والأزواج الستة في الواجهة */}
                       <div className="p-2 bg-[#090d16] border border-slate-800 rounded-lg space-y-1.5 text-[9.5px]">
                         <div className="flex items-center justify-between">
                           <span className="font-bold text-sky-400 flex items-center gap-1">
@@ -2180,6 +2180,32 @@ export default function QuotexRobotAdminPage({
                           <span className="text-[8.5px] font-bold text-amber-300 bg-amber-950/60 px-1 py-0.5 rounded border border-amber-800/60">
                             📌 تثبيت يدوي متاح
                           </span>
+                        </div>
+                        <div className="p-1.5 bg-slate-950/80 border border-slate-800 rounded space-y-1">
+                          <div className="flex items-center justify-between text-[8.5px] text-sky-300 font-bold">
+                            <span>📋 الأزواج الستة (قائمة الاختبار):</span>
+                            <span className="font-mono text-slate-500">6/6</span>
+                          </div>
+                          <div className="grid grid-cols-3 gap-1">
+                            {['EUR/USD', 'GBP/USD', 'EUR/JPY', 'GBP/JPY', 'AUD/USD', 'USD/CAD'].map((pair) => (
+                              <button
+                                key={`preview-test-${pair}`}
+                                type="button"
+                                onClick={() => {
+                                  setSimQuotexPair(pair);
+                                  setSimTestFeedback(`✅ تم اختبار تبديل الشارت إلى (${pair}) بنجاح!`);
+                                  setTimeout(() => setSimTestFeedback(null), 4000);
+                                }}
+                                className={`py-1 px-1 rounded text-[9px] font-mono font-extrabold border cursor-pointer transition-all ${
+                                  simQuotexPair === pair
+                                    ? 'bg-sky-500 text-slate-950 border-sky-400'
+                                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                                }`}
+                              >
+                                {pair}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                         <div className="grid grid-cols-2 gap-1">
                           <button

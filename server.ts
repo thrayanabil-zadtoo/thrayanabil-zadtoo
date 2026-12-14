@@ -376,6 +376,7 @@ const PLATFORM_FOREX_NEWS_DOC_ID = 'platform_forex_news';
 const PLATFORM_VIDEOS_DOC_ID = 'platform_videos_v1';
 const TEN_SECONDS_LICENSES_DOC_ID = 'ten_seconds_licenses_v1';
 const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
+const TELEGRAM_BOT_STATE_DOC_ID = 'telegram_bot_state';
 let firestoreWriteBackoffUntilMs = 0;
 let firestoreReadBackoffUntilMs = 0;
 let lastFirestoreQuotaWarnAtMs = 0;
@@ -3187,23 +3188,164 @@ async function syncPlatformVideosToFirestoreServer(store: PlatformVideosStorePay
   }
 }
 
+function normalizeNumericTelegramChatId(val: any): string {
+  const raw = String(val || '').trim();
+  return /^-?\d{5,20}$/.test(raw) ? raw : '';
+}
+
+function getDeterministicAdminTelegramLinkToken(): string {
+  const seed =
+    (process.env.ADMIN_TG_LINK_SECRET || '').trim() ||
+    `zad_admin_tg_link_v1_${FIREBASE_APP_CONFIG.projectId}_${FIREBASE_APP_CONFIG.databaseId}`;
+  return crypto
+    .createHmac('sha256', seed)
+    .update('zad_admin_tg_link_v1')
+    .digest('hex')
+    .slice(0, 14);
+}
+
+function matchKnownAdminChatIdFromUsers(): string {
+  const normalizedAdminHandle = extractTelegramHandle(
+    telegramBotConfigStore.adminTelegramUsername,
+    DEFAULT_TELEGRAM_SUPPORT_HANDLE
+  )
+    .replace(/^@+/, '')
+    .trim()
+    .toLowerCase();
+  if (!normalizedAdminHandle) return '';
+  const match = telegramBotUsersStore.find(
+    (u) =>
+      u?.username &&
+      String(u.username).replace(/^@+/, '').trim().toLowerCase() === normalizedAdminHandle &&
+      Boolean(normalizeNumericTelegramChatId(u.telegramChatId))
+  );
+  return match ? normalizeNumericTelegramChatId(match.telegramChatId) : '';
+}
+
+async function syncTelegramBotStateToFirestoreServer(): Promise<boolean> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return false;
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (!idToken) return false;
+
+  let existingUsers: any[] = [];
+  let existingConfig: any = {};
+  let existingTrials: any[] = [];
+  try {
+    const getResp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TELEGRAM_BOT_STATE_DOC_ID}`, {
+      headers: { Authorization: `Bearer ${idToken}` }
+    });
+    if (getResp.ok) {
+      const docJson: any = await getResp.json().catch(() => null);
+      const rawPayload = String(docJson?.fields?.payload?.stringValue || '');
+      if (rawPayload) {
+        const parsed = JSON.parse(rawPayload);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.config && typeof parsed.config === 'object') existingConfig = parsed.config;
+          if (Array.isArray(parsed.users)) existingUsers = parsed.users;
+          if (Array.isArray(parsed.tenSecondsTrialRequests)) existingTrials = parsed.tenSecondsTrialRequests;
+        }
+      }
+    }
+  } catch (_e) {}
+
+  const userMap = new Map<string, any>();
+  for (const u of [...existingUsers, ...telegramBotUsersStore]) {
+    if (!u || typeof u !== 'object' || !u.telegramChatId) continue;
+    const key = String(u.telegramChatId).trim();
+    const prev = userMap.get(key);
+    userMap.set(key, {
+      ...(prev || {}),
+      ...u,
+      username: u.username || prev?.username || '',
+      lastInteractionAt:
+        new Date(u.lastInteractionAt || 0).getTime() >= new Date(prev?.lastInteractionAt || 0).getTime()
+          ? u.lastInteractionAt
+          : prev?.lastInteractionAt
+    });
+  }
+  const mergedUsers = Array.from(userMap.values()).slice(0, 500);
+
+  const trialMap = new Map<string, TenSecondsTrialRequest>();
+  for (const r of [...existingTrials, ...tenSecondsTrialRequestsStore]) {
+    if (!r || typeof r !== 'object' || !r.id || !r.name) continue;
+    const key = String(r.id).slice(0, 64);
+    const prev = trialMap.get(key);
+    trialMap.set(key, {
+      ...(prev || {}),
+      id: key,
+      name: String(r.name || prev?.name || '').trim().slice(0, 120),
+      country: String(r.country || prev?.country || '').trim().slice(0, 80),
+      brokerType: String(r.brokerType || prev?.brokerType || '').trim().slice(0, 80),
+      telegramUsername: String(r.telegramUsername || prev?.telegramUsername || '').trim().slice(0, 80),
+      telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered),
+      telegramError:
+        prev?.telegramDelivered || r.telegramDelivered
+          ? undefined
+          : r.telegramError
+          ? String(r.telegramError).slice(0, 200)
+          : prev?.telegramError,
+      createdAt: String(r.createdAt || prev?.createdAt || new Date().toISOString()).slice(0, 64)
+    });
+  }
+  const mergedTrials = Array.from(trialMap.values())
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, 120);
+
+  const validChatId =
+    normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId) ||
+    normalizeNumericTelegramChatId(existingConfig?.adminNotificationChatId) ||
+    matchKnownAdminChatIdFromUsers();
+
+  const payloadObj = {
+    config: {
+      ...existingConfig,
+      ...telegramBotConfigStore,
+      botToken: '',
+      adminNotificationChatId: validChatId
+    },
+    users: mergedUsers,
+    tenSecondsTrialRequests: mergedTrials
+  };
+  const payloadStr = JSON.stringify(payloadObj);
+  if (payloadStr.length > 495_000) return false;
+
+  const nowIso = new Date().toISOString();
+  try {
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TELEGRAM_BOT_STATE_DOC_ID}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        fields: {
+          updatedAt: toFirestoreRestValue(nowIso),
+          payload: toFirestoreRestValue(payloadStr)
+        }
+      })
+    });
+    return resp.ok;
+  } catch (_e) {
+    return false;
+  }
+}
+
 function applyParsedState(parsed: Partial<PersistedState>) {
   if (parsed.stateUpdatedAt && parsed.stateUpdatedAt > currentStateUpdatedAt) {
     currentStateUpdatedAt = parsed.stateUpdatedAt;
   }
+  const prevValidAdminChat = normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId);
   if (parsed.telegramBotConfig) {
+    const incomingValidAdminChat = normalizeNumericTelegramChatId(parsed.telegramBotConfig.adminNotificationChatId);
     telegramBotConfigStore = {
       ...defaultTelegramBotConfig,
-      ...parsed.telegramBotConfig
+      ...parsed.telegramBotConfig,
+      adminNotificationChatId: incomingValidAdminChat || prevValidAdminChat
     };
     telegramBotConfigStore.adminTelegramUsername = extractTelegramHandle(
       telegramBotConfigStore.adminTelegramUsername,
       DEFAULT_TELEGRAM_SUPPORT_HANDLE
     );
-    const parsedAdminChat = String(telegramBotConfigStore.adminNotificationChatId || '').trim();
-    if (!/^-?\d{5,20}$/.test(parsedAdminChat)) {
-      telegramBotConfigStore.adminNotificationChatId = '';
-    }
   }
   if (parsed.pushRelayConfig && typeof parsed.pushRelayConfig === 'object') {
     pushRelayConfigStore = {
@@ -3233,11 +3375,26 @@ function applyParsedState(parsed: Partial<PersistedState>) {
     pushSubscriptionsStore = Array.from(byEndpoint.values()).slice(0, 200);
   }
   if (parsed.telegramBotUsers && Array.isArray(parsed.telegramBotUsers) && parsed.telegramBotUsers.length > 0) {
-    const existingChatIds = new Set(telegramBotUsersStore.map(u => u.telegramChatId));
+    const existingById = new Map<string, TelegramBotUser>();
+    for (const u of telegramBotUsersStore) {
+      if (u?.telegramChatId) existingById.set(String(u.telegramChatId).trim(), u);
+    }
     for (const u of parsed.telegramBotUsers) {
-      if (!existingChatIds.has(u.telegramChatId)) {
+      if (!u?.telegramChatId) continue;
+      const key = String(u.telegramChatId).trim();
+      const prev = existingById.get(key);
+      if (!prev) {
         telegramBotUsersStore.push(u);
+        existingById.set(key, u);
+      } else if (u.username && !prev.username) {
+        prev.username = u.username;
       }
+    }
+  }
+  if (!normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId)) {
+    const matchedChatId = matchKnownAdminChatIdFromUsers();
+    if (matchedChatId) {
+      telegramBotConfigStore.adminNotificationChatId = matchedChatId;
     }
   }
   if (typeof parsed.lastOnboardingBotUpdateId === 'number' && parsed.lastOnboardingBotUpdateId > lastOnboardingBotUpdateId) {
@@ -3620,6 +3777,48 @@ function mergeSignalLists(localList: SignalItem[], cloudList: SignalItem[]): Sig
     .slice(0, 80);
 }
 
+let hasPublicVideosHydrated = false;
+let lastPublicVideosHydrateAtMs = 0;
+
+async function hydratePublicVideosFromFirestoreServer(force = false): Promise<boolean> {
+  if (!FIREBASE_WEB_API_KEY || Date.now() < firestoreReadBackoffUntilMs) return false;
+  if (!force && hasPublicVideosHydrated && Date.now() - lastPublicVideosHydrateAtMs < 45_000) {
+    return true;
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const resp = await fetch(
+      `${FIRESTORE_SERVER_REST_BASE}/system_state/${PLATFORM_VIDEOS_DOC_ID}?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      { cache: 'no-store', signal: ctrl.signal }
+    );
+    clearTimeout(timer);
+    if (resp.status === 404) {
+      hasPublicVideosHydrated = true;
+      lastPublicVideosHydrateAtMs = Date.now();
+      return true;
+    }
+    if (!resp.ok) {
+      const errTxt = await resp.text().catch(() => '');
+      handleServerFirestoreReadStatus('hydratePublicVideosFromFirestoreServer', resp.status, errTxt);
+      return false;
+    }
+    const vidDoc: any = await resp.json().catch(() => null);
+    const vidPayload = String(vidDoc?.fields?.payload?.stringValue || '');
+    if (vidPayload) {
+      const parsedVid = JSON.parse(vidPayload);
+      if (parsedVid && typeof parsedVid === 'object') {
+        platformVideosStore = mergePlatformVideosStores(platformVideosStore, parsedVid);
+      }
+    }
+    hasPublicVideosHydrated = true;
+    lastPublicVideosHydrateAtMs = Date.now();
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
 async function loadStateFromCloudAndDisk(forceCloud = false) {
   // 1. Load persistent state from local disk (`autopilot-state.json`) so tokens, bank details, and members are never lost
   try {
@@ -3631,6 +3830,9 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
   } catch (e) {
     console.error('Error loading local state:', e);
   }
+
+  // 1b. Always hydrate public platform_videos_v1 even when server admin idToken is not yet populated
+  await hydratePublicVideosFromFirestoreServer(forceCloud);
 
   // 2. Reconcile with Firestore `system_state/zad_main_state_v1` (throttled to 90s when already hydrated to preserve free-tier quota)
   if ((forceCloud || !hasCloudStateHydrated || Date.now() - lastCloudStateLoadAtMs > 90_000) && Date.now() >= firestoreReadBackoffUntilMs) {
@@ -3728,6 +3930,76 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
             }
           }
         } catch (_vidErr) {}
+
+        // Also hydrate dedicated system_state/telegram_bot_state (bot users, adminNotificationChatId, trial requests)
+        try {
+          const tgResp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${TELEGRAM_BOT_STATE_DOC_ID}`, {
+            headers: { Authorization: `Bearer ${idToken}` }
+          });
+          if (tgResp.ok) {
+            const tgDoc: any = await tgResp.json().catch(() => null);
+            const tgPayload = String(tgDoc?.fields?.payload?.stringValue || '');
+            if (tgPayload) {
+              const parsedTg = JSON.parse(tgPayload);
+              if (parsedTg && typeof parsedTg === 'object') {
+                if (Array.isArray(parsedTg.users)) {
+                  const byChat = new Map<string, TelegramBotUser>();
+                  for (const u of telegramBotUsersStore) {
+                    if (u?.telegramChatId) byChat.set(String(u.telegramChatId).trim(), u);
+                  }
+                  for (const u of parsedTg.users) {
+                    if (!u || typeof u !== 'object' || !u.telegramChatId) continue;
+                    const cid = String(u.telegramChatId).trim();
+                    const prev = byChat.get(cid);
+                    if (!prev) {
+                      telegramBotUsersStore.push(u);
+                      byChat.set(cid, u);
+                    } else if (u.username && !prev.username) {
+                      prev.username = u.username;
+                    }
+                  }
+                }
+                const tgChatId = normalizeNumericTelegramChatId(parsedTg.config?.adminNotificationChatId);
+                if (tgChatId && !normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId)) {
+                  telegramBotConfigStore.adminNotificationChatId = tgChatId;
+                }
+                if (Array.isArray(parsedTg.tenSecondsTrialRequests)) {
+                  const byId = new Map<string, TenSecondsTrialRequest>();
+                  for (const r of [...tenSecondsTrialRequestsStore, ...parsedTg.tenSecondsTrialRequests]) {
+                    if (!r || typeof r !== 'object' || !r.id || !r.name) continue;
+                    const key = String(r.id).slice(0, 64);
+                    const prev = byId.get(key);
+                    byId.set(key, {
+                      id: key,
+                      name: String(r.name || prev?.name || '').trim().slice(0, 120),
+                      country: String(r.country || prev?.country || '').trim().slice(0, 80),
+                      brokerType: String(r.brokerType || prev?.brokerType || '').trim().slice(0, 80),
+                      telegramUsername: String(r.telegramUsername || prev?.telegramUsername || '').trim().slice(0, 80),
+                      telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered),
+                      telegramError:
+                        prev?.telegramDelivered || r.telegramDelivered
+                          ? undefined
+                          : r.telegramError
+                          ? String(r.telegramError).slice(0, 200)
+                          : prev?.telegramError,
+                      createdAt: String(r.createdAt || prev?.createdAt || new Date().toISOString()).slice(0, 64)
+                    });
+                  }
+                  tenSecondsTrialRequestsStore = Array.from(byId.values())
+                    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+                    .slice(0, 200);
+                }
+              }
+            }
+          }
+        } catch (_tgErr) {}
+
+        if (!normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId)) {
+          const matchedAdminId = matchKnownAdminChatIdFromUsers();
+          if (matchedAdminId) {
+            telegramBotConfigStore.adminNotificationChatId = matchedAdminId;
+          }
+        }
       }
     } catch (_e) {
       // Do not mark hasCloudStateHydrated on transient failure so next poll retries cleanly without overwriting cloud
@@ -3796,7 +4068,10 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
   if (!hasCloudStateHydrated && !force) return;
   if (Date.now() < firestoreWriteBackoffUntilMs) return;
   if (!force && Date.now() - lastCloudStateSaveAtMs < 120_000) return;
-  if (cloudStateSaveInFlight) return cloudStateSaveInFlight;
+  if (cloudStateSaveInFlight) {
+    if (!force) return cloudStateSaveInFlight;
+    await cloudStateSaveInFlight.catch(() => {});
+  }
 
   cloudStateSaveInFlight = (async () => {
     try {
@@ -3836,6 +4111,9 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
         )
         .digest('hex');
       if (contentFingerprint === lastCloudSyncedContentHash && lastCloudStateSaveAtMs > 0) {
+        if (force) {
+          await syncTelegramBotStateToFirestoreServer().catch(() => false);
+        }
         return;
       }
 
@@ -3861,6 +4139,11 @@ async function syncStateToFirestoreCloud(state: PersistedState, force = false): 
         lastCloudStateSaveAtMs = Date.now();
         lastCloudSyncedContentHash = contentFingerprint;
         syncForexNewsToFirestoreCloud(state.forexNews || forexNewsStore).catch(() => {});
+        if (force) {
+          await syncTelegramBotStateToFirestoreServer().catch(() => false);
+        } else {
+          syncTelegramBotStateToFirestoreServer().catch(() => false);
+        }
       } else {
         const errTxt = await resp.text().catch(() => '');
         handleServerFirestoreWriteStatus('syncStateToFirestoreCloud', resp.status, errTxt);
@@ -7491,7 +7774,8 @@ async function processInteractiveTelegramBotUpdate(update: any, token: string) {
     const lastName = msg.chat.last_name || '';
     const fallbackName = [firstName, lastName].filter(Boolean).join(' ') || 'عضو جديد';
 
-    const expectedAdminLinkToken = crypto
+    const expectedAdminLinkToken = getDeterministicAdminTelegramLinkToken();
+    const legacyAdminLinkToken = crypto
       .createHmac('sha256', ADMIN_SESSION_SECRET)
       .update('zad_admin_tg_link_v1')
       .digest('hex')
@@ -7501,9 +7785,13 @@ async function processInteractiveTelegramBotUpdate(update: any, token: string) {
       DEFAULT_TELEGRAM_SUPPORT_HANDLE
     ).replace(/^@+/, '').toLowerCase();
 
-    if (text && text.startsWith(`/start zadadm_${expectedAdminLinkToken}`)) {
+    if (
+      text &&
+      (text.startsWith(`/start zadadm_${expectedAdminLinkToken}`) ||
+        text.startsWith(`/start zadadm_${legacyAdminLinkToken}`))
+    ) {
       telegramBotConfigStore.adminNotificationChatId = chatId;
-      await saveState();
+      await saveState({ forceCloud: true });
       await sendTelegramInlineMessage(
         token,
         chatId,
@@ -7523,7 +7811,7 @@ async function processInteractiveTelegramBotUpdate(update: any, token: string) {
       telegramBotConfigStore.adminNotificationChatId !== chatId
     ) {
       telegramBotConfigStore.adminNotificationChatId = chatId;
-      saveState();
+      await saveState({ forceCloud: true });
       if (text.startsWith('/start')) {
         await sendTelegramInlineMessage(
           token,
@@ -12707,16 +12995,11 @@ async function startServer() {
 
   // --- 10-Second OTC Sniper Robot License Management & Remote Kill-Switch ---
   function getAdminTelegramLinkToken(): string {
-    return crypto
-      .createHmac('sha256', ADMIN_SESSION_SECRET)
-      .update('zad_admin_tg_link_v1')
-      .digest('hex')
-      .slice(0, 14);
+    return getDeterministicAdminTelegramLinkToken();
   }
 
   function getValidAdminNotificationChatId(): string {
-    const raw = String(telegramBotConfigStore.adminNotificationChatId || '').trim();
-    return /^-?\d{5,20}$/.test(raw) ? raw : '';
+    return normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId);
   }
 
   function getTenSecondsNotifyBotTokens(): string[] {
@@ -12754,15 +13037,20 @@ async function startServer() {
       (u) =>
         u.username &&
         u.username.replace(/^@+/, '').trim().toLowerCase() === cleanAdminHandle &&
-        /^-?\d{5,20}$/.test(String(u.telegramChatId || '').trim())
+        Boolean(normalizeNumericTelegramChatId(u.telegramChatId))
     );
     if (matchedKnownUser) {
-      telegramBotConfigStore.adminNotificationChatId = String(matchedKnownUser.telegramChatId).trim();
-      saveState().catch(() => {});
+      telegramBotConfigStore.adminNotificationChatId = normalizeNumericTelegramChatId(matchedKnownUser.telegramChatId);
+      await saveState({ forceCloud: true }).catch(() => false);
       return { chatId: telegramBotConfigStore.adminNotificationChatId, botToken: botTokens[0] || '' };
     }
 
     const expectedDeepLink = `/start zadadm_${getAdminTelegramLinkToken()}`;
+    const legacyDeepLink = `/start zadadm_${crypto
+      .createHmac('sha256', ADMIN_SESSION_SECRET)
+      .update('zad_admin_tg_link_v1')
+      .digest('hex')
+      .slice(0, 14)}`;
 
     // Read-only recent updates lookup across available bots (never passes offset, safe for poller)
     for (const tok of botTokens) {
@@ -12781,14 +13069,14 @@ async function startServer() {
           const msgText = String(msgObj?.text || '').trim();
           const chat = msgObj?.chat || updates[i]?.callback_query?.message?.chat || updates[i]?.callback_query?.from;
           const uname = String(chat?.username || '').trim().toLowerCase();
-          const cid = chat?.id ? String(chat.id) : '';
+          const cid = normalizeNumericTelegramChatId(chat?.id);
           if (
             cid &&
-            /^-?\d{5,20}$/.test(cid) &&
-            ((msgText && msgText.startsWith(expectedDeepLink)) || (uname && uname === cleanAdminHandle))
+            ((msgText && (msgText.startsWith(expectedDeepLink) || msgText.startsWith(legacyDeepLink))) ||
+              (uname && uname === cleanAdminHandle))
           ) {
             telegramBotConfigStore.adminNotificationChatId = cid;
-            saveState().catch(() => {});
+            await saveState({ forceCloud: true }).catch(() => false);
             return { chatId: cid, botToken: tok };
           }
         }
@@ -12834,6 +13122,28 @@ async function startServer() {
     return { ok: false, error: 'تعذر الإرسال إلى تليجرام المشرف' };
   }
 
+  async function deliverPendingTrialRequestsToAdmin(limit = 5): Promise<number> {
+    const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
+    const pending = tenSecondsTrialRequestsStore
+      .filter((r) => !r.telegramDelivered && new Date(r.createdAt || 0).getTime() >= cutoffMs)
+      .slice(0, limit);
+    let deliveredCount = 0;
+    for (const item of pending) {
+      const resSend = await deliverTrialRequestToAdminTelegram(item);
+      if (resSend.ok) {
+        item.telegramDelivered = true;
+        delete item.telegramError;
+        deliveredCount++;
+      } else if (resSend.error) {
+        item.telegramError = resSend.error;
+      }
+    }
+    if (deliveredCount > 0) {
+      await saveState({ forceCloud: true });
+    }
+    return deliveredCount;
+  }
+
   app.get('/api/ten-seconds-robot/licenses', requireAdminAuth, async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
@@ -12861,10 +13171,32 @@ async function startServer() {
     const botHandle = (telegramBotConfigStore.botUsername || '@Zadfx_bot').replace(/^@+/, '').trim() || 'Zadfx_bot';
     const adminLinkUrl = `https://t.me/${botHandle}?start=zadadm_${getAdminTelegramLinkToken()}`;
 
-    await pollOnboardingTelegramBotUpdates().catch(() => {});
+    if (req.body?.silentRestore === true) {
+      const restoreId = normalizeNumericTelegramChatId(req.body?.chatId);
+      if (!restoreId) {
+        return res.status(400).json({ ok: false, error: 'رقم Chat ID غير صالح' });
+      }
+      const prevId = getValidAdminNotificationChatId();
+      telegramBotConfigStore.adminNotificationChatId = restoreId;
+      if (prevId !== restoreId) {
+        await saveState({ forceCloud: true });
+      }
+      return res.json({
+        ok: true,
+        restored: true,
+        adminNotificationChatId: restoreId,
+        adminLinkUrl,
+        trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
+      });
+    }
 
     if (req.body?.autoDetect === true) {
-      const detected = await resolveAdminTelegramChatId(candidateTokens);
+      // Check stored / known users / unread updates BEFORE advancing poll offset
+      let detected = await resolveAdminTelegramChatId(candidateTokens);
+      if (!detected.chatId) {
+        await pollOnboardingTelegramBotUpdates().catch(() => {});
+        detected = await resolveAdminTelegramChatId(candidateTokens);
+      }
       if (!detected.chatId) {
         return res.status(404).json({
           ok: false,
@@ -12873,7 +13205,7 @@ async function startServer() {
         });
       }
       telegramBotConfigStore.adminNotificationChatId = detected.chatId;
-      await saveState();
+      await saveState({ forceCloud: true });
       const tok = detected.botToken || candidateTokens[0];
       const testSend = tok
         ? await sendTelegramInlineMessage(
@@ -12884,12 +13216,14 @@ async function startServer() {
             'HTML'
           )
         : { ok: false, description: '' };
+      await deliverPendingTrialRequestsToAdmin(5).catch(() => 0);
       return res.json({
         ok: true,
         adminNotificationChatId: detected.chatId,
         adminLinkUrl,
         testSent: Boolean(testSend?.ok),
-        testError: testSend?.ok ? '' : String(testSend?.description || '')
+        testError: testSend?.ok ? '' : String(testSend?.description || ''),
+        trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
       });
     }
 
@@ -12901,7 +13235,11 @@ async function startServer() {
     // If user typed a @username like @NBFX2021, do NOT strip letters into fake numbers!
     if (/[a-zA-Z@]/.test(rawInput)) {
       const cleanHandle = rawInput.replace(/^https?:\/\/t\.me\//i, '').replace(/^@+/, '').trim();
-      const found = cleanHandle ? await resolveAdminTelegramChatId(candidateTokens, cleanHandle) : { chatId: '', botToken: '' };
+      let found = cleanHandle ? await resolveAdminTelegramChatId(candidateTokens, cleanHandle) : { chatId: '', botToken: '' };
+      if (!found.chatId && cleanHandle) {
+        await pollOnboardingTelegramBotUpdates().catch(() => {});
+        found = await resolveAdminTelegramChatId(candidateTokens, cleanHandle);
+      }
       if (!found.chatId) {
         return res.status(400).json({
           ok: false,
@@ -12910,7 +13248,7 @@ async function startServer() {
         });
       }
       telegramBotConfigStore.adminNotificationChatId = found.chatId;
-      await saveState();
+      await saveState({ forceCloud: true });
       const tok = found.botToken || candidateTokens[0];
       const testSend = tok
         ? await sendTelegramInlineMessage(
@@ -12921,12 +13259,14 @@ async function startServer() {
             'HTML'
           )
         : { ok: false, description: '' };
+      await deliverPendingTrialRequestsToAdmin(5).catch(() => 0);
       return res.json({
         ok: true,
         adminNotificationChatId: found.chatId,
         adminLinkUrl,
         testSent: Boolean(testSend?.ok),
-        testError: testSend?.ok ? '' : String(testSend?.description || '')
+        testError: testSend?.ok ? '' : String(testSend?.description || ''),
+        trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
       });
     }
 
@@ -12965,13 +13305,15 @@ async function startServer() {
     }
 
     telegramBotConfigStore.adminNotificationChatId = numericId;
-    await saveState();
+    await saveState({ forceCloud: true });
+    await deliverPendingTrialRequestsToAdmin(5).catch(() => 0);
     res.json({
       ok: true,
       adminNotificationChatId: numericId,
       adminLinkUrl,
       testSent: true,
-      testError: ''
+      testError: '',
+      trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
     });
   });
 
@@ -13018,13 +13360,110 @@ async function startServer() {
     if (tenSecondsTrialRequestsStore.length > 200) {
       tenSecondsTrialRequestsStore = tenSecondsTrialRequestsStore.slice(0, 200);
     }
-    await saveState();
+    await saveState({ forceCloud: true });
 
     res.json({
       ok: true,
       telegramDelivered: requestItem.telegramDelivered,
       adminTelegram: extractTelegramHandle(telegramBotConfigStore.adminTelegramUsername, DEFAULT_TELEGRAM_SUPPORT_HANDLE),
       request: requestItem
+    });
+  });
+
+  app.post('/api/ten-seconds-robot/resend-trial', requireAdminAuth, async (req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const trialId = String(req.body?.id || '').trim();
+    if (!trialId) {
+      return res.status(400).json({ ok: false, error: 'معرّف الطلب غير محدد' });
+    }
+    const item = tenSecondsTrialRequestsStore.find((r) => r.id === trialId);
+    if (!item) {
+      return res.status(404).json({ ok: false, error: 'لم يتم العثور على طلب التجربة' });
+    }
+
+    const tgResult = await deliverTrialRequestToAdminTelegram(item);
+    item.telegramDelivered = Boolean(tgResult.ok);
+    if (tgResult.ok) {
+      delete item.telegramError;
+    } else if (tgResult.error) {
+      item.telegramError = tgResult.error;
+    }
+    await saveState({ forceCloud: true });
+
+    if (!tgResult.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: tgResult.error || 'تعذر الإرسال إلى تليجرام المشرف',
+        request: item,
+        trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
+      });
+    }
+
+    res.json({
+      ok: true,
+      request: item,
+      trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
+    });
+  });
+
+  app.post('/api/ten-seconds-robot/sync-cloud-trials', requireAdminAuth, async (req, res) => {
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const incoming = Array.isArray(req.body?.trials) ? req.body.trials : [];
+    const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
+    let added = 0;
+
+    for (const raw of incoming) {
+      if (!raw || typeof raw !== 'object' || !raw.id || !raw.name) continue;
+      const cleanId = String(raw.id).trim().slice(0, 64);
+      if (tenSecondsTrialRequestsStore.some((t) => t.id === cleanId)) continue;
+
+      const cleanName = String(raw.name || '').trim().slice(0, 120);
+      const cleanCountry = String(raw.country || '').trim().slice(0, 80);
+      const cleanBroker = String(raw.brokerType || raw.broker || 'غير محدد').trim().slice(0, 80);
+      const rawTg = String(raw.telegramUsername || '').trim().slice(0, 80);
+      const normalizedTg = rawTg.startsWith('@')
+        ? rawTg
+        : rawTg
+        ? `@${rawTg.replace(/^https?:\/\/t\.me\//i, '').replace(/^@+/, '')}`
+        : '';
+
+      const item: TenSecondsTrialRequest = {
+        id: cleanId,
+        name: cleanName,
+        country: cleanCountry,
+        brokerType: cleanBroker,
+        telegramUsername: normalizedTg || '@user',
+        telegramDelivered: Boolean(raw.telegramDelivered),
+        createdAt: String(raw.createdAt || new Date().toISOString()).slice(0, 64)
+      };
+
+      if (!item.telegramDelivered && new Date(item.createdAt).getTime() >= cutoffMs) {
+        const tgRes = await deliverTrialRequestToAdminTelegram(item);
+        item.telegramDelivered = Boolean(tgRes.ok);
+        if (!tgRes.ok && tgRes.error) {
+          item.telegramError = tgRes.error;
+        }
+      }
+
+      tenSecondsTrialRequestsStore.unshift(item);
+      added++;
+    }
+
+    if (added > 0) {
+      tenSecondsTrialRequestsStore = tenSecondsTrialRequestsStore
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice(0, 200);
+      await saveState({ forceCloud: true });
+    }
+
+    res.json({
+      ok: true,
+      added,
+      trialRequests: tenSecondsTrialRequestsStore.slice(0, 60)
     });
   });
 
@@ -13492,6 +13931,7 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     await loadStateFromCloudAndDisk(!isCloudStateLoaded);
+    await hydratePublicVideosFromFirestoreServer(false);
     platformVideosStore = sanitizePlatformVideosStore(platformVideosStore);
     res.json({
       ok: true,
@@ -13504,6 +13944,7 @@ async function startServer() {
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk(true);
     }
+    await hydratePublicVideosFromFirestoreServer(true);
     const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
     if (!name || name.length < 2) {
       return res.status(400).json({ ok: false, error: 'أدخل اسم القسم (حرفين على الأقل)' });
@@ -13528,8 +13969,8 @@ async function startServer() {
       categories: [...platformVideosStore.categories, category]
     });
     await saveState({ forceCloud: true });
-    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
-    res.json({ ok: true, category, store: platformVideosStore });
+    const cloudSynced = await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, category, store: platformVideosStore, cloudSynced });
   });
 
   app.delete('/api/videos/categories/:id', requireAdminAuth, async (req, res) => {
@@ -13537,6 +13978,7 @@ async function startServer() {
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk(true);
     }
+    await hydratePublicVideosFromFirestoreServer(true);
     const catId = String(req.params.id || '').trim().slice(0, 64);
     if (!catId) {
       return res.status(400).json({ ok: false, error: 'معرف القسم غير صالح' });
@@ -13570,8 +14012,8 @@ async function startServer() {
       ]
     });
     await saveState({ forceCloud: true });
-    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
-    res.json({ ok: true, store: platformVideosStore });
+    const cloudSynced = await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, store: platformVideosStore, cloudSynced });
   });
 
   app.post('/api/videos', requireAdminAuth, async (req, res) => {
@@ -13579,6 +14021,7 @@ async function startServer() {
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk(true);
     }
+    await hydratePublicVideosFromFirestoreServer(true);
     const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 400) : '';
     const categoryId = typeof req.body?.categoryId === 'string' ? req.body.categoryId.trim().slice(0, 64) : '';
@@ -13630,8 +14073,8 @@ async function startServer() {
       videos: [video, ...platformVideosStore.videos]
     });
     await saveState({ forceCloud: true });
-    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
-    res.json({ ok: true, video, store: platformVideosStore });
+    const cloudSynced = await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, video, store: platformVideosStore, cloudSynced });
   });
 
   app.delete('/api/videos/:id', requireAdminAuth, async (req, res) => {
@@ -13639,6 +14082,7 @@ async function startServer() {
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk(true);
     }
+    await hydratePublicVideosFromFirestoreServer(true);
     const vidId = String(req.params.id || '').trim().slice(0, 64);
     const exists = platformVideosStore.videos.some((v) => v.id === vidId);
     if (!exists) {
@@ -13655,14 +14099,17 @@ async function startServer() {
       ]
     });
     await saveState({ forceCloud: true });
-    await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
-    res.json({ ok: true, store: platformVideosStore });
+    const cloudSynced = await syncPlatformVideosToFirestoreServer(platformVideosStore).catch(() => false);
+    res.json({ ok: true, store: platformVideosStore, cloudSynced });
   });
 
   app.post('/api/videos/:id/interact', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
+    }
+    if (!hasPublicVideosHydrated) {
+      await hydratePublicVideosFromFirestoreServer(true);
     }
     const vidId = String(req.params.id || '').trim().slice(0, 64);
     const action = req.body?.action;
@@ -15481,9 +15928,12 @@ async function startServer() {
 
   app.post('/api/telegram-bot/config', requireAdminAuth, async (req, res) => {
     try {
+      const prevValidAdminChat = normalizeNumericTelegramChatId(telegramBotConfigStore.adminNotificationChatId);
+      const incomingValidAdminChat = normalizeNumericTelegramChatId(req.body?.adminNotificationChatId);
       telegramBotConfigStore = {
         ...telegramBotConfigStore,
-        ...req.body
+        ...req.body,
+        adminNotificationChatId: incomingValidAdminChat || prevValidAdminChat
       };
       telegramBotConfigStore.adminTelegramUsername = extractTelegramHandle(
         telegramBotConfigStore.adminTelegramUsername,
@@ -15496,7 +15946,7 @@ async function startServer() {
           DEFAULT_TELEGRAM_SUPPORT_URL
         )
       };
-      await saveState();
+      await saveState({ forceCloud: true });
       res.json({ ok: true, config: telegramBotConfigStore });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'Failed to update config' });

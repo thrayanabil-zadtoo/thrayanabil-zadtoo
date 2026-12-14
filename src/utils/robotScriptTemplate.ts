@@ -83,6 +83,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   const AUTO_SELECT_PAIR = ${autoPairDefault};
   const AUTO_SET_EXPIRY_M1 = ${autoM1Default};
   const STRATEGY_MODE = '${strategyDefault}';
+  const PERMANENT_SIX_PAIRS = ['EUR/USD', 'GBP/USD', 'EUR/JPY', 'GBP/JPY', 'AUD/USD', 'USD/CAD'];
 
   const currentHost = String(window.location.hostname || '').toLowerCase();
   const isWebPlatformHub =
@@ -201,6 +202,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   let cachedHudCallEl = null;
   let cachedHudPutEl = null;
   let cachedHudPair = '';
+  let cachedOpenPairsSet = new Set();
   let lastExpressClockSyncMs = 0;
   const executedSignals = new Set();
   const reportedOutcomes = new Set();
@@ -990,7 +992,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const ref = buyEl || sellEl;
     if (ref && ref.getBoundingClientRect) {
       const r = ref.getBoundingClientRect();
-      if (r.left > (window.innerWidth || 900) * 0.45) return r.left - 18;
+      if (r.left > (window.innerWidth || 900) * 0.45) return r.left - 4;
     }
     return (window.innerWidth || 1200) * 0.78;
   }
@@ -1044,17 +1046,30 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     return false;
   }
 
-  function clickPairOnQuotex(assetName) {
-    if (!AUTO_SELECT_PAIR || !assetName) {
-      return { found: false, alreadyActive: false, switched: false };
+  function getOpenPairsSetOnQuotex() {
+    const openSet = new Set();
+    const dealLeft = getDealPanelLeftBoundary();
+    const rawNodes = Array.from(document.querySelectorAll('div, a, button, span, [role="tab"], [role="button"]'));
+    for (const el of rawNodes) {
+      if (!el || isZadHudEl(el) || el.offsetParent === null) continue;
+      const clsStr = String(el.className || '');
+      if (/close|remove|delete/i.test(clsStr)) continue;
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!rect || rect.top < 0 || rect.top > 165 || rect.left >= dealLeft || rect.width < 24 || rect.width > 340 || rect.height < 12 || rect.height > 90) continue;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim().toUpperCase();
+      if (!txt || txt.length < 6 || txt.length > 42 || txt.includes('OTC')) continue;
+      const pairMatches = txt.match(/[A-Z]{3}\\s*\\/\\s*[A-Z]{3}/g);
+      if (pairMatches && pairMatches.length === 1) {
+        openSet.add(pairMatches[0].replace(/\\s+/g, ''));
+      }
     }
+    return openSet;
+  }
+
+  function findPairTabOnQuotex(assetName) {
+    if (!assetName) return null;
     const cleanPair = assetName.replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
     const compactPair = cleanPair.replace('/', '');
-
-    if (isPairActiveOnQuotex(cleanPair, compactPair)) {
-      return { found: true, alreadyActive: true, switched: false };
-    }
-
     const dealLeft = getDealPanelLeftBoundary();
     const pairRegex = new RegExp('(?:^|[^A-Z0-9])' + cleanPair.replace('/', '\\\\s*\\\\/\\\\s*') + '(?:[^A-Z0-9]|$)');
     const rawNodes = Array.from(document.querySelectorAll('div, a, button, span, li, p, [role="tab"], [role="button"]'));
@@ -1128,12 +1143,28 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       }
     }
 
-    if (bestTab) {
-      simulateRealClick(bestTab);
-      if (bestInner && bestInner !== bestTab) {
+    if (!bestTab) return null;
+    return { bestTab, bestInner, cleanPair, compactPair };
+  }
+
+  function clickPairOnQuotex(assetName, forceManual) {
+    if ((!AUTO_SELECT_PAIR && !forceManual) || !assetName) {
+      return { found: false, alreadyActive: false, switched: false };
+    }
+    const cleanPair = assetName.replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
+    const compactPair = cleanPair.replace('/', '');
+
+    if (isPairActiveOnQuotex(cleanPair, compactPair)) {
+      return { found: true, alreadyActive: true, switched: false };
+    }
+
+    const match = findPairTabOnQuotex(cleanPair);
+    if (match && match.bestTab) {
+      simulateRealClick(match.bestTab);
+      if (match.bestInner && match.bestInner !== match.bestTab) {
         setTimeout(() => {
           if (!isPairActiveOnQuotex(cleanPair, compactPair)) {
-            simulateRealClick(bestInner);
+            simulateRealClick(match.bestInner);
           }
         }, 90);
       }
@@ -1547,6 +1578,9 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       cachedHudCallEl = findTradeButton('CALL');
       cachedHudPutEl = findTradeButton('PUT');
       cachedHudPair = getCurrentActivePairOnQuotex();
+      if (showToolsPanel) {
+        cachedOpenPairsSet = getOpenPairsSetOnQuotex();
+      }
       cachedHudDomAtMs = Date.now();
     }
     const detectedCallEl = cachedHudCallEl;
@@ -1800,11 +1834,47 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
               <span>📊 الزوج: <b style="color:#38bdf8;font-family:monospace;">\${esc(currentQuotexPair || 'غير محدد')}</b></span>
               <button id="zad-test-pair" style="padding:2px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:#0c4a6e;color:#bae6fd;font-size:8.5px;font-weight:700;cursor:pointer;">🔄 اختبار تبديل الزوج</button>
             </div>
+            <div style="background:#090d16;border:1px solid #1e293b;border-radius:6px;padding:4px 5px;display:flex;flex-direction:column;gap:4px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:8px;color:#7dd3fc;font-weight:800;">
+                <span>📋 الأزواج الستة (قائمة الاختبار):</span>
+                <span style="color:#64748b;font-family:monospace;">\${PERMANENT_SIX_PAIRS.filter(p => cachedOpenPairsSet.has(p) || currentQuotexPair === p).length}/6 مفتوح</span>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px;">
+                \${PERMANENT_SIX_PAIRS.map(p => {
+                  const isActivePair = currentQuotexPair === p;
+                  const isOpenTab = isActivePair || cachedOpenPairsSet.has(p);
+                  return \`<button class="zad-test-pair-btn" data-pair="\${p}" title="\${isOpenTab ? 'مفتوح في المنصة — اضغط للتبديل' : 'غير مفتوح في تبويبات المنصة حالياً'}" style="padding:3px 2px;border-radius:4px;border:1px solid \${isActivePair ? '#38bdf8' : isOpenTab ? 'rgba(16,185,129,0.5)' : '#334155'};background:\${isActivePair ? '#0ea5e9' : '#1e293b'};color:\${isActivePair ? '#020617' : isOpenTab ? '#f1f5f9' : '#94a3b8'};font-family:monospace;font-size:8.2px;font-weight:800;cursor:pointer;white-space:nowrap;display:flex;align-items:center;justify-content:center;gap:2px;"><span style="color:\${isActivePair ? '#020617' : isOpenTab ? '#34d399' : '#64748b'};font-size:7px;">●</span><span>\${p}</span></button>\`;
+                }).join('')}
+              </div>
+              \${(() => {
+                const extraServerPairs = [];
+                if (isAuth && Array.isArray(feed?.allowedPairs)) {
+                  for (const sp of feed.allowedPairs) {
+                    const norm = String(sp || '').trim().toUpperCase();
+                    if (norm && !PERMANENT_SIX_PAIRS.includes(norm) && !extraServerPairs.includes(norm)) {
+                      extraServerPairs.push(norm);
+                    }
+                  }
+                }
+                if (sig && sig.asset) {
+                  const sNorm = String(sig.asset || '').trim().toUpperCase();
+                  if (sNorm && !PERMANENT_SIX_PAIRS.includes(sNorm) && !extraServerPairs.includes(sNorm)) {
+                    extraServerPairs.push(sNorm);
+                  }
+                }
+                if (extraServerPairs.length === 0) return '';
+                return \`<div style="border-top:1px dashed #1e293b;padding-top:3px;margin-top:1px;display:flex;flex-direction:column;gap:3px;"><div style="font-size:7.5px;color:#fbbf24;font-weight:700;">📡 أزواج السيرفر النشطة أيضاً:</div><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px;">\${extraServerPairs.map(p => {
+                  const isActivePair = currentQuotexPair === p;
+                  const isOpenTab = isActivePair || cachedOpenPairsSet.has(p);
+                  return \`<button class="zad-test-pair-btn" data-pair="\${p}" style="padding:2.5px 2px;border-radius:4px;border:1px solid \${isActivePair ? '#fbbf24' : isOpenTab ? 'rgba(245,158,11,0.5)' : '#334155'};background:\${isActivePair ? '#f59e0b' : '#111827'};color:\${isActivePair ? '#020617' : '#fde68a'};font-family:monospace;font-size:8px;font-weight:800;cursor:pointer;white-space:nowrap;">\${p}</button>\`;
+                }).join('')}</div></div>\`;
+              })()}
+            </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
               <button id="zad-test-call" style="padding:4px;border-radius:5px;border:1px solid #10b981;background:#022c22;color:#6ee7b7;font-weight:800;font-size:9px;cursor:pointer;">🟢 شراء (CALL)</button>
               <button id="zad-test-put" style="padding:4px;border-radius:5px;border:1px solid #ef4444;background:#450a0a;color:#fca5a5;font-weight:800;font-size:9px;cursor:pointer;">🔴 بيع (PUT)</button>
             </div>
-            \${testFeedback ? \`<div style="padding:4px;border-radius:4px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.4);color:#6ee7b7;font-size:8.5px;text-align:center;font-weight:700;">\${esc(testFeedback)}</div>\` : ''}
+            \${testFeedback ? \`<div style="padding:4px;border-radius:4px;background:\${testFeedback.includes('⚠️') ? 'rgba(245,158,11,0.14)' : 'rgba(16,185,129,0.14)'};border:1px solid \${testFeedback.includes('⚠️') ? 'rgba(245,158,11,0.45)' : 'rgba(16,185,129,0.4)'};color:\${testFeedback.includes('⚠️') ? '#fde68a' : '#6ee7b7'};font-size:8.5px;text-align:center;font-weight:700;">\${esc(testFeedback)}</div>\` : ''}
           </div>
         \` : \`
           <div style="padding:8px 10px;font-size:9.5px;color:#cbd5e1;display:flex;flex-direction:column;gap:5px;">
@@ -1824,7 +1894,10 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const bTools = root.querySelector('#zad-btn-tools');
     if (bTools) bTools.onclick = () => {
       showToolsPanel = !showToolsPanel;
-      if (showToolsPanel) showInfoPanel = false;
+      if (showToolsPanel) {
+        showInfoPanel = false;
+        cachedHudDomAtMs = 0;
+      }
       renderHud();
     };
     const bInfo = root.querySelector('#zad-btn-info');
@@ -1910,26 +1983,51 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         renderHud();
       };
     }
+    const triggerTestPairSwitch = (targetTestPair) => {
+      if (!targetTestPair) return;
+      const res = clickPairOnQuotex(targetTestPair, true);
+      if (res && res.alreadyActive) {
+        testFeedback = '✅ الزوج ' + targetTestPair + ' مفعّل بالفعل على الشارت!';
+        renderHud();
+        setTimeout(() => { testFeedback = ''; renderHud(); }, 3200);
+        return;
+      }
+      if (!res || !res.found) {
+        testFeedback = '⚠️ تبويب ' + targetTestPair + ' غير مفتوح في كيوتكس — افتحه من (+) أولاً';
+        renderHud();
+        setTimeout(() => { testFeedback = ''; renderHud(); }, 4200);
+        return;
+      }
+      testFeedback = '🔄 جاري تبديل الشارت إلى ' + targetTestPair + '...';
+      cachedHudDomAtMs = 0;
+      renderHud();
+      setTimeout(() => {
+        cachedHudDomAtMs = 0;
+        const afterP = getCurrentActivePairOnQuotex();
+        testFeedback = afterP === targetTestPair
+          ? ('✅ تم التبديل بنجاح إلى ' + afterP + '!')
+          : ('⚠️ تعذر تأكيد التبديل إلى ' + targetTestPair + ' (الحالي: ' + (afterP || 'غير محدد') + ')');
+        renderHud();
+        setTimeout(() => { testFeedback = ''; renderHud(); }, 3800);
+      }, 320);
+    };
+
     const bTestPair = detachedPanel.querySelector('#zad-test-pair');
     if (bTestPair) {
       bTestPair.onclick = () => {
         const curP = getCurrentActivePairOnQuotex();
-        const samplePairs = ['GBP/USD', 'EUR/USD', 'GBP/JPY', 'EUR/JPY', 'AUD/USD', 'USD/CAD'];
-        const targetTestPair = samplePairs.find(p => p !== curP && clickPairOnQuotex(p).found) || (curP === 'GBP/USD' ? 'EUR/USD' : 'GBP/USD');
-        if (targetTestPair) {
-          testFeedback = '🔄 جاري تبديل الشارت إلى ' + targetTestPair + '...';
-          renderHud();
-          setTimeout(() => {
-            const afterP = getCurrentActivePairOnQuotex();
-            testFeedback = afterP === targetTestPair
-              ? ('✅ تم التبديل بنجاح إلى ' + afterP + '!')
-              : ('⚠️ تعذر تأكيد التبديل إلى ' + targetTestPair + ' (الحالي: ' + (afterP || 'غير محدد') + ')');
-            renderHud();
-            setTimeout(() => { testFeedback = ''; renderHud(); }, 3800);
-          }, 350);
-        }
+        const serverExtras = (isAuth && Array.isArray(feed?.allowedPairs)) ? feed.allowedPairs : [];
+        const candidates = [...PERMANENT_SIX_PAIRS, ...serverExtras.filter(p => !PERMANENT_SIX_PAIRS.includes(p))];
+        const targetTestPair = candidates.find(p => p !== curP && Boolean(findPairTabOnQuotex(p))) || (curP === 'GBP/USD' ? 'EUR/USD' : 'GBP/USD');
+        triggerTestPairSwitch(targetTestPair);
       };
     }
+    detachedPanel.querySelectorAll('.zad-test-pair-btn').forEach(btn => {
+      btn.onclick = () => {
+        const targetTestPair = String(btn.getAttribute('data-pair') || '').trim();
+        triggerTestPairSwitch(targetTestPair);
+      };
+    });
     const bTestCall = detachedPanel.querySelector('#zad-test-call');
     if (bTestCall) {
       bTestCall.onclick = () => {

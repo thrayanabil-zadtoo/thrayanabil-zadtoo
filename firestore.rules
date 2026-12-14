@@ -96,6 +96,34 @@ service cloud.firestore {
              data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
     }
 
+    function isValidVisitorRegistration(data) {
+      return data.keys().hasAll([
+               'requestType', 'name', 'country', 'email', 'phone',
+               'telegramUsername', 'broker', 'brokerAccountId',
+               'subscriptionType', 'planDuration', 'paymentMethod',
+               'status', 'createdAt'
+             ]) &&
+             data.keys().hasOnly([
+               'requestType', 'name', 'country', 'email', 'phone',
+               'telegramUsername', 'broker', 'brokerAccountId',
+               'subscriptionType', 'planDuration', 'paymentMethod',
+               'status', 'createdAt'
+             ]) &&
+             data.requestType is string && data.requestType in ['membership_signup', 'ten_seconds_trial'] &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+             data.country is string && data.country.size() <= 80 &&
+             data.email is string && data.email.size() <= 150 &&
+             data.phone is string && data.phone.size() <= 50 &&
+             data.telegramUsername is string && data.telegramUsername.size() <= 100 &&
+             data.broker is string && data.broker.size() <= 80 &&
+             data.brokerAccountId is string && data.brokerAccountId.size() <= 80 &&
+             data.subscriptionType is string && data.subscriptionType in ['quotex_referral', 'paid_plan', 'free_trial'] &&
+             data.planDuration is string && data.planDuration.size() <= 64 &&
+             data.paymentMethod is string && data.paymentMethod.size() <= 120 &&
+             data.status is string && data.status in ['PENDING', 'SYNCED', 'ACTIVE', 'REJECTED'] &&
+             data.createdAt is timestamp;
+    }
+
     function isValidAdminDoc(data) {
       return data.keys().hasAll(['email', 'role']) &&
              data.keys().hasOnly(['email', 'role', 'createdAt']) &&
@@ -139,7 +167,7 @@ service cloud.firestore {
       allow create: if isValidId(docId) && docId == 'live' && isAdmin() && isValidRobotFeed(incoming());
       allow update: if isValidId(docId) && docId == 'live' && isAdmin() && isValidRobotFeed(incoming()) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt', 'payload', 'signal']);
-      allow delete: if isValidId(docId) && docId == 'live' && isAdmin();
+      allow delete: if isValidId(docId) && isAdmin();
     }
 
     // Hashed non-PII robot license verification (single-doc get by 64-hex SHA-256 hash only; list disabled)
@@ -150,6 +178,23 @@ service cloud.firestore {
       allow update: if isValidLicenseHash(licenseHash) && isAdmin() && isValidRobotLicense(incoming()) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['active', 'status', 'expiryDate', 'defaultMode', 'tradeStake', 'memberLabel', 'updatedAt']);
       allow delete: if isValidLicenseHash(licenseHash) && isAdmin();
+    }
+
+    // Public write-only visitor registration & 10-second trial intake queue; PII strictly restricted to verified Admin
+    match /visitor_registrations/{requestId} {
+      allow get: if isValidId(requestId) && isAdmin();
+      allow list: if isAdmin() && resource.data.status in ['PENDING', 'SYNCED', 'ACTIVE', 'REJECTED'];
+      allow create: if isValidId(requestId) &&
+                       requestId.matches('^vreg_[a-zA-Z0-9_\\-]+$') &&
+                       isValidVisitorRegistration(incoming()) &&
+                       incoming().status == 'PENDING' &&
+                       incoming().createdAt == request.time;
+      allow update: if isValidId(requestId) &&
+                       isAdmin() &&
+                       isValidVisitorRegistration(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isValidId(requestId) && isAdmin();
     }
   }
 }

@@ -23,6 +23,7 @@ import {
   extractTelegramHandle,
   normalizeTelegramSupportUrl
 } from '../types/platformConfig';
+import { submitPublicVisitorRegistration } from '../firebase';
 
 interface ZadtooTenSecondsRobotPageProps {
   telegramSupportLink?: string;
@@ -128,6 +129,7 @@ export const ZadtooTenSecondsRobotPage: React.FC<ZadtooTenSecondsRobotPageProps>
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
+  const [lastTrialSummary, setLastTrialSummary] = useState('');
 
   const currentStake = useMemo(() => {
     if (!compoundingEnabled) return baseStake;
@@ -270,22 +272,64 @@ export const ZadtooTenSecondsRobotPage: React.FC<ZadtooTenSecondsRobotPageProps>
 
     setSubmitting(true);
     try {
-      const resp = await fetch('/api/ten-seconds-robot/request-trial', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const normalizedTgHandle = cleanTg.startsWith('@')
+        ? cleanTg
+        : `@${cleanTg.replace(/^https?:\/\/t\.me\//i, '').replace(/^@+/, '')}`;
+      const summaryText =
+        `مرحباً، أطلب تجربة روبوت العشر ثواني مجاناً:\n` +
+        `الاسم: ${cleanName}\n` +
+        `الدولة: ${cleanCountry}\n` +
+        `البروكر: ${cleanBroker}\n` +
+        `التليجرام: ${normalizedTgHandle}`;
+
+      let resp: Response | null = null;
+      try {
+        resp = await fetch('/api/ten-seconds-robot/request-trial', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            country: cleanCountry,
+            brokerType: cleanBroker,
+            telegramUsername: cleanTg
+          })
+        });
+      } catch (_netErr) {
+        resp = null;
+      }
+
+      const ct = resp ? resp.headers.get('content-type') || '' : '';
+      if (!resp || !ct.includes('application/json') || resp.status >= 500) {
+        const cloudRes = await submitPublicVisitorRegistration({
+          requestType: 'ten_seconds_trial',
           name: cleanName,
           country: cleanCountry,
-          brokerType: cleanBroker,
-          telegramUsername: cleanTg
-        })
-      });
+          broker: cleanBroker,
+          telegramUsername: normalizedTgHandle,
+          subscriptionType: 'free_trial',
+          planDuration: 'ten_seconds_trial',
+          paymentMethod: 'نسخة مجانية روبوت 10 ثواني'
+        });
+
+        if (!cloudRes.ok) {
+          setFormError(cloudRes.error || 'تعذر حفظ الطلب في السحابة، يرجى المحاولة مرة أخرى أو مراسلة المشرف.');
+          return;
+        }
+
+        setLastTrialSummary(summaryText);
+        setSubmittedSuccess(true);
+        setName('');
+        setCountry('');
+        setTelegramUsername('');
+        return;
+      }
+
       const data = await resp.json().catch(() => null);
       if (!resp.ok || !data?.ok) {
         setFormError(data?.error || 'تعذر إرسال الطلب حالياً، يرجى المحاولة مرة أخرى');
-        setSubmitting(false);
         return;
       }
+      setLastTrialSummary(summaryText);
       setSubmittedSuccess(true);
       setName('');
       setCountry('');
@@ -805,7 +849,11 @@ export const ZadtooTenSecondsRobotPage: React.FC<ZadtooTenSecondsRobotPageProps>
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                     <a
-                      href={supportUrl}
+                      href={
+                        lastTrialSummary
+                          ? `${supportUrl}${supportUrl.includes('?') ? '&' : '?'}text=${encodeURIComponent(lastTrialSummary)}`
+                          : supportUrl
+                      }
                       target="_blank"
                       rel="noopener noreferrer"
                       className="px-6 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm flex items-center gap-2 transition-colors"

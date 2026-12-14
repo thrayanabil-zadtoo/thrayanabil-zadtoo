@@ -45,6 +45,8 @@ import {
   isFirebaseAdminSignedIn,
   loadCloudTenSecondsAdminConfig,
   loadCloudTenSecondsLicenses,
+  loadCloudVisitorRegistrations,
+  markCloudVisitorRegistrationStatus,
   saveCloudTenSecondsAdminConfig,
   saveCloudTenSecondsLicenses,
   subscribeFirebaseAdminAuth
@@ -344,15 +346,30 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
 
     let cloudAdminChatId = '';
     let cloudTrials: TenSecondsTrialRequest[] = [];
+    let cloudVisitorTrials: TenSecondsTrialRequest[] = [];
     if (isFirebaseAdminSignedIn()) {
       try {
-        const [licCloud, adminCfgCloud] = await Promise.all([
+        const [licCloud, adminCfgCloud, pendingRegs] = await Promise.all([
           loadCloudTenSecondsLicenses().catch(() => null),
-          loadCloudTenSecondsAdminConfig().catch(() => ({ adminNotificationChatId: '', trialRequests: [] }))
+          loadCloudTenSecondsAdminConfig().catch(() => ({ adminNotificationChatId: '', trialRequests: [] })),
+          loadCloudVisitorRegistrations('PENDING').catch(() => [])
         ]);
         cloudStore = licCloud;
         cloudAdminChatId = String(adminCfgCloud?.adminNotificationChatId || '').trim();
         cloudTrials = Array.isArray(adminCfgCloud?.trialRequests) ? adminCfgCloud.trialRequests : [];
+        cloudVisitorTrials = pendingRegs
+          .filter((r) => r && r.requestType === 'ten_seconds_trial')
+          .map((r) => ({
+            id: r.id,
+            name: r.name,
+            country: r.country || 'غير محدد',
+            brokerType: r.broker || 'غير محدد',
+            telegramUsername: r.telegramUsername.startsWith('@')
+              ? r.telegramUsername
+              : `@${r.telegramUsername}`,
+            telegramDelivered: false,
+            createdAt: r.createdAtIso
+          }));
       } catch {
         // ignore
       }
@@ -378,7 +395,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
     }
 
     const mergedTrialMap = new Map<string, TenSecondsTrialRequest>();
-    for (const r of [...cloudTrials, ...serverTrials]) {
+    for (const r of [...cloudVisitorTrials, ...cloudTrials, ...serverTrials]) {
       if (!r || typeof r !== 'object' || !r.id) continue;
       const prev = mergedTrialMap.get(r.id);
       mergedTrialMap.set(r.id, {
@@ -387,12 +404,46 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
         telegramDelivered: Boolean(prev?.telegramDelivered || r.telegramDelivered)
       });
     }
-    const mergedTrials = Array.from(mergedTrialMap.values())
+    let mergedTrials = Array.from(mergedTrialMap.values())
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .slice(0, 80);
-    setTrialRequests(mergedTrials);
 
-    if (
+    if (cloudVisitorTrials.length > 0) {
+      let syncedToExpress = false;
+      try {
+        const syncTrialRes = await fetch('/api/ten-seconds-robot/sync-cloud-trials', {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({ trials: cloudVisitorTrials })
+        });
+        const syncCt = syncTrialRes.headers.get('content-type') || '';
+        if (syncTrialRes.ok && syncCt.includes('application/json')) {
+          const syncData = await syncTrialRes.json().catch(() => null);
+          if (syncData?.ok && Array.isArray(syncData.trialRequests)) {
+            syncedToExpress = true;
+            for (const st of syncData.trialRequests) {
+              if (st && st.id) mergedTrialMap.set(st.id, st);
+            }
+            mergedTrials = Array.from(mergedTrialMap.values())
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+              .slice(0, 80);
+          }
+        }
+      } catch {}
+
+      const savedAdminCfg = await saveCloudTenSecondsAdminConfig({
+        adminNotificationChatId: effectiveChatId,
+        botUsername: serverBotUsername,
+        trialRequests: mergedTrials
+      }).catch(() => false);
+
+      if (savedAdminCfg || syncedToExpress) {
+        await Promise.all(
+          cloudVisitorTrials.map((tr) => markCloudVisitorRegistrationStatus(tr.id, 'SYNCED').catch(() => false))
+        );
+      }
+    } else if (
       isFirebaseAdminSignedIn() &&
       ((isNumericChat(serverAdminChatId) && serverAdminChatId !== cloudAdminChatId) ||
         mergedTrials.length > cloudTrials.length)
@@ -403,6 +454,8 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
         trialRequests: mergedTrials
       }).catch(() => false);
     }
+
+    setTrialRequests(mergedTrials);
 
     let chosen: TenSecondsLicenseStorePayload | null = null;
     if (serverStore && cloudStore) {
