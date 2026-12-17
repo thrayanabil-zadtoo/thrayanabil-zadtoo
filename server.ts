@@ -513,7 +513,8 @@ async function isSecondaryContainerYieldingToPrimary(): Promise<boolean> {
   if (lastPublicFeedProbeQuotaError || Date.now() < firestoreReadBackoffUntilMs) {
     return true;
   }
-  return hb.updatedAtMs > 0 && Date.now() - hb.updatedAtMs < 180_000;
+  // Match active feedHeartbeatMs (600_000 ms) + 2-minute safety buffer so secondary containers never prematurely take over
+  return hb.updatedAtMs > 0 && Date.now() - hb.updatedAtMs < 720_000;
 }
 
 interface CloudLocksPayload {
@@ -1527,11 +1528,8 @@ function syncSignalsIntoDailyStats(signalsList: SignalItem[], allowOverwriteActi
 
   for (const sig of signalsList) {
     if (!sig.createdAt || sig.status === 'PENDING') continue;
-    // Exclude live broadcast signals from general public daily stats (they belong exclusively to Admin Live Broadcast stats)
-    if (sig.isLiveBroadcast || (sig.payout && sig.payout.includes('بث حي'))) continue;
-    // CRITICAL: Official statistics are calculated on the VIP Private Channel (قناة الخاصة)
-    // Only count signals that were actually broadcast/sent to VIP (have a valid VIP message ID)
-    if (!sig.vipTelegramMessageId) continue;
+    // Include all official signals actually delivered to either Public/Free (morning) or Private VIP (evening) Telegram channel
+    if (!sig.vipTelegramMessageId && !sig.telegramMessageId) continue;
 
     const sigDate = new Date(sig.createdAt);
     // Include all completed signals issued on that date in statistics
@@ -3851,7 +3849,10 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
     if (fs.existsSync(STATE_FILE)) {
       const raw = fs.readFileSync(STATE_FILE, 'utf-8');
       const diskState = JSON.parse(raw) as Partial<PersistedState>;
-      applyParsedState(diskState);
+      const diskUpdatedAt = typeof diskState.stateUpdatedAt === 'string' ? diskState.stateUpdatedAt : '';
+      if (!currentStateUpdatedAt || (diskUpdatedAt && diskUpdatedAt > currentStateUpdatedAt)) {
+        applyParsedState(diskState);
+      }
     }
   } catch (e) {
     console.error('Error loading local state:', e);
@@ -4381,6 +4382,10 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
       }
     }
 
+    const activePairsList = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
+      ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'))
+      : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+
     const payloadObj = {
       updatedAt,
       publishedAtEpochMs: Date.now(),
@@ -4394,6 +4399,7 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
       warmupMinutesRemaining: warmup.minutesRemaining,
       warmupReason: warmup.reason || '',
       tradingHoursMessage,
+      allowedPairs: activePairsList,
       dailyNoticeLocks: mergedDailyNotices,
       activeSignal: sanitizedSignal
     };
@@ -4431,9 +4437,17 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
 
 loadStateFromCloudAndDisk(true).then(async () => {
   await cleanupAndAutoUpdateForexNews({ forceRemote: true }).catch(() => {});
-  await saveState({ forceCloud: hasCloudStateHydrated, skipCloud: !hasCloudStateHydrated });
+  if (enforceDailySignalReset()) {
+    await saveState({ forceCloud: hasCloudStateHydrated, skipCloud: !hasCloudStateHydrated });
+  } else {
+    await saveState({ forceCloud: false, skipCloud: !hasCloudStateHydrated });
+  }
   syncForexNewsToFirestoreCloud(forexNewsStore, true).catch(() => {});
   publishRobotLiveFeedDoc().catch(() => {});
+  if (isGlobalForexMarketOpen() && !(await isSecondaryContainerYieldingToPrimary())) {
+    checkAndSendMorningOpeningGreeting().catch(() => {});
+    checkLiveBroadcastEveningSession().catch(() => {});
+  }
 });
 
 /**
@@ -5504,6 +5518,14 @@ export function evaluateFourIndicatorConfluence(
         bonuses
       };
     }
+    // Exhaustion spike guard for MPB breakouts: oversized candles (> 1.2 * ATR) frequently mean-revert on the next M1 bar
+    if (hasMpbInDir && atr > 0 && lastBody > atr * 1.2) {
+      return {
+        ok: false,
+        blockReason: `حماية استنزاف الزخم: شمعة الاختراق ضخمة جداً (${(lastBody / atr).toFixed(2)}x ATR) — تجنب ملاحقة الذروة`,
+        bonuses
+      };
+    }
     if (dir === 'CALL' && lastCandle.close <= lastCandle.open) {
       return {
         ok: false,
@@ -5674,7 +5696,10 @@ export function evaluateFourIndicatorConfluence(
       }
     }
 
-    // Guard 3: Bollinger Bands Overextension (< 0.93 CALL / > 0.07 PUT) + Counter-Wick Rejection Guard (< 43%)
+    // Guard 3: Bollinger Bands Overextension + Counter-Wick Rejection Guard (< 43%)
+    // Genuine MPB breakouts naturally reach the outer band (~0.95-1.05); RSI(14) + body<=1.2*ATR prevent chasing exhaustion
+    const maxBbCall = hasMpbInDir ? 1.05 : 0.93;
+    const minBbPut = hasMpbInDir ? -0.05 : 0.07;
     if (dir === 'CALL') {
       if (upperWickRatio >= 0.43) {
         return {
@@ -5683,7 +5708,7 @@ export function evaluateFourIndicatorConfluence(
           bonuses
         };
       }
-      if (!bbData.insufficientData && bbData.percentB >= 0.93) {
+      if (!bbData.insufficientData && bbData.percentB >= maxBbCall) {
         return {
           ok: false,
           blockReason: `تشبع سعري عند البولنجر العلوي (${Math.round(bbData.percentB * 100)}%B) — احتمال ارتداد`,
@@ -5698,7 +5723,7 @@ export function evaluateFourIndicatorConfluence(
           bonuses
         };
       }
-      if (!bbData.insufficientData && bbData.percentB <= 0.07) {
+      if (!bbData.insufficientData && bbData.percentB <= minBbPut) {
         return {
           ok: false,
           blockReason: `تشبع سعري عند البولنجر السفلي (${Math.round(bbData.percentB * 100)}%B) — احتمال ارتداد`,
@@ -6026,7 +6051,7 @@ async function scanRealGlobalForexMarket(
     try {
       const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?interval=1m&range=1d`;
       const yahooCtrl = new AbortController();
-      const yahooTimeout = setTimeout(() => yahooCtrl.abort(), 2400);
+      const yahooTimeout = setTimeout(() => yahooCtrl.abort(), 2800);
       const res = await fetch(url, {
         signal: yahooCtrl.signal,
         headers: {
@@ -8418,7 +8443,7 @@ async function evaluateCompletedM1Candle(
   const cleanAsset = asset.replace('/', '').toUpperCase();
   const yahooSymbol = `${cleanAsset}=X`;
 
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     try {
       const res = await fetch(
         `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?interval=1m&range=1d`,
@@ -8433,6 +8458,8 @@ async function evaluateCompletedM1Candle(
       const timestamps: number[] = result?.timestamp || [];
       const quote = result?.indicators?.quote?.[0] || {};
       const opens: (number | null)[] = quote.open || [];
+      const highs: (number | null)[] = quote.high || [];
+      const lows: (number | null)[] = quote.low || [];
       const closes: (number | null)[] = quote.close || [];
 
       let matchedIndex = -1;
@@ -8460,16 +8487,27 @@ async function evaluateCompletedM1Candle(
       }
 
       if (matchedIndex !== -1) {
+        const matchedTs = timestamps[matchedIndex];
         const cOpen = opens[matchedIndex] as number;
+        const cHigh = typeof highs[matchedIndex] === 'number' ? (highs[matchedIndex] as number) : Math.max(cOpen, closes[matchedIndex] as number);
+        const cLow = typeof lows[matchedIndex] === 'number' ? (lows[matchedIndex] as number) : Math.min(cOpen, closes[matchedIndex] as number);
         const cClose = closes[matchedIndex] as number;
+        const isStillFormingTickBar =
+          matchedIndex === timestamps.length - 1 &&
+          (matchedTs % 60 !== 0 || (cOpen === cClose && cHigh === cLow));
+
+        // On early attempts, wait for Yahoo to finalize the :00 M1 candle instead of grading a flat forming tick bar (e.g. :54)
+        if (isStillFormingTickBar && attempt <= 3) {
+          await new Promise(r => setTimeout(r, 4000));
+          continue;
+        }
 
         // In 1-Minute Binary Options (Quotex / PocketOption):
         // The strike price is the candle's OPEN at :00 seconds.
-        // If candle closes in the trade's direction, the trade is a pure WIN!
         const diff = cClose - cOpen;
 
         if (Math.abs(diff) < 0.000001) {
-          // Flat Yahoo bar (O == C): compare against previous bar's close (exact :00 open) or entryPriceNumeric
+          // Flat bar (O == C): compare against previous bar's close (exact :00 open) or entryPriceNumeric
           const prevClose = matchedIndex > 0 ? closes[matchedIndex - 1] : null;
           const refOpen =
             typeof prevClose === 'number' && !isNaN(prevClose) && prevClose > 0
@@ -8489,7 +8527,6 @@ async function evaluateCompletedM1Candle(
         if (direction === 'CALL') {
           return diff > 0 ? 'WIN' : 'LOSS';
         } else {
-          // PUT wins when candle closes below open (Red candle)
           return diff < 0 ? 'WIN' : 'LOSS';
         }
       }
@@ -8497,7 +8534,7 @@ async function evaluateCompletedM1Candle(
       // Retry
     }
 
-    if (attempt < 4) {
+    if (attempt < 5) {
       await new Promise(r => setTimeout(r, 4000));
     }
   }
@@ -8508,14 +8545,11 @@ async function evaluateCompletedM1Candle(
   );
   if (snap && typeof entryPriceNumeric === 'number' && entryPriceNumeric > 0) {
     const liveDiff = snap.price - entryPriceNumeric;
-    if (direction === 'CALL') {
-      return liveDiff >= 0 ? 'WIN' : 'LOSS';
-    } else {
-      return liveDiff <= 0 ? 'WIN' : 'LOSS';
-    }
+    if (Math.abs(liveDiff) < 0.000001) return 'DRAW';
+    return direction === 'CALL' ? (liveDiff > 0 ? 'WIN' : 'LOSS') : (liveDiff < 0 ? 'WIN' : 'LOSS');
   }
 
-  return 'WIN';
+  return 'DRAW';
 }
 
 /**
@@ -9207,7 +9241,16 @@ async function dispatchVipMomentumPauseSignal(
       if (vipTelegramMessageId) storedSig.vipTelegramMessageId = vipTelegramMessageId;
       if (freeTelegramMessageId) storedSig.telegramMessageId = freeTelegramMessageId;
     }
-    await saveState();
+    autoPilot.lastRunAt = new Date().toISOString();
+    autoPilot.nextRunAt = new Date((targetEntryTimestamp + 180) * 1000).toISOString();
+    autoPilot.totalAutoSent = signalsStore.filter(s => s.autoSent && (s.telegramMessageId || s.vipTelegramMessageId)).length;
+    if (telegramError) {
+      autoPilot.lastError = `Telegram dispatch error: ${telegramError}`;
+      console.warn('[VIP MPB Engine ⚠️] Telegram send error:', telegramError);
+    } else {
+      autoPilot.lastError = null;
+    }
+    await saveState({ forceCloud: true });
   });
 
   // Evaluate trade outcome after candle finishes (68 seconds)
@@ -9375,27 +9418,33 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     const now = new Date();
     const sec = now.getSeconds();
 
-    // Pre-warm Yahoo HTTP connections and track intrabar High/Low at :15-:18 and :40-:43
-    if ((sec >= 15 && sec <= 18) || (sec >= 40 && sec <= 43)) {
-      if (Date.now() - lastPreWarmScanAtMs > 16_000) {
+    // Pre-warm Yahoo HTTP connections and sample live intrabar High/Low at :12, :25, :37, :45
+    // so the wick-rejection guard accurately tracks rejection wicks on flat forming tick bars.
+    if ((sec >= 12 && sec <= 14) || (sec >= 25 && sec <= 27) || (sec >= 37 && sec <= 39) || (sec >= 45 && sec <= 46)) {
+      if (Date.now() - lastPreWarmScanAtMs > 7_000) {
         lastPreWarmScanAtMs = Date.now();
         if (!isCloudStateLoaded) {
           await loadStateFromCloudAndDisk();
         }
         await scanRealGlobalForexMarket(false);
+        autoPilot.lastRunAt = new Date().toISOString();
       }
       return;
     }
 
-    // Synchronized Pre-Open Window (:45 to :55 seconds):
-    // Waits until 45-55s of M1 candle formation while giving 5-15s head start before :00.00!
-    if (sec < 45 || sec > 55) return;
+    // Synchronized Pre-Open Window (:48 to :55 seconds):
+    // Waits until 80-92% of the M1 candle has formed while still giving 5-12s head start before :00.00!
+    if (sec < 48 || sec > 55) return;
+
+    // Pace Yahoo scan bursts inside :48..:55 to ~2.2s intervals (e.g. :48, :51, :54) to prevent rate limiting
+    if (Date.now() - lastPreWarmScanAtMs < 2_200) return;
+    lastPreWarmScanAtMs = Date.now();
 
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
     const secAfterLoad = new Date().getSeconds();
-    if (secAfterLoad < 45 || secAfterLoad > 55) return;
+    if (secAfterLoad < 48 || secAfterLoad > 55) return;
 
     // Prevent duplicate firing in the exact same minute
     const currentMinuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}:${now.getUTCMinutes()}`;
@@ -9655,21 +9704,58 @@ async function readTelegramDailyNoticeMap(): Promise<Record<string, string>> {
   return localMap;
 }
 
-async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean> {
+type DailyNoticeClaimResult = 'CLAIMED' | 'ALREADY_CLAIMED' | 'UNAVAILABLE';
+
+/**
+ * Authoritatively checks whether a daily notice lock exists across disk, Firestore, and public feed.
+ * Only returns 'ABSENT' when the Firestore lock document was actually read with a valid admin token
+ * so transient outages/quota errors can never cause a stale flag to be cleared falsely.
+ */
+async function checkAuthoritativeDailyNoticeLock(noticeKey: string): Promise<'EXISTS' | 'ABSENT' | 'UNKNOWN'> {
+  const localLocks = readLocalLocksStore();
+  if (localLocks.dailyNotices[noticeKey]) {
+    return 'EXISTS';
+  }
+  const hb = await readPublicRobotFeedHeartbeat(false);
+  if (hb.dailyNoticeLocks && hb.dailyNoticeLocks[noticeKey]) {
+    localLocks.dailyNotices[noticeKey] = hb.dailyNoticeLocks[noticeKey];
+    writeLocalLocksStore(localLocks);
+    return 'EXISTS';
+  }
+  if (Date.now() < firestoreReadBackoffUntilMs) {
+    return 'UNKNOWN';
+  }
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (!idToken) {
+    return 'UNKNOWN';
+  }
+  const cloudDoc = await readCloudLocksDoc(idToken);
+  if (!cloudDoc) {
+    return 'UNKNOWN';
+  }
+  if (cloudDoc.data.dailyNotices[noticeKey]) {
+    localLocks.dailyNotices[noticeKey] = cloudDoc.data.dailyNotices[noticeKey];
+    writeLocalLocksStore(localLocks);
+    return 'EXISTS';
+  }
+  return 'ABSENT';
+}
+
+async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<DailyNoticeClaimResult> {
   const locks = readLocalLocksStore();
   if (locks.dailyNotices[noticeKey]) {
-    return false;
+    return 'ALREADY_CLAIMED';
   }
 
   // Secondary unauthenticated containers yield if a live primary server exists or already sent this notice
   if (await isSecondaryContainerYieldingToPrimary()) {
-    return false;
+    return 'UNAVAILABLE';
   }
   const hb = await readPublicRobotFeedHeartbeat(false);
   if (hb.dailyNoticeLocks && hb.dailyNoticeLocks[noticeKey]) {
     locks.dailyNotices[noticeKey] = hb.dailyNoticeLocks[noticeKey];
     writeLocalLocksStore(locks);
-    return false;
+    return 'ALREADY_CLAIMED';
   }
 
   const nowIso = new Date().toISOString();
@@ -9683,33 +9769,35 @@ async function claimTelegramDailyNoticeLock(noticeKey: string): Promise<boolean>
     const cloudDoc = await readCloudLocksDoc(idToken);
     if (!cloudDoc) {
       // Cloud lock document could not be verified (e.g. 429 quota or transient outage):
-      // NEVER allow a stale/idle container to assume lock ownership and send duplicate reports!
+      // Do NOT allow an idle container to assume lock ownership, and do NOT mark ALREADY_CLAIMED!
       if (!isActivePrimaryThisSession) {
-        return false;
+        return 'UNAVAILABLE';
       }
     } else {
       if (cloudDoc.data.dailyNotices[noticeKey]) {
         locks.dailyNotices[noticeKey] = cloudDoc.data.dailyNotices[noticeKey];
         writeLocalLocksStore(locks);
-        return false;
+        return 'ALREADY_CLAIMED';
       }
       cloudDoc.data.dailyNotices[noticeKey] = `${nowIso}|${SERVER_INSTANCE_ID}`;
       const casRes = await writeCloudLocksDocCas(idToken, cloudDoc.exists, cloudDoc.updateTime, cloudDoc.data);
       if (casRes === 'CONFLICT') {
-        return false;
+        // Another write touched telegram_daily_locks_v1 (could be a signal lock or another container claiming this key);
+        // return UNAVAILABLE so caller retries on the next tick instead of poisoning SentDate.
+        return 'UNAVAILABLE';
       }
       if (casRes === 'ERROR' && !isActivePrimaryThisSession) {
-        return false;
+        return 'UNAVAILABLE';
       }
     }
   } else if (!isActivePrimaryThisSession) {
-    return false;
+    return 'UNAVAILABLE';
   }
 
   locks.dailyNotices[noticeKey] = `${nowIso}|${SERVER_INSTANCE_ID}`;
   writeLocalLocksStore(locks);
   publishRobotLiveFeedDoc().catch(() => {});
-  return true;
+  return 'CLAIMED';
 }
 
 async function releaseTelegramDailyNoticeLock(noticeKey: string): Promise<void> {
@@ -9818,26 +9906,18 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
       }
     }
 
-    if (!(await claimTelegramDailyNoticeLock(eveningLockKey))) {
+    const eveningClaim = await claimTelegramDailyNoticeLock(eveningLockKey);
+    if (eveningClaim === 'ALREADY_CLAIMED') {
       liveBroadcastSession.closingReportSentDate = todayEgypt;
       autoPilot.vipClosingReportSentDate = todayEgypt;
       return;
     }
+    if (eveningClaim !== 'CLAIMED') {
+      return;
+    }
 
-    // Persist sent flags and authoritative session totals before async Telegram call so concurrent disk reloads cannot wipe them
-    const prevClosingDate = liveBroadcastSession.closingReportSentDate;
-    const prevVipClosingDate = autoPilot.vipClosingReportSentDate;
-    const prevStatus = liveBroadcastSession.status;
     const totalDecisive = wins + losses;
     const winRate = totalDecisive > 0 ? Math.round((wins / totalDecisive) * 100) : (liveBroadcastSession.winRate || 0);
-    liveBroadcastSession.wins = wins;
-    liveBroadcastSession.losses = losses;
-    liveBroadcastSession.totalTrades = wins + losses + draws;
-    liveBroadcastSession.winRate = winRate;
-    liveBroadcastSession.closingReportSentDate = todayEgypt;
-    autoPilot.vipClosingReportSentDate = todayEgypt;
-    liveBroadcastSession.status = isTargetReachedReason ? 'STOPPED_TARGET_REACHED' : 'STOPPED_SESSION_COMPLETED';
-    await saveState({ forceCloud: true });
 
     const vipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
     const vipChat = (autoPilot.vipChatId || DEFAULT_VIP_CHAT_ID).trim();
@@ -9897,12 +9977,17 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
         }
       } catch (_e) {}
     }
-    if (!sentOk) {
-      liveBroadcastSession.closingReportSentDate = prevClosingDate || '';
-      autoPilot.vipClosingReportSentDate = prevVipClosingDate || '';
-      liveBroadcastSession.status = prevStatus || 'IDLE';
+    if (sentOk) {
+      liveBroadcastSession.wins = wins;
+      liveBroadcastSession.losses = losses;
+      liveBroadcastSession.totalTrades = wins + losses + draws;
+      liveBroadcastSession.winRate = winRate;
+      liveBroadcastSession.closingReportSentDate = todayEgypt;
+      autoPilot.vipClosingReportSentDate = todayEgypt;
+      liveBroadcastSession.status = isTargetReachedReason ? 'STOPPED_TARGET_REACHED' : 'STOPPED_SESSION_COMPLETED';
+      await saveState({ forceCloud: true });
+    } else {
       await releaseTelegramDailyNoticeLock(eveningLockKey);
-      await saveState();
     }
   } finally {
     isSendingEveningClosingReport = false;
@@ -10134,6 +10219,7 @@ async function dispatchLiveBroadcastAutomatedSignal(candidate: LivePairSnapshot)
 }
 
 let isCheckingEveningGreeting = false;
+let verifiedEveningGreetingLockDate = '';
 
 /**
  * Dispatches the 04:30 PM (16:30 Cairo) Evening Live Broadcast Opening Greeting & Readiness Notice once per day to VIP Channel:
@@ -10166,15 +10252,40 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       liveBroadcastSession.status === 'STOPPED_TARGET_REACHED' ||
       liveBroadcastSession.status === 'STOPPED_BAD_MARKET' ||
       liveBroadcastSession.status === 'STOPPED_SESSION_COMPLETED' ||
-      getEveningLiveSessionStatus().isSessionFinished ||
-      liveBroadcastSession.initialNoticeSentDate === todayEgypt
+      getEveningLiveSessionStatus().isSessionFinished
     ) {
       return false;
     }
 
     const lockKey = `evening_intro_confirmed_${todayEgypt}`;
+    if (liveBroadcastSession.initialNoticeSentDate === todayEgypt) {
+      if (verifiedEveningGreetingLockDate === todayEgypt) {
+        return false;
+      }
+      const lockState = await checkAuthoritativeDailyNoticeLock(lockKey);
+      if (lockState === 'EXISTS') {
+        verifiedEveningGreetingLockDate = todayEgypt;
+        return false;
+      }
+      if (lockState === 'UNKNOWN') {
+        return false;
+      }
+      const eveningSignalsExisting = signalsStore.some(s => {
+        if (!s.createdAt) return false;
+        const d = new Date(s.createdAt);
+        return !isNaN(d.getTime()) && getCurrentEgyptDateString(d) === todayEgypt && (Boolean(s.isLiveBroadcast) || isCairoInEveningSession(d));
+      });
+      if (eveningSignalsExisting) {
+        verifiedEveningGreetingLockDate = todayEgypt;
+        return false;
+      }
+      console.warn(`[Evening Greeting 🔧] Self-healed stale initialNoticeSentDate for ${todayEgypt} (no authoritative lock found).`);
+      liveBroadcastSession.initialNoticeSentDate = '';
+    }
+
     const noticeMap = await readTelegramDailyNoticeMap();
     if (noticeMap[lockKey]) {
+      verifiedEveningGreetingLockDate = todayEgypt;
       let dirty = false;
       if (liveBroadcastSession.activeDate !== todayEgypt) {
         liveBroadcastSession.activeDate = todayEgypt;
@@ -10195,8 +10306,9 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       return false;
     }
 
-    const claimed = await claimTelegramDailyNoticeLock(lockKey);
-    if (!claimed) {
+    const claimRes = await claimTelegramDailyNoticeLock(lockKey);
+    if (claimRes === 'ALREADY_CLAIMED') {
+      verifiedEveningGreetingLockDate = todayEgypt;
       liveBroadcastSession.activeDate = todayEgypt;
       liveBroadcastSession.initialNoticeSentDate = todayEgypt;
       if (liveBroadcastSession.status === 'IDLE') {
@@ -10205,17 +10317,9 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
       await saveState();
       return false;
     }
-
-    // Persist initialNoticeSentDate right away before async Telegram delivery
-    const prevInitialDate = liveBroadcastSession.initialNoticeSentDate;
-    liveBroadcastSession.activeDate = todayEgypt;
-    liveBroadcastSession.initialNoticeSentDate = todayEgypt;
-    if (cairoMins < EVENING_ACTIVE_MIN) {
-      liveBroadcastSession.status = 'PRE_SCANNING';
-    } else if (liveBroadcastSession.status === 'IDLE') {
-      liveBroadcastSession.status = 'ACTIVE_BROADCAST';
+    if (claimRes !== 'CLAIMED') {
+      return false;
     }
-    await saveState({ forceCloud: true });
 
     const minsLeft = Math.max(1, EVENING_ACTIVE_MIN - cairoMins);
     const introMsg = cairoMins < EVENING_ACTIVE_MIN
@@ -10231,7 +10335,7 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
           '🔴 بث مباشر القناة الخاصة VIP 🔴 (Live Session ⚡)',
           '━━━━━━━━━━━━━━━━━━━',
           'نقول بسم الله — انطلقت جلسة القناة الخاصة المسائية الآن 🚀',
-          'جاري مسح الأزواج الستة واقتناص أقوى الفرص ⚡',
+          'جاري مسح الأزواج المعتمدة واقتناص أقوى الفرص ⚡',
           '━━━━━━━━━━━━━━━━━━━',
           'القناة الخاصة VIP وروبوت التداول يعملان من 04:30 م - 07:00 م بتوقيت مصر مع الاكتفاء بنسبة 60%+ ⚡'
         ].join('\n');
@@ -10280,11 +10384,20 @@ async function checkAndSendEveningOpeningGreeting(): Promise<boolean> {
     }
 
     if (sentOk) {
+      verifiedEveningGreetingLockDate = todayEgypt;
+      liveBroadcastSession.activeDate = todayEgypt;
+      liveBroadcastSession.initialNoticeSentDate = todayEgypt;
+      if (cairoMins < EVENING_ACTIVE_MIN) {
+        liveBroadcastSession.status = 'PRE_SCANNING';
+      } else if (liveBroadcastSession.status === 'IDLE') {
+        liveBroadcastSession.status = 'ACTIVE_BROADCAST';
+      }
+      await saveState({ forceCloud: true });
       return true;
     } else {
-      liveBroadcastSession.initialNoticeSentDate = prevInitialDate || '';
+      liveBroadcastSession.initialNoticeSentDate = '';
       await releaseTelegramDailyNoticeLock(lockKey);
-      await saveState();
+      await saveState({ forceCloud: true });
       return false;
     }
   } catch (err) {
@@ -10418,10 +10531,10 @@ async function checkLiveBroadcastEveningSession(): Promise<void> {
     ) {
       liveBroadcastSession.status = 'STOPPED_SESSION_COMPLETED';
       liveBroadcastSession.statusNote = '🛑 تم اختتام جلسة القناة الخاصة VIP (الساعة 07:00 م) لليوم.';
-      if (cairoMins < EVENING_END_MIN + 35) {
+      if (cairoMins < 22 * 60) {
         await sendLiveBroadcastClosingReport('session_time_ended_19');
       } else {
-        // Late market reopen / cold boot well after 07:35 PM (e.g. Sunday 11 PM) -> mark closed silently
+        // Late market reopen / cold boot well after 10:00 PM (e.g. Sunday 11 PM) -> mark closed silently
         liveBroadcastSession.closingReportSentDate = todayEgypt;
         autoPilot.vipClosingReportSentDate = todayEgypt;
         await saveState();
@@ -10519,11 +10632,10 @@ function buildEndOfDayFinalReport(customDateStr?: string): EndOfDayFinalReport {
     ? currentEgyptHour >= 15
     : currentEgyptHour >= endHour;
 
-  // Filter signals belonging to the target date (strictly VIP channel signals, excluding live broadcast)
+  // Include all official signals actually delivered to either Public/Free or Private VIP channels for the target date
   const daySignals = signalsStore.filter(s => {
     if (!s.createdAt) return false;
-    if (s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي'))) return false;
-    if (!s.vipTelegramMessageId) return false;
+    if (!s.vipTelegramMessageId && !s.telegramMessageId) return false;
     const d = new Date(s.createdAt);
     if (isNaN(d.getTime())) return false;
     return getCurrentEgyptDateString(d) === todayEgypt;
@@ -10534,15 +10646,16 @@ function buildEndOfDayFinalReport(customDateStr?: string): EndOfDayFinalReport {
   const liveLosses = daySignals.filter(s => s.status === 'LOSS').length;
   const pendingCount = daySignals.filter(s => s.status === 'PENDING').length;
 
-  // Also check dailyStatsStore in case admin manually adjusted or signals were archived
+  // Use dailyStatsStore when admin manually overrode or when querying an archived day with no raw signals in memory
   const savedRec = dailyStatsStore[todayEgypt];
-  const directWins = savedRec?.manualOverride
+  const useSavedRec = Boolean(savedRec && (savedRec.manualOverride || daySignals.length === 0));
+  const directWins = useSavedRec && savedRec
     ? savedRec.directWins
     : liveDirectWins;
-  const gale1Wins = savedRec?.manualOverride
+  const gale1Wins = useSavedRec && savedRec
     ? savedRec.gale1Wins
     : liveGale1Wins;
-  const lossesWithGale = savedRec?.manualOverride
+  const lossesWithGale = useSavedRec && savedRec
     ? savedRec.losses
     : liveLosses;
 
@@ -10749,10 +10862,13 @@ async function dispatchEndOfDayReportToTelegram(
  * Dispatches the 10:30 AM Morning Opening Greeting & Readiness Notice once per day strictly to the Public/Free Channel:
  */
 let isCheckingMorningGreeting = false;
+let verifiedMorningGreetingLockDate = '';
 
 /**
  * Dispatches the 10:30 AM Morning Opening Greeting & Readiness Notice once per day strictly to the Public/Free Channel:
- * - Only runs inside the strict 10:30 AM - 10:50 AM Cairo window so mid-day restarts never re-send it.
+ * - Runs inside the 10:30 AM - 12:40 PM Cairo catch-up window using atomic Firestore CAS lock (`morning_greeting_${todayEgypt}`).
+ * - Persists `morningGreetingSentDate` ONLY after Telegram confirms `ok: true` (or atomic lock confirms ALREADY_CLAIMED).
+ * - Self-heals a stale/poisoned `morningGreetingSentDate` if an authoritative Firestore read confirms no lock exists today.
  */
 async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
   if (isCheckingMorningGreeting) return false;
@@ -10767,10 +10883,12 @@ async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
 
   const todayEgypt = getCurrentEgyptDateString(new Date());
   if (
-    autoPilot.morningGreetingSentDate === todayEgypt ||
     autoPilot.freeBot12ReportSentDate === todayEgypt ||
     autoPilot.freeBotStoppedForToday === true
   ) {
+    return false;
+  }
+  if (autoPilot.morningGreetingSentDate === todayEgypt && verifiedMorningGreetingLockDate === todayEgypt) {
     return false;
   }
 
@@ -10781,7 +10899,6 @@ async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
     if (
       refreshedAutoPilot.freeBotEnabled === false ||
       refreshedAutoPilot.freeScheduleEnabled === false ||
-      refreshedAutoPilot.morningGreetingSentDate === todayEgypt ||
       refreshedAutoPilot.freeBot12ReportSentDate === todayEgypt ||
       Boolean(refreshedAutoPilot.freeBotStoppedForToday)
     ) {
@@ -10796,58 +10913,105 @@ async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
       return isCairoInMorningSession(d);
     });
     if (morningSignalsExisting) {
-      autoPilot.morningGreetingSentDate = todayEgypt;
-      await saveState({ forceCloud: true });
+      verifiedMorningGreetingLockDate = todayEgypt;
+      if (autoPilot.morningGreetingSentDate !== todayEgypt) {
+        autoPilot.morningGreetingSentDate = todayEgypt;
+        await saveState({ forceCloud: true });
+      }
       return false;
     }
 
     const lockKey = `morning_greeting_${todayEgypt}`;
-    if (!(await claimTelegramDailyNoticeLock(lockKey))) {
-      autoPilot.morningGreetingSentDate = todayEgypt;
+    let healedStaleFlag = false;
+    if (refreshedAutoPilot.morningGreetingSentDate === todayEgypt) {
+      const lockState = await checkAuthoritativeDailyNoticeLock(lockKey);
+      if (lockState === 'EXISTS') {
+        verifiedMorningGreetingLockDate = todayEgypt;
+        return false;
+      }
+      if (lockState === 'UNKNOWN') {
+        return false;
+      }
+      console.warn(`[Morning Greeting 🔧] Self-healed stale morningGreetingSentDate for ${todayEgypt} (no authoritative lock found in Firestore or disk).`);
+      autoPilot.morningGreetingSentDate = '';
+      healedStaleFlag = true;
+    }
+
+    const claimRes = await claimTelegramDailyNoticeLock(lockKey);
+    if (claimRes === 'ALREADY_CLAIMED') {
+      verifiedMorningGreetingLockDate = todayEgypt;
+      if (autoPilot.morningGreetingSentDate !== todayEgypt) {
+        autoPilot.morningGreetingSentDate = todayEgypt;
+        await saveState();
+      }
+      return false;
+    }
+    if (claimRes !== 'CLAIMED') {
+      if (healedStaleFlag) {
+        await saveState({ forceCloud: true });
+      }
+      console.warn(`[Morning Greeting ⏳] Deferred sending (${todayEgypt}): distributed lock temporarily unavailable.`);
       return false;
     }
 
-    // Persist sent flag before async Telegram request
-    const prevGreetingDate = autoPilot.morningGreetingSentDate;
-    autoPilot.morningGreetingSentDate = todayEgypt;
-    autoPilot.freeBotDailyTargetReached = false;
-    autoPilot.freeBotStoppedForToday = false;
-    autoPilot.freeBotCelebrationSentDate = '';
-    autoPilot.freeBot12ReportSentDate = '';
-    autoPilot.vipMorningReportSentDate = '';
-    await saveState({ forceCloud: true });
-
     const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
     const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
+    const activePairs = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
+      ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'))
+      : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+    const isPastWarmup = cairoMins >= MORNING_ACTIVE_MIN;
 
     const greetingText = [
       `☀️ صباح الخير، يوم جميل بإذن الله 🌹✨`,
       `━━━━━━━━━━━━━━━━━━━━`,
-      `🚀 نستعد الآن لانطلاق الجلسة الصباحية للقناة العامة (10:30 ص - 01:00 ظهراً بتوقيت مصر).`,
-      `🔍 يتم الآن مسح السوق وفحص السيولة في الأزواج السبعة المعتمدة:`,
-      `📊 EUR/JPY • GBP/JPY • USD/CAD • USD/CHF • EUR/GBP • AUD/JPY • NZD/JPY`,
-      `⏳ فترة الاستعداد: 5 إلى 8 دقائق قبل صدور أول إشارة بإذن الله لضمان أعلى دقة.`,
+      isPastWarmup
+        ? `🚀 انطلقت الآن الجلسة الصباحية للقناة العامة (10:30 ص - 01:00 ظهراً بتوقيت مصر).`
+        : `🚀 نستعد الآن لانطلاق الجلسة الصباحية للقناة العامة (10:30 ص - 01:00 ظهراً بتوقيت مصر).`,
+      `🔍 يتم الآن مسح السوق وفحص السيولة في الأزواج المعتمدة (${activePairs.length} أزواج):`,
+      `📊 ${activePairs.join(' • ')}`,
+      isPastWarmup
+        ? `⚡ جاري اقتناص أقوى فرص الاختراق المتوافقة وإرسالها فور تحققها بإذن الله.`
+        : `⏳ فترة الاستعداد: 5 إلى 8 دقائق قبل صدور أول إشارة بإذن الله لضمان أعلى دقة.`,
       `━━━━━━━━━━━━━━━━━━━━`,
-      `💡 جهزوا الأزواج السبعة مفتوحة على منصة كيوتكس والتزموا بإدارة رأس المال.`
+      `💡 جهزوا الأزواج المعتمدة مفتوحة على منصة كيوتكس والتزموا بإدارة رأس المال.`
     ].join('\n');
 
     let anySentOk = false;
+    let sendErr = '';
     if (freeToken && freeChat) {
       try {
         const r = await sendTelegramMessage(freeToken, freeChat, greetingText);
         if (r.ok) {
           anySentOk = true;
-          console.log(`[Morning Greeting ☀️] Sent 10:30 AM greeting to Public/Free channel (${todayEgypt}).`);
+          console.log(`[Morning Greeting ☀️] Sent morning opening greeting to Public/Free channel (${todayEgypt}, msgId=${r.result?.message_id}).`);
+        } else {
+          sendErr = r.description || 'Telegram API rejected greeting';
+          console.warn(`[Morning Greeting ⚠️] Telegram delivery failed (${todayEgypt}):`, sendErr);
         }
-      } catch (_e) {}
+      } catch (e: any) {
+        sendErr = e?.message || 'Network error sending greeting';
+        console.warn(`[Morning Greeting ⚠️] Exception sending greeting (${todayEgypt}):`, sendErr);
+      }
+    } else {
+      sendErr = 'Missing free Telegram bot token or chat ID';
     }
 
     if (anySentOk) {
+      verifiedMorningGreetingLockDate = todayEgypt;
+      autoPilot.morningGreetingSentDate = todayEgypt;
+      autoPilot.freeBotDailyTargetReached = false;
+      autoPilot.freeBotStoppedForToday = false;
+      autoPilot.freeBotCelebrationSentDate = '';
+      autoPilot.freeBot12ReportSentDate = '';
+      autoPilot.vipMorningReportSentDate = '';
+      autoPilot.lastError = null;
+      await saveState({ forceCloud: true });
       return true;
     } else {
-      autoPilot.morningGreetingSentDate = prevGreetingDate || '';
+      autoPilot.morningGreetingSentDate = '';
+      if (sendErr) autoPilot.lastError = `Morning greeting failed: ${sendErr}`;
       await releaseTelegramDailyNoticeLock(lockKey);
-      await saveState();
+      await saveState({ forceCloud: true });
       return false;
     }
   } finally {
@@ -10978,24 +11142,17 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
       return false;
     }
 
-    if (!(await claimTelegramDailyNoticeLock(morningLockKey))) {
+    const morningClaim = await claimTelegramDailyNoticeLock(morningLockKey);
+    if (morningClaim === 'ALREADY_CLAIMED') {
       autoPilot.freeBotCelebrationSentDate = todayEgypt;
       autoPilot.freeBot12ReportSentDate = todayEgypt;
       autoPilot.freeBotDailyTargetReached = true;
       autoPilot.freeBotStoppedForToday = true;
       return false;
     }
-
-    // Persist flags before async Telegram call
-    const prevCelDate = autoPilot.freeBotCelebrationSentDate;
-    const prev12Date = autoPilot.freeBot12ReportSentDate;
-    const prevTarget = autoPilot.freeBotDailyTargetReached;
-    const prevStopped = autoPilot.freeBotStoppedForToday;
-    autoPilot.freeBotCelebrationSentDate = todayEgypt;
-    autoPilot.freeBot12ReportSentDate = todayEgypt;
-    autoPilot.freeBotDailyTargetReached = true;
-    autoPilot.freeBotStoppedForToday = true;
-    await saveState({ forceCloud: true });
+    if (morningClaim !== 'CLAIMED') {
+      return false;
+    }
 
     const status = getFreeBotTargetStatus();
     const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
@@ -11050,21 +11207,23 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
         if (res.ok) {
           sentOk = true;
           console.log(`[Morning Report ✅] Sent 01:00 PM Public/Free Channel closing report (${todayEgypt}).`);
+        } else {
+          console.warn('[Morning Report ⚠️] Telegram delivery failed:', res.description);
         }
       } catch (_e) {}
     }
 
-    if (!sentOk) {
-      autoPilot.freeBotCelebrationSentDate = prevCelDate || '';
-      autoPilot.freeBot12ReportSentDate = prev12Date || '';
-      autoPilot.freeBotDailyTargetReached = Boolean(prevTarget);
-      autoPilot.freeBotStoppedForToday = currentCairoMins >= MORNING_END_MIN ? true : Boolean(prevStopped);
-      await releaseTelegramDailyNoticeLock(morningLockKey);
-      await saveState();
-      return false;
+    if (sentOk) {
+      autoPilot.freeBotCelebrationSentDate = todayEgypt;
+      autoPilot.freeBot12ReportSentDate = todayEgypt;
+      autoPilot.freeBotDailyTargetReached = true;
+      autoPilot.freeBotStoppedForToday = true;
+      await saveState({ forceCloud: true });
+      return true;
     }
 
-    return true;
+    await releaseTelegramDailyNoticeLock(morningLockKey);
+    return false;
   } finally {
     isSendingMorningClosingReport = false;
   }
@@ -11164,7 +11323,7 @@ async function checkFocusedGlobalMarketAutoPilot() {
     }
 
     // Always refresh live market snapshots every minute so Admin & Visitor see real prices
-    const { selectedCandidate } = await scanRealGlobalForexMarket(false);
+    await scanRealGlobalForexMarket(false);
 
     // Fallback background evaluator: Only runs if a signal is still PENDING after sufficient time has passed
     const now = Date.now();
@@ -11186,16 +11345,18 @@ async function checkFocusedGlobalMarketAutoPilot() {
         );
 
         if (sig.status === 'PENDING' && !sig.resultSent) {
-          let finalOutcome: 'WIN' | 'WIN_GALE1' | 'LOSS' = 'WIN';
+          let finalOutcome: 'WIN' | 'WIN_GALE1' | 'LOSS' | 'DRAW' = 'DRAW';
           if (firstEval === 'WIN') {
             finalOutcome = 'WIN';
+          } else if (firstEval === 'DRAW') {
+            finalOutcome = 'DRAW';
           } else if (autoPilot.oneGaleEnabled === true) {
             const galeEval = await evaluateCompletedM1Candle(
               sig.asset,
               sig.direction,
               epochSec + 60
             );
-            finalOutcome = galeEval === 'WIN' ? 'WIN_GALE1' : 'LOSS';
+            finalOutcome = galeEval === 'WIN' ? 'WIN_GALE1' : galeEval === 'DRAW' ? 'DRAW' : 'LOSS';
           } else {
             finalOutcome = 'LOSS';
           }
@@ -11212,7 +11373,7 @@ async function checkFocusedGlobalMarketAutoPilot() {
           dispatchWebPushViaRelay({
             type: 'signal_result',
             eventId: `${sig.id}_res`,
-            title: `${finalOutcome === 'WIN' || finalOutcome === 'WIN_GALE1' ? '✅ ربح' : '❌ خسارة'} — ${sig.asset}`,
+            title: `${finalOutcome === 'WIN' || finalOutcome === 'WIN_GALE1' ? '✅ ربح' : finalOutcome === 'DRAW' ? '⚖️ تعادل' : '❌ خسارة'} — ${sig.asset}`,
             body: `نتيجة صفقة :${sig.entryMinute || '--'} (${sig.direction === 'CALL' ? 'صعود' : 'هبوط'})`,
             url: '/'
           }).catch(() => {});
@@ -11290,36 +11451,18 @@ async function checkFocusedGlobalMarketAutoPilot() {
       return;
     }
 
-    // 2. Strict Interval Enforcement (strictly at least 15 minutes between signals, no early dispatch!)
-    const freshNow = Date.now();
-    const nextRun = autoPilot.nextRunAt ? new Date(autoPilot.nextRunAt).getTime() : 0;
-    const lastSigTime = signalsStore.length > 0 ? new Date(signalsStore[0].createdAt).getTime() : 0;
-    const timeSinceLastSignal = freshNow - lastSigTime;
-    const targetIntervalMinutes = Math.max(15, autoPilot.intervalMinutes || 15);
-    const minSafeGapMs = targetIntervalMinutes * 60 * 1000;
-
-    // Strictly enforce minimum 15 minutes between consecutive signals
-    if (lastSigTime > 0 && timeSinceLastSignal < minSafeGapMs) return;
-    if (autoPilot.nextRunAt && freshNow < nextRun) return;
-
-    // 3. Highest Quality Filter Gate: only candidates with quality score >= 75%
-    const requiredMinQuality = Math.max(75, autoPilot.minQualityScore || 75);
-    let candidateToSend: LivePairSnapshot | null = null;
-
-    if (selectedCandidate && (selectedCandidate.qualityScore || 0) >= requiredMinQuality) {
-      candidateToSend = selectedCandidate;
+    // Record truthful live scan timestamp & next unified MPB check window (:48 of upcoming minute)
+    const nowTick = new Date();
+    autoPilot.lastRunAt = nowTick.toISOString();
+    const nextScanDate = new Date(nowTick.getTime());
+    if (nextScanDate.getSeconds() >= 55) {
+      nextScanDate.setMinutes(nextScanDate.getMinutes() + 1);
     }
+    nextScanDate.setSeconds(48, 0);
+    autoPilot.nextRunAt = nextScanDate.toISOString();
 
-    // When interval timer arrives or first boot today, select the strongest available candidate
-    if (!candidateToSend && (freshNow >= nextRun || autoPilot.totalAutoSent === 0)) {
-      const fallback = await scanRealGlobalForexMarket(true);
-      if (fallback.selectedCandidate) {
-        candidateToSend = fallback.selectedCandidate;
-      }
-    }
-
-    // Note: Classic strategy auto-dispatch is disabled in favor of the unified MPB engine
-    // (checkVipMomentumPauseBreakoutLoop) which handles synchronized 5s signals for all channels.
+    // Note: Signal dispatching is handled exclusively by the unified MPB engine
+    // (checkVipMomentumPauseBreakoutLoop) at :48-:55 for synchronized :00.00 entries across all channels.
   } finally {
     isCheckingAutoPilot = false;
   }
@@ -12529,7 +12672,7 @@ async function startServer() {
     res.json({
       ok: true,
       script,
-      version: 'v6.3',
+      version: 'v6.4',
       serverOrigin,
       fallbackOrigins,
       embeddedApiKey: embeddedApiKey || 'غير مضمّن'

@@ -3096,15 +3096,12 @@ export default function App() {
     }
   };
 
-  // Show and calculate stats for all of TODAY's signals (strictly VIP channel signals, excluding live broadcast)
+  // Show and calculate stats for all of TODAY's official delivered signals (Morning Public + Evening VIP)
   const todaySignals = useMemo(() => {
     const todayEgypt = getEgyptDateString(deviceNow);
     return signals.filter(s => {
       if (!s.createdAt) return false;
-      // Exclude live broadcast signals from general public daily stats (they belong exclusively to Admin Live Broadcast stats)
-      if (s.isLiveBroadcast || (s.payout && s.payout.includes('بث حي'))) return false;
-      // CRITICAL: Filter strictly to signals actually sent to VIP channel
-      if (!s.vipTelegramMessageId) return false;
+      if (!s.vipTelegramMessageId && !s.telegramMessageId) return false;
       const sigDate = new Date(s.createdAt);
       if (isNaN(sigDate.getTime())) return false;
       const isToday = getEgyptDateString(sigDate) === todayEgypt;
@@ -3119,7 +3116,7 @@ export default function App() {
     const completed = todaySignals.filter(
       s => s.status === 'WIN' || s.status === 'WIN_GALE1' || s.status === 'LOSS'
     ).length;
-    const winRate = completed > 0 ? Math.round((wins / completed) * 100) : 100;
+    const winRate = completed > 0 ? Math.round((wins / completed) * 100) : 0;
     const pending = todaySignals.filter(s => s.status === 'PENDING').length;
     return { total, wins, winRate, pending };
   }, [todaySignals]);
@@ -3368,6 +3365,7 @@ export default function App() {
     const liveDirectWins = todaySignals.filter(s => s.status === 'WIN').length;
     const liveGale1Wins = todaySignals.filter(s => s.status === 'WIN_GALE1').length;
     const liveLosses = todaySignals.filter(s => s.status === 'LOSS').length;
+    const liveDraws = todaySignals.filter(s => s.status === 'DRAW').length;
     const existingToday = map[todayEgypt];
 
     if (!existingToday) {
@@ -3376,6 +3374,7 @@ export default function App() {
         directWins: liveDirectWins,
         gale1Wins: liveGale1Wins,
         losses: liveLosses,
+        draws: liveDraws,
         manualOverride: false,
         updatedAt: new Date().toISOString()
       };
@@ -3384,7 +3383,8 @@ export default function App() {
         ...existingToday,
         directWins: liveDirectWins,
         gale1Wins: liveGale1Wins,
-        losses: liveLosses
+        losses: liveLosses,
+        draws: liveDraws
       };
     }
     return map;
@@ -3989,17 +3989,25 @@ export default function App() {
             status: s.status,
             isLive: s.status === 'PENDING'
           }))}
-          todayCount={dailyStats[0]?.directWins ? dailyStats[0].directWins + dailyStats[0].losses : 18}
-          winRate={
-            dailyStats[0]?.directWins
-              ? Math.round(
-                  (dailyStats[0].directWins /
-                    (dailyStats[0].directWins + dailyStats[0].losses)) *
-                    100
-                )
-              : 78
-          }
-          m1Count={12}
+          todayCount={(() => {
+            if (todaySignals.length > 0) return todaySignals.length;
+            const latest = dailyStats[0];
+            return latest ? latest.directWins + (latest.gale1Wins || 0) + latest.losses + (latest.draws || 0) : 0;
+          })()}
+          winRate={(() => {
+            const completedToday = todaySignals.filter(
+              s => s.status === 'WIN' || s.status === 'WIN_GALE1' || s.status === 'LOSS'
+            ).length;
+            if (completedToday > 0) return stats.winRate;
+            const latest = dailyStats[0];
+            const latestDecisive = latest ? latest.directWins + (latest.gale1Wins || 0) + latest.losses : 0;
+            return latest && latestDecisive > 0
+              ? Math.round(((latest.directWins + (latest.gale1Wins || 0)) / latestDecisive) * 100)
+              : 0;
+          })()}
+          m1Count={todaySignals.filter(
+            s => !s.timeframe || s.timeframe.includes('1') || s.timeframe.toUpperCase().includes('M1')
+          ).length}
           telegramLink={platformContactLinks.telegramChannelUrl}
         />
       )}

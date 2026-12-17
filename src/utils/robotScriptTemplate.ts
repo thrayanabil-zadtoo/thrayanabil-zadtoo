@@ -41,9 +41,9 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   const fsWebKey = String(firebaseConfig.apiKey || '').replace(/['"\\]/g, '');
 
   return `// ==UserScript==
-// @name         ZAD FX Floating Quotex Robot v6.3 (Smart Cloud Connection)
+// @name         ZAD FX Floating Quotex Robot v6.4 (Smart Cloud Connection)
 // @namespace    https://fx.zadtoo.com
-// @version      6.3
+// @version      6.4
 // @description  روبوت ZAD FX العائم المتصل مباشرة بقاعدة البيانات السحابية — تنفيذ دقيق عند ثانية :00.00 وتبديل مؤكد للأزواج، يعمل على جميع المواقع والمنصات
 // @author       ZAD FX
 // @match        *://*/*
@@ -83,7 +83,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
   const AUTO_SELECT_PAIR = ${autoPairDefault};
   const AUTO_SET_EXPIRY_M1 = ${autoM1Default};
   const STRATEGY_MODE = '${strategyDefault}';
-  const PERMANENT_SIX_PAIRS = ['EUR/USD', 'GBP/USD', 'EUR/JPY', 'GBP/JPY', 'AUD/USD', 'USD/CAD'];
+  const PERMANENT_SIX_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
 
   const currentHost = String(window.location.hostname || '').toLowerCase();
   const isWebPlatformHub =
@@ -589,7 +589,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       }
     } else if (inMorningWarmup) {
       const rem = Math.max(1, (10 * 60 + 38) - mins);
-      sessionStatusMsg = \`جاري مسح الأزواج الستة (استعداد \${rem} د) — الجلسة الصباحية\`;
+      sessionStatusMsg = \`جاري مسح الأزواج المعتمدة (استعداد \${rem} د) — الجلسة الصباحية\`;
     } else if (inMorningWindow) {
       sessionStatusMsg = 'الجلسة الصباحية نشطة (10:30 ص - 01:00 م)';
     } else {
@@ -626,7 +626,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const nowMs = Date.now();
     const secNow = new Date(nowMs + serverOffsetMs).getSeconds();
     const hasPendingSticky = Boolean(activeTradeStickySig && activeTradeStickySig.status === 'PENDING');
-    const isCriticalWindow = hasPendingSticky || secNow >= 44 || secNow <= 12;
+    const isDispatchWindow = secNow >= 47 || secNow <= 4;
 
     let minFeedIntervalMs = 60000;
     if (!sched.marketOpen) {
@@ -634,11 +634,13 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     } else if (!sched.inTradingWindow) {
       minFeedIntervalMs = 60000;
     } else if (sched.inMorningWarmup || sched.inEveningWarmup) {
-      minFeedIntervalMs = 10000;
-    } else if (isCriticalWindow) {
-      minFeedIntervalMs = 700;
+      minFeedIntervalMs = 15000;
+    } else if (isDispatchWindow) {
+      minFeedIntervalMs = 800;
+    } else if (hasPendingSticky) {
+      minFeedIntervalMs = 1800;
     } else {
-      minFeedIntervalMs = 3500;
+      minFeedIntervalMs = 10000;
     }
 
     if (!forceRefresh && cachedFsFeedResult && (nowMs - lastFsFeedPollAtMs) < minFeedIntervalMs) {
@@ -731,14 +733,14 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       const targetSec = Number(rawSig.targetEntryTimestamp || 0);
       const ageSec = rawSig.createdAt ? Math.floor((Date.now() - new Date(rawSig.createdAt).getTime()) / 1000) : 0;
       const isFreshPending = rawSig.status === 'PENDING' && ageSec <= 180 && (!targetSec || (targetSec - nowSec >= -65 && targetSec - nowSec <= 180));
-      const isRecentResult = (rawSig.status === 'WIN' || rawSig.status === 'LOSS') && targetSec > 0 && nowSec - (targetSec + 60) >= 0 && nowSec - (targetSec + 60) <= 15;
+      const isRecentResult = (rawSig.status === 'WIN' || rawSig.status === 'LOSS' || rawSig.status === 'DRAW') && targetSec > 0 && nowSec - (targetSec + 60) >= 0 && nowSec - (targetSec + 60) <= 15;
       if (isFreshPending || isRecentResult) {
         activeSignal = Object.assign({}, rawSig, { secondsUntilEntry: targetSec ? Math.round(targetSec - nowSec) : 0 });
       }
     }
 
     const feedAgeMs = feedDoc?.updatedAt ? (Date.now() - new Date(feedDoc.updatedAt).getTime()) : Infinity;
-    const useFeedSess = feedAgeMs < 120000 && typeof feedMeta.isTradingHours === 'boolean';
+    const useFeedSess = feedAgeMs < 720000 && typeof feedMeta.isTradingHours === 'boolean';
     const isTradingHours = useFeedSess ? Boolean(feedMeta.isTradingHours) : sched.inTradingWindow;
     const isLockedOutsideHours = useFeedSess ? Boolean(feedMeta.isLockedOutsideHours) : !sched.inTradingWindow;
 
@@ -767,6 +769,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         defaultMode: licDoc.defaultMode || 'AUTO',
         tradeStakeUsd: Number(licDoc.tradeStake) || 5
       },
+      allowedPairs: Array.isArray(feedMeta.allowedPairs) && feedMeta.allowedPairs.length > 0 ? feedMeta.allowedPairs : PERMANENT_SIX_PAIRS,
       activeSignal
     };
     lastFsFeedPollAtMs = Date.now();
@@ -1496,7 +1499,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     if (incomingSig && incomingSig.id) {
       if (incomingSig.status === 'PENDING') {
         activeTradeStickySig = Object.assign({}, incomingSig);
-      } else if (incomingSig.status === 'WIN' || incomingSig.status === 'LOSS') {
+      } else if (incomingSig.status === 'WIN' || incomingSig.status === 'LOSS' || incomingSig.status === 'DRAW') {
         activeTradeStickySig = Object.assign({}, incomingSig, { stickyUntilMs: Date.now() + 14000 });
       }
     } else if (data.ok && data.authorized && data.marketOpen && activeTradeStickySig) {
@@ -1509,7 +1512,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       ) {
         normalizedData = Object.assign({}, data, { activeSignal: activeTradeStickySig });
       } else if (
-        (activeTradeStickySig.status === 'WIN' || activeTradeStickySig.status === 'LOSS') &&
+        (activeTradeStickySig.status === 'WIN' || activeTradeStickySig.status === 'LOSS' || activeTradeStickySig.status === 'DRAW') &&
         activeTradeStickySig.stickyUntilMs &&
         Date.now() < activeTradeStickySig.stickyUntilMs
       ) {
@@ -1745,7 +1748,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         <div style="display:flex;align-items:center;gap:4px;min-width:0;">
           <span style="width:6px;height:6px;border-radius:999px;background:\${isAuth ? '#10b981' : (lastConnError ? '#ef4444' : '#f59e0b')};flex-shrink:0;box-shadow:0 0 6px \${isAuth ? '#10b981' : '#f59e0b'};"></span>
           <strong style="font-size:10px;color:#fff;white-space:nowrap;">روبوت ZAD FX</strong>
-          <span style="padding:0px 4px;border-radius:4px;background:#78350f;border:1px solid #b45309;color:#fde68a;font-size:8px;font-weight:800;">v6.3</span>
+          <span style="padding:0px 4px;border-radius:4px;background:#78350f;border:1px solid #b45309;color:#fde68a;font-size:8px;font-weight:800;">v6.4</span>
         </div>
         <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
           <button id="zad-btn-tools" title="اختبار أزرار المنصة" style="padding:1px 4px;border-radius:4px;border:1px solid \${showToolsPanel ? '#38bdf8' : '#334155'};background:\${showToolsPanel ? '#0ea5e9' : '#1e293b'};color:\${showToolsPanel ? '#020617' : '#bae6fd'};font-size:8.5px;font-weight:700;cursor:pointer;white-space:nowrap;">🛠️ اختبار</button>
@@ -1836,8 +1839,8 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
             </div>
             <div style="background:#090d16;border:1px solid #1e293b;border-radius:6px;padding:4px 5px;display:flex;flex-direction:column;gap:4px;">
               <div style="display:flex;justify-content:space-between;align-items:center;font-size:8px;color:#7dd3fc;font-weight:800;">
-                <span>📋 الأزواج الستة (قائمة الاختبار):</span>
-                <span style="color:#64748b;font-family:monospace;">\${PERMANENT_SIX_PAIRS.filter(p => cachedOpenPairsSet.has(p) || currentQuotexPair === p).length}/6 مفتوح</span>
+                <span>📋 الأزواج المعتمدة (قائمة الاختبار):</span>
+                <span style="color:#64748b;font-family:monospace;">\${PERMANENT_SIX_PAIRS.filter(p => cachedOpenPairsSet.has(p) || currentQuotexPair === p).length}/\${PERMANENT_SIX_PAIRS.length} مفتوح</span>
               </div>
               <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:3px;">
                 \${PERMANENT_SIX_PAIRS.map(p => {
@@ -2018,7 +2021,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         const curP = getCurrentActivePairOnQuotex();
         const serverExtras = (isAuth && Array.isArray(feed?.allowedPairs)) ? feed.allowedPairs : [];
         const candidates = [...PERMANENT_SIX_PAIRS, ...serverExtras.filter(p => !PERMANENT_SIX_PAIRS.includes(p))];
-        const targetTestPair = candidates.find(p => p !== curP && Boolean(findPairTabOnQuotex(p))) || (curP === 'GBP/USD' ? 'EUR/USD' : 'GBP/USD');
+        const targetTestPair = candidates.find(p => p !== curP && Boolean(findPairTabOnQuotex(p))) || (curP === 'GBP/JPY' ? 'EUR/JPY' : 'GBP/JPY');
         triggerTestPairSwitch(targetTestPair);
       };
     }
