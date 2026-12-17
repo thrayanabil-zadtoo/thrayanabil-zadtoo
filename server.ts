@@ -215,9 +215,11 @@ function saveServerFirebaseAdminTokens(opts: {
   }
 }
 
-async function verifyFirebaseIdTokenAsAdmin(idToken: string): Promise<{ ok: boolean; email: string }> {
+async function verifyFirebaseIdTokenAnyUser(
+  idToken: string
+): Promise<{ ok: boolean; email: string; displayName: string; isAdmin: boolean }> {
   if (!idToken || idToken.length < 40 || !FIREBASE_WEB_API_KEY) {
-    return { ok: false, email: '' };
+    return { ok: false, email: '', displayName: '', isAdmin: false };
   }
   try {
     const verifyResp = await fetch(
@@ -230,7 +232,7 @@ async function verifyFirebaseIdTokenAsAdmin(idToken: string): Promise<{ ok: bool
     );
     const verifyData: any = await verifyResp.json().catch(() => ({}));
     const userObj = Array.isArray(verifyData?.users) ? verifyData.users[0] : null;
-    if (!verifyResp.ok || !userObj) return { ok: false, email: '' };
+    if (!verifyResp.ok || !userObj) return { ok: false, email: '', displayName: '', isAdmin: false };
 
     const jwtClaims = decodeJwtPayload(idToken);
     const providerUsers: any[] = Array.isArray(userObj?.providerUserInfo) ? userObj.providerUserInfo : [];
@@ -252,18 +254,42 @@ async function verifyFirebaseIdTokenAsAdmin(idToken: string): Promise<{ ok: bool
       )
     );
 
-    const email = candidates.find((e) => ADMIN_EMAILS.includes(e)) || '';
+    const adminMatch = candidates.find((e) => ADMIN_EMAILS.includes(e)) || '';
+    const primaryEmail = adminMatch || candidates[0] || '';
     const emailVerified = Boolean(
       userObj?.emailVerified ||
         jwtClaims?.email_verified === true ||
         (googleProvider && googleProvider.email)
     );
 
-    if (!email || !emailVerified) return { ok: false, email: '' };
-    return { ok: true, email };
+    if (!primaryEmail || !emailVerified) {
+      return { ok: false, email: '', displayName: '', isAdmin: false };
+    }
+
+    const displayName = String(
+      userObj?.displayName ||
+        googleProvider?.displayName ||
+        jwtClaims?.name ||
+        primaryEmail.split('@')[0]
+    ).trim();
+
+    return {
+      ok: true,
+      email: primaryEmail,
+      displayName,
+      isAdmin: Boolean(adminMatch)
+    };
   } catch (_e) {
+    return { ok: false, email: '', displayName: '', isAdmin: false };
+  }
+}
+
+async function verifyFirebaseIdTokenAsAdmin(idToken: string): Promise<{ ok: boolean; email: string }> {
+  const verified = await verifyFirebaseIdTokenAnyUser(idToken);
+  if (!verified.ok || !verified.isAdmin || !verified.email) {
     return { ok: false, email: '' };
   }
+  return { ok: true, email: verified.email };
 }
 
 let serverFirebaseRefreshInFlight: Promise<string> | null = null;
@@ -4296,7 +4322,7 @@ async function saveState(opts?: { forceCloud?: boolean; skipCloud?: boolean }): 
 let lastFirestoreFeedPushAtMs = 0;
 let lastFirestoreFeedSigKey = '';
 
-async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
+async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLocksRead?: boolean }): Promise<void> {
   if (Date.now() < firestoreWriteBackoffUntilMs) return;
   try {
     const idToken = await getServerAdminFirebaseIdToken();
@@ -4341,7 +4367,7 @@ async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
 
     const localLocks = readLocalLocksStore();
     let mergedDailyNotices: Record<string, string> = { ...(localLocks.dailyNotices || {}) };
-    if (Object.keys(mergedDailyNotices).length === 0) {
+    if (!opts?.skipCloudLocksRead && Object.keys(mergedDailyNotices).length === 0) {
       const cloudLocks = await readCloudLocksDoc(idToken);
       if (cloudLocks?.data?.dailyNotices && Object.keys(cloudLocks.data.dailyNotices).length > 0) {
         mergedDailyNotices = { ...cloudLocks.data.dailyNotices };
@@ -4357,6 +4383,7 @@ async function publishRobotLiveFeedDoc(customIso?: string): Promise<void> {
 
     const payloadObj = {
       updatedAt,
+      publishedAtEpochMs: Date.now(),
       marketOpen: isMarketOpen,
       isTradingHours: workingStatus.isActive,
       isLockedOutsideHours: workingStatus.isLocked,
@@ -5534,12 +5561,23 @@ export function evaluateFourIndicatorConfluence(
       (rsi >= 70 || Boolean(srContext?.isBearishReversal)) &&
       lastCandle.close < lastCandle.open;
 
-    // Guard 1: ADX (14) Sideways Chop Filter (>= 16 WITH_MPB, >= 21 WITHOUT_MPB or late Friday) + Mandatory DI Bias
-    const minAdxRequired = isFridayLateThinSession || !hasMpbInDir ? 21 : 16;
+    // Guard 1: ADX (14) Sideways Chop Filter (>= 20 WITH_MPB, >= 21 WITHOUT_MPB or late Friday) + Exhaustion Ceiling
+    const minAdxRequired = isFridayLateThinSession || !hasMpbInDir ? 21 : 20;
     if (!adxData.insufficientData && adxData.adx < minAdxRequired) {
       return {
         ok: false,
         blockReason: `فلتر ADX حجب الإشارة: السوق عرضي ضعيف (${adxData.adx} < ${minAdxRequired})`,
+        bonuses
+      };
+    }
+    if (
+      !adxData.insufficientData &&
+      adxData.adx >= 38 &&
+      ((dir === 'PUT' && (rsi <= 38 || rsi9 <= 30)) || (dir === 'CALL' && (rsi >= 62 || rsi9 >= 70)))
+    ) {
+      return {
+        ok: false,
+        blockReason: `حماية التشبع واستنزاف الزخم: ADX مرتفع جداً (${adxData.adx}) مع تشبع RSI — تجنب ملاحقة نهاية الموجة`,
         bonuses
       };
     }
@@ -9101,7 +9139,7 @@ async function dispatchVipMomentumPauseSignal(
   let telegramError: string | undefined;
 
   const parallelDeliveries: Promise<any>[] = [
-    publishRobotLiveFeedDoc().catch(() => {}),
+    publishRobotLiveFeedDoc(undefined, { skipCloudLocksRead: true }).catch(() => {}),
     dispatchWebPushViaRelay({
       type: 'new_signal',
       eventId: newSignal.id,
@@ -9349,15 +9387,15 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       return;
     }
 
-    // Synchronized Pre-Open Window (:47 to :56 seconds):
-    // Waits until 47-56s of M1 candle formation while giving 4-13s head start before :00.00!
-    if (sec < 47 || sec > 56) return;
+    // Synchronized Pre-Open Window (:45 to :55 seconds):
+    // Waits until 45-55s of M1 candle formation while giving 5-15s head start before :00.00!
+    if (sec < 45 || sec > 55) return;
 
     if (!isCloudStateLoaded) {
       await loadStateFromCloudAndDisk();
     }
     const secAfterLoad = new Date().getSeconds();
-    if (secAfterLoad < 47 || secAfterLoad > 56) return;
+    if (secAfterLoad < 45 || secAfterLoad > 55) return;
 
     // Prevent duplicate firing in the exact same minute
     const currentMinuteKey = `${now.getUTCFullYear()}-${now.getUTCMonth()}-${now.getUTCDate()}-${now.getUTCHours()}:${now.getUTCMinutes()}`;
@@ -9423,7 +9461,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       if (!conf || conf.institutionalFilterBlocked || !conf.isSignalTriggered || !conf.candidateDirection) return false;
       const hasMpb = Boolean(conf.momentumPauseMatched && s.momentumPauseBreakout?.isDetected);
       if (!hasMpb || !s.momentumPauseBreakout?.isContinuation) return false;
-      if (s.adx14 !== undefined && s.adx14 < 16) return false;
+      if (s.adx14 !== undefined && s.adx14 < 20) return false;
 
       // Per-pair 10-minute cooldown to avoid repeated revenge/chop re-entries on the same pair
       const recentlyTradedSamePair = signalsStore.slice(0, 6).some(prev => {
@@ -9501,7 +9539,7 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
 
     if (selectedCandidate && confPayload) {
       const secBeforeDispatch = new Date().getSeconds();
-      if (secBeforeDispatch >= 57 || secBeforeDispatch <= 3) {
+      if (secBeforeDispatch >= 56 || secBeforeDispatch <= 3) {
         return; // Async scan took too long; skip cleanly to keep Telegram & Robot 100% synced
       }
       console.log(`[VIP MPB Engine ⚡] Confirmed signal on ${selectedCandidate.pair} (${targetDir}) [${chosenVariant}] at second :${secBeforeDispatch}. Dispatching for :00 open...`);
@@ -11805,6 +11843,44 @@ async function startServer() {
     }
 
     res.json({ ok: true, subscriber: found });
+  });
+
+  // Google Sign-In member lookup: verify Firebase ID token server-side and match subscriber by verified email
+  app.post('/api/member/google-auth', async (req, res) => {
+    const idToken = String(req.body?.idToken || '').trim();
+    if (!idToken || idToken.length < 40) {
+      return res.status(400).json({ ok: false, error: 'رمز تحقق Google غير صالح.' });
+    }
+    if (!FIREBASE_WEB_API_KEY) {
+      return res.status(503).json({ ok: false, error: 'إعدادات التحقق من Firebase غير مكتملة على الخادم.' });
+    }
+    if (!isCloudStateLoaded) {
+      await loadStateFromCloudAndDisk();
+    }
+    const verified = await verifyFirebaseIdTokenAnyUser(idToken);
+    if (!verified.ok || !verified.email) {
+      return res.status(401).json({ ok: false, error: 'تعذر التحقق من حساب Google أو البريد غير موثّق.' });
+    }
+
+    const found = subscribersStore.find(
+      (s) => String(s.email || '').trim().toLowerCase() === verified.email
+    );
+    if (found && found.status === 'BANNED') {
+      return res.status(403).json({
+        ok: false,
+        error: 'عذراً، تم حظر هذه العضوية من قِبل الإدارة.'
+      });
+    }
+
+    return res.json({
+      ok: true,
+      user: {
+        email: verified.email,
+        name: verified.displayName,
+        isAdmin: verified.isAdmin
+      },
+      subscriber: found || null
+    });
   });
 
   // Admin Only: Add a new Subscriber/Member with optional Robot API Key generation

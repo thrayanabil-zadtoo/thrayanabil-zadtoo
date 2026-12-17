@@ -33,6 +33,419 @@ const VALID_TIMEFRAMES_SEC = [5, 10, 15, 30, 60, 120, 180, 300];
 const VALID_ENTRY_TIMINGS: readonly EntryTimingMode[] = ['INSTANT', 'ON_30S_MARK', 'ON_MINUTE_00', 'ON_10S_MARK'];
 const VALID_PROFIT_LOCK_MODES = ['BALANCED', 'FAST', 'TRAILING', 'OFF'] as const;
 
+// Kept as a standalone raw string so server-side obfuscation of the outer userscript
+// never injects sandbox-scoped string-array references into the page-context <script>.
+const PAGE_HOOKS_IIFE_CODE = String.raw`(function installRealPageHooks() {
+  if (window.__zad10sPageHooksInstalled) return;
+  window.__zad10sPageHooksInstalled = true;
+
+  const mainQuotes = { ws: {}, hist: {}, c1: null, c2: null, t: 0 };
+  let lastDomFlushAt = 0;
+  let flushScheduled = false;
+
+  const flushToDom = () => {
+    flushScheduled = false;
+    try {
+      const rootEl = document.documentElement;
+      if (!rootEl) return;
+      mainQuotes.t = Date.now();
+      const keys = Object.keys(mainQuotes.ws);
+      if (keys.length > 40) {
+        for (const k of keys) {
+          if (mainQuotes.t - mainQuotes.ws[k][1] > 30000) delete mainQuotes.ws[k];
+        }
+      }
+      const hKeys = Object.keys(mainQuotes.hist);
+      for (const hk of hKeys) {
+        if (mainQuotes.t - mainQuotes.hist[hk].ts > 25000) delete mainQuotes.hist[hk];
+      }
+      rootEl.setAttribute('data-zad10s-live', JSON.stringify(mainQuotes));
+      lastDomFlushAt = mainQuotes.t;
+    } catch (_) {}
+  };
+
+  const scheduleFlush = () => {
+    const now = Date.now();
+    if (now - lastDomFlushAt >= 65) {
+      flushToDom();
+    } else if (!flushScheduled) {
+      flushScheduled = true;
+      setTimeout(flushToDom, 65);
+    }
+  };
+
+  const normMainPk = (s) => String(s || '').toUpperCase().replace(/\(OTC\)/gi, 'OTC').replace(/[^A-Z0-9]/g, '');
+
+  const recordMainQuote = (pairStr, priceVal, srcKind) => {
+    const p = Number(priceVal);
+    if (!Number.isFinite(p) || p <= 0 || p >= 1000000) return;
+    const now = Date.now();
+    if (srcKind === 'canvas') {
+      mainQuotes.c1 = [p, now];
+      scheduleFlush();
+      return;
+    }
+    if (srcKind === 'canvas2') {
+      mainQuotes.c2 = [p, now];
+      scheduleFlush();
+      return;
+    }
+    const pk = normMainPk(pairStr);
+    if (pk.length >= 5) {
+      mainQuotes.ws[pk] = [p, now];
+      scheduleFlush();
+    }
+  };
+
+  const extractMainQuotes = (rawMsg) => {
+    if (!rawMsg || typeof rawMsg !== 'string') return;
+    const payloadStr = rawMsg.trim();
+    if (!payloadStr) return;
+    const b1 = payloadStr.indexOf('[');
+    const b2 = payloadStr.indexOf('{');
+    const sIdx = b1 >= 0 && b2 >= 0 ? Math.min(b1, b2) : Math.max(b1, b2);
+    if (sIdx < 0) return;
+    let parsed;
+    try { parsed = JSON.parse(payloadStr.slice(sIdx)); } catch (_) { return; }
+
+    const walk = (node) => {
+      if (!node) return;
+      if (Array.isArray(node)) {
+        if (node.length >= 2 && typeof node[0] === 'string') {
+          const pk = normMainPk(node[0]);
+          if (pk.length >= 5 && !/^\d+$/.test(pk) && /(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD|OTC|BTC|ETH|XAU|GOLD|SILVER)/i.test(node[0])) {
+            const hasTs = typeof node[1] === 'number' && node[1] >= 100000000;
+            for (let i = 1; i < Math.min(node.length, 6); i++) {
+              const v = Number(node[i]);
+              if (Number.isFinite(v) && v > 0 && v < 1000000) {
+                if (Math.abs(v - Math.round(v)) > 1e-6 || (hasTs && i >= 2 && v > 0.01)) {
+                  recordMainQuote(node[0], v, 'ws');
+                  return;
+                }
+              }
+            }
+          }
+        }
+        for (let i = 0; i < Math.min(node.length, 400); i++) walk(node[i]);
+        return;
+      }
+      if (typeof node === 'object') {
+        const pairStr = node.asset || node.pair || node.symbol || node.ticker || node.name || node.s || node.a || '';
+        const priceVal = Number(node.price ?? node.close ?? node.rate ?? node.quote ?? node.value ?? node.last ?? node.bid ?? node.ask ?? node.p ?? node.c ?? node.q);
+        if (pairStr && Number.isFinite(priceVal) && priceVal > 0 && priceVal < 1000000 && Math.abs(priceVal - Math.round(priceVal)) > 1e-6) {
+          recordMainQuote(pairStr, priceVal, 'ws');
+        }
+        const seriesArr = Array.isArray(node.data) ? node.data : Array.isArray(node.candles) ? node.candles : Array.isArray(node.history) ? node.history : null;
+        if (pairStr && seriesArr && seriesArr.length > 0) {
+          if (seriesArr.length >= 3) {
+            const pkHist = normMainPk(pairStr);
+            if (pkHist.length >= 5) {
+              const nowH = Date.now();
+              const condensed = [];
+              const tail = seriesArr.slice(-36);
+              for (let ci = 0; ci < tail.length; ci++) {
+                const it = tail[ci];
+                if (Array.isArray(it) && it.length >= 5) {
+                  const rt = Number(it[0]);
+                  const tsMs = rt > 1e12 ? rt : (rt > 1e9 ? rt * 1000 : nowH);
+                  const p1 = Number(it[1]), p2 = Number(it[2]), p3 = Number(it[3]), p4 = Number(it[4]);
+                  if ([p1, p2, p3, p4].every((v) => Number.isFinite(v) && v > 0 && v < 1000000)) {
+                    const hi = Math.max(p1, p2, p3, p4), lo = Math.min(p1, p2, p3, p4);
+                    const cl = (p2 === hi && p3 === lo) ? p4 : ((p3 === hi && p4 === lo && p2 !== hi && p2 !== lo) || p3 > p4 ? p2 : p4);
+                    condensed.push([tsMs, p1, hi, lo, cl]);
+                  }
+                } else if (it && typeof it === 'object') {
+                  const rt = Number(it.time ?? it.timestamp ?? it.ts ?? it.t ?? 0);
+                  const tsMs = rt > 1e12 ? rt : (rt > 1e9 ? rt * 1000 : nowH);
+                  const o = Number(it.open ?? it.o), c = Number(it.close ?? it.c ?? it.price ?? it.value);
+                  const h = Number(it.high ?? it.h ?? Math.max(o || 0, c || 0)), l = Number(it.low ?? it.l ?? Math.min(o || Infinity, c || Infinity));
+                  if (Number.isFinite(o) && Number.isFinite(c) && o > 0 && c > 0) {
+                    condensed.push([tsMs, o, Math.max(h || o, o, c), Math.min(l || o, o, c), c]);
+                  }
+                }
+              }
+              if (condensed.length >= 3) {
+                mainQuotes.hist[pkHist] = { ts: nowH, bars: condensed };
+                scheduleFlush();
+              }
+            }
+          }
+          const lastCandle = seriesArr[seriesArr.length - 1];
+          const cPrice = Array.isArray(lastCandle)
+            ? Number(lastCandle[4] ?? lastCandle[1] ?? lastCandle[2])
+            : lastCandle && typeof lastCandle === 'object'
+            ? Number(lastCandle.close ?? lastCandle.c ?? lastCandle.price ?? lastCandle.value)
+            : NaN;
+          if (Number.isFinite(cPrice) && cPrice > 0 && cPrice < 1000000 && Math.abs(cPrice - Math.round(cPrice)) > 1e-6) {
+            recordMainQuote(pairStr, cPrice, 'ws');
+          }
+        }
+        const keys = Object.keys(node);
+        for (let i = 0; i < Math.min(keys.length, 25); i++) {
+          const k = keys[i];
+          const val = node[k];
+          if (typeof val === 'number' && Number.isFinite(val) && val > 0 && val < 1000000 && Math.abs(val - Math.round(val)) > 1e-6 && /^[A-Z0-9_\/\-]{5,18}$/i.test(k) && /(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD|OTC|BTC|ETH|XAU)/i.test(k)) {
+            recordMainQuote(k, val, 'ws');
+          } else if (val && typeof val === 'object') {
+            walk(val);
+          }
+        }
+      }
+    };
+    walk(parsed);
+  };
+
+  const scanMainMsgPack = (u8) => {
+    try {
+      if (!u8 || u8.byteLength < 14 || u8.byteLength > 131072) return;
+      const latin = new TextDecoder('latin1').decode(u8);
+      const re = /([A-Z0-9]{2,8}(?:\/[A-Z0-9]{2,6}|_[A-Z]{3,5})?(?:_otc)?)/gi;
+      let m;
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      while ((m = re.exec(latin)) !== null) {
+        const tok = m[1];
+        if (!tok || tok.length < 5 || /^\d+$/.test(tok)) continue;
+        if (!/(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD|OTC|BTC|ETH|XAU|GOLD|SILVER)/i.test(tok)) continue;
+        const startOff = m.index + tok.length;
+        const lim = Math.min(u8.byteLength - 5, startOff + 42);
+        for (let i = startOff; i <= lim; i++) {
+          if (u8[i] === 0xcb && i + 8 < u8.byteLength) {
+            const v = dv.getFloat64(i + 1, false);
+            if (Number.isFinite(v) && v > 0.0001 && v < 1000000 && Math.abs(v - Math.round(v)) > 1e-6) {
+              recordMainQuote(tok, v, 'ws');
+              break;
+            }
+            if (Number.isFinite(v) && v >= 100000000 && v <= 9999999999999) i += 8;
+          } else if (u8[i] === 0xca && i + 4 < u8.byteLength) {
+            const v = dv.getFloat32(i + 1, false);
+            if (Number.isFinite(v) && v > 0.0001 && v < 1000000 && Math.abs(v - Math.round(v)) > 1e-6) {
+              recordMainQuote(tok, v, 'ws');
+              break;
+            }
+            if (Number.isFinite(v) && v >= 100000000 && v <= 9999999999999) i += 4;
+          }
+        }
+      }
+    } catch (_) {}
+  };
+
+  const handleMainU8 = (u8) => {
+    if (!u8 || !u8.length) return;
+    const txt = new TextDecoder('utf-8', { fatal: false }).decode(u8);
+    if (txt.includes('[') || txt.includes('{')) extractMainQuotes(txt);
+    scanMainMsgPack(u8);
+    if (typeof DecompressionStream === 'function' && u8.length > 6 && !txt.includes('[{')) {
+      const payloads = u8[0] < 0x20 && u8.length > 7 ? [u8, u8.subarray(1)] : [u8];
+      for (const sl of payloads) {
+        for (const fmt of ['deflate', 'deflate-raw', 'gzip']) {
+          try {
+            const ds = new DecompressionStream(fmt);
+            new Response(new Blob([sl]).stream().pipeThrough(ds)).text().then((dec) => {
+              if (dec && (dec.includes('[') || dec.includes('{'))) extractMainQuotes(dec);
+            }).catch(() => {});
+          } catch (_) {}
+        }
+      }
+    }
+  };
+
+  const sendCanvasPrice = (price, src) => {
+    recordMainQuote('', price, src || 'canvas');
+  };
+
+  const forwardData = (d) => {
+    try {
+      if (d === null || d === undefined) return;
+      if (typeof d === 'string') {
+        extractMainQuotes(d);
+        return;
+      }
+      const tag = Object.prototype.toString.call(d);
+      const isAB = (typeof ArrayBuffer !== 'undefined' && d instanceof ArrayBuffer) || tag === '[object ArrayBuffer]';
+      const isBlob = (typeof Blob !== 'undefined' && d instanceof Blob) || tag === '[object Blob]';
+      const isView =
+        ArrayBuffer.isView(d) ||
+        Boolean(d && typeof d === 'object' && d.buffer && Object.prototype.toString.call(d.buffer) === '[object ArrayBuffer]' && typeof d.byteLength === 'number');
+      if (isAB) {
+        handleMainU8(new Uint8Array(d));
+      } else if (isView) {
+        handleMainU8(new Uint8Array(d.buffer, d.byteOffset || 0, d.byteLength));
+      } else if (isBlob && typeof d.arrayBuffer === 'function') {
+        d.arrayBuffer().then((buf) => handleMainU8(new Uint8Array(buf))).catch(() => {});
+      } else if (typeof d === 'object') {
+        try { extractMainQuotes(JSON.stringify(d)); } catch (_) {}
+      }
+    } catch (_) {}
+  };
+
+  // 1. WebSocket constructor hook
+  try {
+    const OrigWS = window.WebSocket;
+    if (OrigWS && !window.__zad10sWsHooked) {
+      window.__zad10sWsHooked = true;
+      const WrappedWS = function (url, protocols) {
+        const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+        try {
+          ws.addEventListener('message', (ev) => forwardData(ev.data));
+        } catch (_) {}
+        return ws;
+      };
+      WrappedWS.prototype = OrigWS.prototype;
+      WrappedWS.CONNECTING = OrigWS.CONNECTING;
+      WrappedWS.OPEN = OrigWS.OPEN;
+      WrappedWS.CLOSING = OrigWS.CLOSING;
+      WrappedWS.CLOSED = OrigWS.CLOSED;
+      window.WebSocket = WrappedWS;
+    }
+  } catch (_) {}
+
+  // 2. MessageEvent.prototype.data getter hook (catches WebSockets opened BEFORE script injected + Worker messages)
+  try {
+    if (MessageEvent.prototype && !window.__zad10sMsgEvHooked) {
+      window.__zad10sMsgEvHooked = true;
+      const seenEvents = new WeakSet();
+      const desc = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data');
+      if (desc && desc.get) {
+        const origGet = desc.get;
+        Object.defineProperty(MessageEvent.prototype, 'data', {
+          configurable: true,
+          get: function () {
+            const val = origGet.call(this);
+            try {
+              if (!seenEvents.has(this)) {
+                seenEvents.add(this);
+                const tgt = this.target;
+                const isWsOrWorker =
+                  !tgt ||
+                  (typeof WebSocket !== 'undefined' && tgt instanceof WebSocket) ||
+                  (typeof Worker !== 'undefined' && tgt instanceof Worker) ||
+                  (typeof MessagePort !== 'undefined' && tgt instanceof MessagePort);
+                if (isWsOrWorker) forwardData(val);
+              }
+            } catch (_) {}
+            return val;
+          }
+        });
+      }
+    }
+  } catch (_) {}
+
+  // 3. Web Worker message listener (in case Quotex runs WS inside a Worker)
+  try {
+    const OrigWorker = window.Worker;
+    if (OrigWorker && !window.__zad10sWorkerHooked) {
+      window.__zad10sWorkerHooked = true;
+      const WrappedWorker = function (url, options) {
+        const w = options !== undefined ? new OrigWorker(url, options) : new OrigWorker(url);
+        try {
+          w.addEventListener('message', (ev) => forwardData(ev.data));
+        } catch (_) {}
+        return w;
+      };
+      WrappedWorker.prototype = OrigWorker.prototype;
+      window.Worker = WrappedWorker;
+    }
+  } catch (_) {}
+
+  // 4. Universal Canvas fillText / strokeText live price pill interceptor (supports visible canvas, narrow Y-axis canvas & offscreen buffer canvas)
+  try {
+    const isPillContrastText = (style, globalAlpha) => {
+      if (typeof globalAlpha === 'number' && globalAlpha < 0.72) return false;
+      if (typeof style !== 'string') return false;
+      const s = style.trim().toLowerCase();
+      if (s === '#fff' || s === '#ffffff' || s === 'white' || s === '#000' || s === '#000000' || s === 'black') return true;
+      const hexMatch = s.match(/^#([0-9a-f]{6})$/);
+      if (hexMatch) {
+        const h = hexMatch[1];
+        const r = parseInt(h.slice(0, 2), 16);
+        const g = parseInt(h.slice(2, 4), 16);
+        const b = parseInt(h.slice(4, 6), 16);
+        return (r >= 190 && g >= 190 && b >= 190) || (r <= 35 && g <= 45 && b <= 60);
+      }
+      const rgbMatch = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+      if (rgbMatch) {
+        const r = Number(rgbMatch[1]);
+        const g = Number(rgbMatch[2]);
+        const b = Number(rgbMatch[3]);
+        const a = rgbMatch[4] !== undefined ? Number(rgbMatch[4]) : 1;
+        return a >= 0.75 && ((r >= 190 && g >= 190 && b >= 190) || (r <= 35 && g <= 45 && b <= 60));
+      }
+      return false;
+    };
+
+    let lastAxisPrice = null;
+
+    const wrapCanvasProto = (proto) => {
+      if (!proto || !proto.fillText || proto.__zad10sCanvasHooked) return;
+      proto.__zad10sCanvasHooked = true;
+      const inspectDrawCall = (ctx, text, x, y) => {
+        try {
+          if (text === null || text === undefined) return;
+          const clean = String(text).replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\s]+/g, '').trim();
+          if (clean.length < 4 || clean.length > 14) return;
+          if (!/^\d{1,6}\.\d{2,6}$/.test(clean)) return;
+          const p = parseFloat(clean);
+          if (!Number.isFinite(p) || p <= 0 || p >= 1000000) return;
+
+          let onRightAxis = false;
+          let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+          try { if (ctx.getTransform) m = ctx.getTransform(); } catch (_) {}
+
+          if (ctx.canvas && ctx.canvas.getBoundingClientRect) {
+            const rect = ctx.canvas.getBoundingClientRect();
+            if (rect.width >= 28 && rect.height >= 60) {
+              const dprX = ctx.canvas.width / Math.max(1, rect.width);
+              const dprY = ctx.canvas.height / Math.max(1, rect.height);
+              const cssX = (m.a * x + m.c * y + m.e) / (dprX || 1);
+              const cssY = (m.b * x + m.d * y + m.f) / (dprY || 1);
+              const screenY = rect.top + cssY;
+              if (screenY >= 40 && screenY <= (window.innerHeight || 900) - 25) {
+                onRightAxis = rect.width <= 200 || cssX >= rect.width * 0.58;
+              }
+            } else if (ctx.canvas.width >= 40 && ctx.canvas.height >= 80) {
+              const pxX = m.a * x + m.c * y + m.e;
+              onRightAxis = ctx.canvas.width <= 280 || pxX >= ctx.canvas.width * 0.58;
+            }
+          } else {
+            onRightAxis = true;
+          }
+
+          if (onRightAxis) {
+            if (isPillContrastText(ctx.fillStyle, ctx.globalAlpha)) {
+              sendCanvasPrice(p, 'canvas');
+            } else if (!clean.endsWith('00')) {
+              if (lastAxisPrice !== null && lastAxisPrice !== p && Math.abs(p - lastAxisPrice) / Math.max(p, 1e-6) < 0.025) {
+                sendCanvasPrice(p, 'canvas2');
+              }
+              lastAxisPrice = p;
+            }
+          }
+        } catch (_) {}
+      };
+
+      const origFillText = proto.fillText;
+      proto.fillText = function (text, x, y, maxWidth) {
+        inspectDrawCall(this, text, x, y);
+        return maxWidth !== undefined
+          ? origFillText.call(this, text, x, y, maxWidth)
+          : origFillText.call(this, text, x, y);
+      };
+      if (proto.strokeText) {
+        const origStrokeText = proto.strokeText;
+        proto.strokeText = function (text, x, y, maxWidth) {
+          inspectDrawCall(this, text, x, y);
+          return maxWidth !== undefined
+            ? origStrokeText.call(this, text, x, y, maxWidth)
+            : origStrokeText.call(this, text, x, y);
+        };
+      }
+    };
+
+    if (window.CanvasRenderingContext2D) wrapCanvasProto(window.CanvasRenderingContext2D.prototype);
+    if (window.OffscreenCanvasRenderingContext2D) wrapCanvasProto(window.OffscreenCanvasRenderingContext2D.prototype);
+  } catch (_) {}
+})();`;
+
 export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}): string {
   const cleanOrigin = (val: string) =>
     String(val || '')
@@ -173,7 +586,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     BALANCED: { label: 'متوازن (+5)', short: 'متوازن +5', targetNet: 5, trailMinPeak: 3, trailDrop: 2, maxConsecLosses: 3, minNetStop: -3 },
     FAST: { label: 'سريع (+3)', short: 'سريع +3', targetNet: 3, trailMinPeak: 2, trailDrop: 2, maxConsecLosses: 3, minNetStop: -3 },
     TRAILING: { label: 'قفل القمة', short: 'قفل القمة', targetNet: 0, trailMinPeak: 3, trailDrop: 2, maxConsecLosses: 3, minNetStop: -3 },
-    OFF: { label: 'معطّل', short: 'معطّل', targetNet: 0, trailMinPeak: 0, trailDrop: 0, maxConsecLosses: 0, minNetStop: 0 }
+    OFF: { label: 'إلغاء القفل (ملغى)', short: 'ملغى ♾️', targetNet: 0, trailMinPeak: 0, trailDrop: 0, maxConsecLosses: 0, minNetStop: 0 }
   };
   const PROFIT_LOCK_ORDER = ['BALANCED', 'FAST', 'TRAILING', 'OFF'];
   const ABU_SALIM_AVATAR_URI = ${JSON.stringify(avatarUri)};
@@ -580,418 +993,8 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     } catch (_) {}
   });
 
-  // Page-context hook function (completely self-contained in MAIN world; bridges decoded quotes via shared DOM attribute)
-  function installRealPageHooks() {
-    if (window.__zad10sPageHooksInstalled) return;
-    window.__zad10sPageHooksInstalled = true;
-
-    const mainQuotes = { ws: {}, hist: {}, c1: null, c2: null, t: 0 };
-    let lastDomFlushAt = 0;
-    let flushScheduled = false;
-
-    const flushToDom = () => {
-      flushScheduled = false;
-      try {
-        const rootEl = document.documentElement;
-        if (!rootEl) return;
-        mainQuotes.t = Date.now();
-        const keys = Object.keys(mainQuotes.ws);
-        if (keys.length > 40) {
-          for (const k of keys) {
-            if (mainQuotes.t - mainQuotes.ws[k][1] > 30000) delete mainQuotes.ws[k];
-          }
-        }
-        const hKeys = Object.keys(mainQuotes.hist);
-        for (const hk of hKeys) {
-          if (mainQuotes.t - mainQuotes.hist[hk].ts > 25000) delete mainQuotes.hist[hk];
-        }
-        rootEl.setAttribute('data-zad10s-live', JSON.stringify(mainQuotes));
-        lastDomFlushAt = mainQuotes.t;
-      } catch (_) {}
-    };
-
-    const scheduleFlush = () => {
-      const now = Date.now();
-      if (now - lastDomFlushAt >= 65) {
-        flushToDom();
-      } else if (!flushScheduled) {
-        flushScheduled = true;
-        setTimeout(flushToDom, 65);
-      }
-    };
-
-    const normMainPk = (s) => String(s || '').toUpperCase().replace(/\\(OTC\\)/gi, 'OTC').replace(/[^A-Z0-9]/g, '');
-
-    const recordMainQuote = (pairStr, priceVal, srcKind) => {
-      const p = Number(priceVal);
-      if (!Number.isFinite(p) || p <= 0 || p >= 1000000) return;
-      const now = Date.now();
-      if (srcKind === 'canvas') {
-        mainQuotes.c1 = [p, now];
-        scheduleFlush();
-        return;
-      }
-      if (srcKind === 'canvas2') {
-        mainQuotes.c2 = [p, now];
-        scheduleFlush();
-        return;
-      }
-      const pk = normMainPk(pairStr);
-      if (pk.length >= 5) {
-        mainQuotes.ws[pk] = [p, now];
-        scheduleFlush();
-      }
-    };
-
-    const extractMainQuotes = (rawMsg) => {
-      if (!rawMsg || typeof rawMsg !== 'string') return;
-      const payloadStr = rawMsg.trim();
-      if (!payloadStr) return;
-      const b1 = payloadStr.indexOf('[');
-      const b2 = payloadStr.indexOf('{');
-      const sIdx = b1 >= 0 && b2 >= 0 ? Math.min(b1, b2) : Math.max(b1, b2);
-      if (sIdx < 0) return;
-      let parsed;
-      try { parsed = JSON.parse(payloadStr.slice(sIdx)); } catch (_) { return; }
-
-      const walk = (node) => {
-        if (!node) return;
-        if (Array.isArray(node)) {
-          if (node.length >= 2 && typeof node[0] === 'string') {
-            const pk = normMainPk(node[0]);
-            if (pk.length >= 5 && !/^\\d+$/.test(pk) && /(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD|OTC|BTC|ETH|XAU|GOLD|SILVER)/i.test(node[0])) {
-              const hasTs = typeof node[1] === 'number' && node[1] >= 100000000;
-              for (let i = 1; i < Math.min(node.length, 6); i++) {
-                const v = Number(node[i]);
-                if (Number.isFinite(v) && v > 0 && v < 1000000) {
-                  if (Math.abs(v - Math.round(v)) > 1e-6 || (hasTs && i >= 2 && v > 0.01)) {
-                    recordMainQuote(node[0], v, 'ws');
-                    return;
-                  }
-                }
-              }
-            }
-          }
-          for (let i = 0; i < Math.min(node.length, 400); i++) walk(node[i]);
-          return;
-        }
-        if (typeof node === 'object') {
-          const pairStr = node.asset || node.pair || node.symbol || node.ticker || node.name || node.s || node.a || '';
-          const priceVal = Number(node.price ?? node.close ?? node.rate ?? node.quote ?? node.value ?? node.last ?? node.bid ?? node.ask ?? node.p ?? node.c ?? node.q);
-          if (pairStr && Number.isFinite(priceVal) && priceVal > 0 && priceVal < 1000000 && Math.abs(priceVal - Math.round(priceVal)) > 1e-6) {
-            recordMainQuote(pairStr, priceVal, 'ws');
-          }
-          const seriesArr = Array.isArray(node.data) ? node.data : Array.isArray(node.candles) ? node.candles : Array.isArray(node.history) ? node.history : null;
-          if (pairStr && seriesArr && seriesArr.length > 0) {
-            if (seriesArr.length >= 3) {
-              const pkHist = normMainPk(pairStr);
-              if (pkHist.length >= 5) {
-                const nowH = Date.now();
-                const condensed = [];
-                const tail = seriesArr.slice(-36);
-                for (let ci = 0; ci < tail.length; ci++) {
-                  const it = tail[ci];
-                  if (Array.isArray(it) && it.length >= 5) {
-                    const rt = Number(it[0]);
-                    const tsMs = rt > 1e12 ? rt : (rt > 1e9 ? rt * 1000 : nowH);
-                    const p1 = Number(it[1]), p2 = Number(it[2]), p3 = Number(it[3]), p4 = Number(it[4]);
-                    if ([p1, p2, p3, p4].every((v) => Number.isFinite(v) && v > 0 && v < 1000000)) {
-                      const hi = Math.max(p1, p2, p3, p4), lo = Math.min(p1, p2, p3, p4);
-                      const cl = (p2 === hi && p3 === lo) ? p4 : ((p3 === hi && p4 === lo && p2 !== hi && p2 !== lo) || p3 > p4 ? p2 : p4);
-                      condensed.push([tsMs, p1, hi, lo, cl]);
-                    }
-                  } else if (it && typeof it === 'object') {
-                    const rt = Number(it.time ?? it.timestamp ?? it.ts ?? it.t ?? 0);
-                    const tsMs = rt > 1e12 ? rt : (rt > 1e9 ? rt * 1000 : nowH);
-                    const o = Number(it.open ?? it.o), c = Number(it.close ?? it.c ?? it.price ?? it.value);
-                    const h = Number(it.high ?? it.h ?? Math.max(o || 0, c || 0)), l = Number(it.low ?? it.l ?? Math.min(o || Infinity, c || Infinity));
-                    if (Number.isFinite(o) && Number.isFinite(c) && o > 0 && c > 0) {
-                      condensed.push([tsMs, o, Math.max(h || o, o, c), Math.min(l || o, o, c), c]);
-                    }
-                  }
-                }
-                if (condensed.length >= 3) {
-                  mainQuotes.hist[pkHist] = { ts: nowH, bars: condensed };
-                  scheduleFlush();
-                }
-              }
-            }
-            const lastCandle = seriesArr[seriesArr.length - 1];
-            const cPrice = Array.isArray(lastCandle)
-              ? Number(lastCandle[4] ?? lastCandle[1] ?? lastCandle[2])
-              : lastCandle && typeof lastCandle === 'object'
-              ? Number(lastCandle.close ?? lastCandle.c ?? lastCandle.price ?? lastCandle.value)
-              : NaN;
-            if (Number.isFinite(cPrice) && cPrice > 0 && cPrice < 1000000 && Math.abs(cPrice - Math.round(cPrice)) > 1e-6) {
-              recordMainQuote(pairStr, cPrice, 'ws');
-            }
-          }
-          const keys = Object.keys(node);
-          for (let i = 0; i < Math.min(keys.length, 25); i++) {
-            const k = keys[i];
-            const val = node[k];
-            if (typeof val === 'number' && Number.isFinite(val) && val > 0 && val < 1000000 && Math.abs(val - Math.round(val)) > 1e-6 && /^[A-Z0-9_\\/\\-]{5,18}$/i.test(k) && /(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD|OTC|BTC|ETH|XAU)/i.test(k)) {
-              recordMainQuote(k, val, 'ws');
-            } else if (val && typeof val === 'object') {
-              walk(val);
-            }
-          }
-        }
-      };
-      walk(parsed);
-    };
-
-    const scanMainMsgPack = (u8) => {
-      try {
-        if (!u8 || u8.byteLength < 14 || u8.byteLength > 131072) return;
-        const latin = new TextDecoder('latin1').decode(u8);
-        const re = /([A-Z0-9]{2,8}(?:\\/[A-Z0-9]{2,6}|_[A-Z]{3,5})?(?:_otc)?)/gi;
-        let m;
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        while ((m = re.exec(latin)) !== null) {
-          const tok = m[1];
-          if (!tok || tok.length < 5 || /^\\d+$/.test(tok)) continue;
-          if (!/(USD|EUR|GBP|JPY|AUD|CAD|CHF|NZD|OTC|BTC|ETH|XAU|GOLD|SILVER)/i.test(tok)) continue;
-          const startOff = m.index + tok.length;
-          const lim = Math.min(u8.byteLength - 5, startOff + 42);
-          for (let i = startOff; i <= lim; i++) {
-            if (u8[i] === 0xcb && i + 8 < u8.byteLength) {
-              const v = dv.getFloat64(i + 1, false);
-              if (Number.isFinite(v) && v > 0.0001 && v < 1000000 && Math.abs(v - Math.round(v)) > 1e-6) {
-                recordMainQuote(tok, v, 'ws');
-                break;
-              }
-              if (Number.isFinite(v) && v >= 100000000 && v <= 9999999999999) i += 8;
-            } else if (u8[i] === 0xca && i + 4 < u8.byteLength) {
-              const v = dv.getFloat32(i + 1, false);
-              if (Number.isFinite(v) && v > 0.0001 && v < 1000000 && Math.abs(v - Math.round(v)) > 1e-6) {
-                recordMainQuote(tok, v, 'ws');
-                break;
-              }
-              if (Number.isFinite(v) && v >= 100000000 && v <= 9999999999999) i += 4;
-            }
-          }
-        }
-      } catch (_) {}
-    };
-
-    const handleMainU8 = (u8) => {
-      if (!u8 || !u8.length) return;
-      const txt = new TextDecoder('utf-8', { fatal: false }).decode(u8);
-      if (txt.includes('[') || txt.includes('{')) extractMainQuotes(txt);
-      scanMainMsgPack(u8);
-      if (typeof DecompressionStream === 'function' && u8.length > 6 && !txt.includes('[{')) {
-        const payloads = u8[0] < 0x20 && u8.length > 7 ? [u8, u8.subarray(1)] : [u8];
-        for (const sl of payloads) {
-          for (const fmt of ['deflate', 'deflate-raw', 'gzip']) {
-            try {
-              const ds = new DecompressionStream(fmt);
-              new Response(new Blob([sl]).stream().pipeThrough(ds)).text().then((dec) => {
-                if (dec && (dec.includes('[') || dec.includes('{'))) extractMainQuotes(dec);
-              }).catch(() => {});
-            } catch (_) {}
-          }
-        }
-      }
-    };
-
-    const sendCanvasPrice = (price, src) => {
-      recordMainQuote('', price, src || 'canvas');
-    };
-
-    const forwardData = (d) => {
-      try {
-        if (d === null || d === undefined) return;
-        if (typeof d === 'string') {
-          extractMainQuotes(d);
-          return;
-        }
-        const tag = Object.prototype.toString.call(d);
-        const isAB = (typeof ArrayBuffer !== 'undefined' && d instanceof ArrayBuffer) || tag === '[object ArrayBuffer]';
-        const isBlob = (typeof Blob !== 'undefined' && d instanceof Blob) || tag === '[object Blob]';
-        const isView =
-          ArrayBuffer.isView(d) ||
-          Boolean(d && typeof d === 'object' && d.buffer && Object.prototype.toString.call(d.buffer) === '[object ArrayBuffer]' && typeof d.byteLength === 'number');
-        if (isAB) {
-          handleMainU8(new Uint8Array(d));
-        } else if (isView) {
-          handleMainU8(new Uint8Array(d.buffer, d.byteOffset || 0, d.byteLength));
-        } else if (isBlob && typeof d.arrayBuffer === 'function') {
-          d.arrayBuffer().then((buf) => handleMainU8(new Uint8Array(buf))).catch(() => {});
-        } else if (typeof d === 'object') {
-          try { extractMainQuotes(JSON.stringify(d)); } catch (_) {}
-        }
-      } catch (_) {}
-    };
-
-    // 1. WebSocket constructor hook
-    try {
-      const OrigWS = window.WebSocket;
-      if (OrigWS && !window.__zad10sWsHooked) {
-        window.__zad10sWsHooked = true;
-        const WrappedWS = function (url, protocols) {
-          const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
-          try {
-            ws.addEventListener('message', (ev) => forwardData(ev.data));
-          } catch (_) {}
-          return ws;
-        };
-        WrappedWS.prototype = OrigWS.prototype;
-        WrappedWS.CONNECTING = OrigWS.CONNECTING;
-        WrappedWS.OPEN = OrigWS.OPEN;
-        WrappedWS.CLOSING = OrigWS.CLOSING;
-        WrappedWS.CLOSED = OrigWS.CLOSED;
-        window.WebSocket = WrappedWS;
-      }
-    } catch (_) {}
-
-    // 2. MessageEvent.prototype.data getter hook (catches WebSockets opened BEFORE script injected + Worker messages)
-    try {
-      if (MessageEvent.prototype && !window.__zad10sMsgEvHooked) {
-        window.__zad10sMsgEvHooked = true;
-        const seenEvents = new WeakSet();
-        const desc = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data');
-        if (desc && desc.get) {
-          const origGet = desc.get;
-          Object.defineProperty(MessageEvent.prototype, 'data', {
-            configurable: true,
-            get: function () {
-              const val = origGet.call(this);
-              try {
-                if (!seenEvents.has(this)) {
-                  seenEvents.add(this);
-                  const tgt = this.target;
-                  const isWsOrWorker =
-                    !tgt ||
-                    (typeof WebSocket !== 'undefined' && tgt instanceof WebSocket) ||
-                    (typeof Worker !== 'undefined' && tgt instanceof Worker) ||
-                    (typeof MessagePort !== 'undefined' && tgt instanceof MessagePort);
-                  if (isWsOrWorker) forwardData(val);
-                }
-              } catch (_) {}
-              return val;
-            }
-          });
-        }
-      }
-    } catch (_) {}
-
-    // 3. Web Worker message listener (in case Quotex runs WS inside a Worker)
-    try {
-      const OrigWorker = window.Worker;
-      if (OrigWorker && !window.__zad10sWorkerHooked) {
-        window.__zad10sWorkerHooked = true;
-        const WrappedWorker = function (url, options) {
-          const w = options !== undefined ? new OrigWorker(url, options) : new OrigWorker(url);
-          try {
-            w.addEventListener('message', (ev) => forwardData(ev.data));
-          } catch (_) {}
-          return w;
-        };
-        WrappedWorker.prototype = OrigWorker.prototype;
-        window.Worker = WrappedWorker;
-      }
-    } catch (_) {}
-
-    // 4. Universal Canvas fillText / strokeText live price pill interceptor (supports visible canvas, narrow Y-axis canvas & offscreen buffer canvas)
-    try {
-      const isPillContrastText = (style, globalAlpha) => {
-        if (typeof globalAlpha === 'number' && globalAlpha < 0.72) return false;
-        if (typeof style !== 'string') return false;
-        const s = style.trim().toLowerCase();
-        if (s === '#fff' || s === '#ffffff' || s === 'white' || s === '#000' || s === '#000000' || s === 'black') return true;
-        const hexMatch = s.match(/^#([0-9a-f]{6})$/);
-        if (hexMatch) {
-          const h = hexMatch[1];
-          const r = parseInt(h.slice(0, 2), 16);
-          const g = parseInt(h.slice(2, 4), 16);
-          const b = parseInt(h.slice(4, 6), 16);
-          return (r >= 190 && g >= 190 && b >= 190) || (r <= 35 && g <= 45 && b <= 60);
-        }
-        const rgbMatch = s.match(/^rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)$/);
-        if (rgbMatch) {
-          const r = Number(rgbMatch[1]);
-          const g = Number(rgbMatch[2]);
-          const b = Number(rgbMatch[3]);
-          const a = rgbMatch[4] !== undefined ? Number(rgbMatch[4]) : 1;
-          return a >= 0.75 && ((r >= 190 && g >= 190 && b >= 190) || (r <= 35 && g <= 45 && b <= 60));
-        }
-        return false;
-      };
-
-      let lastAxisPrice = null;
-
-      const wrapCanvasProto = (proto) => {
-        if (!proto || !proto.fillText || proto.__zad10sCanvasHooked) return;
-        proto.__zad10sCanvasHooked = true;
-        const inspectDrawCall = (ctx, text, x, y) => {
-          try {
-            if (text === null || text === undefined) return;
-            const clean = String(text).replace(/[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069\\s]+/g, '').trim();
-            if (clean.length < 4 || clean.length > 14) return;
-            if (!/^\\d{1,6}\\.\\d{2,6}$/.test(clean)) return;
-            const p = parseFloat(clean);
-            if (!Number.isFinite(p) || p <= 0 || p >= 1000000) return;
-
-            let onRightAxis = false;
-            let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-            try { if (ctx.getTransform) m = ctx.getTransform(); } catch (_) {}
-
-            if (ctx.canvas && ctx.canvas.getBoundingClientRect) {
-              const rect = ctx.canvas.getBoundingClientRect();
-              if (rect.width >= 28 && rect.height >= 60) {
-                const dprX = ctx.canvas.width / Math.max(1, rect.width);
-                const dprY = ctx.canvas.height / Math.max(1, rect.height);
-                const cssX = (m.a * x + m.c * y + m.e) / (dprX || 1);
-                const cssY = (m.b * x + m.d * y + m.f) / (dprY || 1);
-                const screenY = rect.top + cssY;
-                if (screenY >= 40 && screenY <= (window.innerHeight || 900) - 25) {
-                  onRightAxis = rect.width <= 200 || cssX >= rect.width * 0.58;
-                }
-              } else if (ctx.canvas.width >= 40 && ctx.canvas.height >= 80) {
-                // Detached/offscreen buffer canvas
-                const pxX = m.a * x + m.c * y + m.e;
-                onRightAxis = ctx.canvas.width <= 280 || pxX >= ctx.canvas.width * 0.58;
-              }
-            } else {
-              onRightAxis = true;
-            }
-
-            if (onRightAxis) {
-              if (isPillContrastText(ctx.fillStyle, ctx.globalAlpha)) {
-                sendCanvasPrice(p, 'canvas');
-              } else if (!clean.endsWith('00')) {
-                if (lastAxisPrice !== null && lastAxisPrice !== p && Math.abs(p - lastAxisPrice) / Math.max(p, 1e-6) < 0.025) {
-                  sendCanvasPrice(p, 'canvas2');
-                }
-                lastAxisPrice = p;
-              }
-            }
-          } catch (_) {}
-        };
-
-        const origFillText = proto.fillText;
-        proto.fillText = function (text, x, y, maxWidth) {
-          inspectDrawCall(this, text, x, y);
-          return maxWidth !== undefined
-            ? origFillText.call(this, text, x, y, maxWidth)
-            : origFillText.call(this, text, x, y);
-        };
-        if (proto.strokeText) {
-          const origStrokeText = proto.strokeText;
-          proto.strokeText = function (text, x, y, maxWidth) {
-            inspectDrawCall(this, text, x, y);
-            return maxWidth !== undefined
-              ? origStrokeText.call(this, text, x, y, maxWidth)
-              : origStrokeText.call(this, text, x, y);
-          };
-        }
-      };
-
-      if (window.CanvasRenderingContext2D) wrapCanvasProto(window.CanvasRenderingContext2D.prototype);
-      if (window.OffscreenCanvasRenderingContext2D) wrapCanvasProto(window.OffscreenCanvasRenderingContext2D.prototype);
-    } catch (_) {}
-  }
+  // Self-contained main-world page hook payload (serialized prior to outer obfuscation)
+  const PAGE_HOOKS_CODE = ${JSON.stringify(PAGE_HOOKS_IIFE_CODE)};
 
   // Inject into real page context AND verify execution (uses GM_addElement CSP bypass first, then <script>, then exportFunction/unsafeWindow fallback)
   function tryInjectPageScript() {
@@ -1000,7 +1003,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       if (pageWin && pageWin.__zad10sPageHooksInstalled) return true;
       const rootTarget = document.head || document.documentElement;
       if (!rootTarget) return false;
-      const codeStr = '(' + installRealPageHooks.toString() + ')();';
+      const codeStr = PAGE_HOOKS_CODE;
       if (typeof GM_addElement === 'function') {
         try {
           const el = GM_addElement(rootTarget, 'script', { textContent: codeStr });
@@ -1861,6 +1864,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
             if (!isLeaving) {
               licenseState.onlineUsersCount = Math.max(1, Number(resp.data.onlineUsersCount) || 1);
               licenseState.armedUsersCount = Math.max(0, Number(resp.data.armedUsersCount) || 0);
+              lastStaticHudKey = '';
               renderHud();
             }
             break;
@@ -3687,8 +3691,8 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
     }
 
     function evaluateProfitLockAfterTrade() {
-      // Profit Lock is explicitly disabled during Rapid 5s / 10s OTC Sniper Mode
-      if (!autoArmChecked || profitLockMode === 'OFF' || isRapidOtcActive()) return;
+      // Safety / Profit Lock applies across all timeframes (including 5s & 10s) unless explicitly cancelled (OFF)
+      if (!autoArmChecked || profitLockMode === 'OFF') return;
       const preset = PROFIT_LOCK_PRESETS[profitLockMode];
       if (!preset) return;
 
@@ -4111,9 +4115,36 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       return 10 + Math.max(0, realOnline - 1);
     }
 
+    function getAccountSummaryMeta() {
+      const memberName = String(licenseState.memberLabel || '').trim() || 'عضو معتمد';
+      const expStr = String(licenseState.expiryDate || '').trim();
+      const rawDays = Math.max(0, Math.round(Number(licenseState.daysLeft) || 0));
+      const isLifetime = rawDays >= 3650 || (expStr >= '2099-01-01');
+      const daysLabel = isLifetime
+        ? 'دائم ✓'
+        : rawDays === 0
+        ? 'ينتهي اليوم'
+        : ('متبقي ' + rawDays + ' يوم');
+      const daysShort = isLifetime ? 'دائم ✓' : (rawDays + ' يوم');
+      const daysColor = isLifetime || rawDays > 5 ? '#34d399' : rawDays > 1 ? '#fbbf24' : '#f87171';
+      const daysBg = isLifetime || rawDays > 5
+        ? 'rgba(16,185,129,0.16)'
+        : rawDays > 1
+        ? 'rgba(245,158,11,0.16)'
+        : 'rgba(239,68,68,0.18)';
+      const daysBorder = isLifetime || rawDays > 5
+        ? 'rgba(52,211,153,0.48)'
+        : rawDays > 1
+        ? 'rgba(251,191,36,0.52)'
+        : 'rgba(248,113,113,0.55)';
+      const expiryTooltip = expStr ? ('تاريخ الانتهاء: ' + expStr) : 'اشتراك مفعل';
+      return { memberName, daysLabel, daysShort, daysColor, daysBg, daysBorder, expiryTooltip };
+    }
+
     function buildOnlineBadgeHtml(small) {
       const n = getOnlineDisplayNum();
-      return \`<span id="zad-10s-online-num" style="display:inline-flex;align-items:center;justify-content:center;padding:\${small ? '0 4.5px' : '0.5px 5px'};border-radius:4px;background:rgba(16,185,129,0.22);border:1px solid rgba(52,211,153,0.55);color:#6ee7b7;font-family:monospace;font-size:\${small ? '8.2px' : '8.8px'};font-weight:900;font-variant-numeric:tabular-nums;line-height:1.35;">\${n}</span>\`;
+      const label = small ? ('👥 ' + n) : ('👥 ' + n + ' متصل');
+      return \`<span id="zad-10s-online-num" title="عدد المتصلين الآن بالروبوت: \${n}" style="display:inline-flex;align-items:center;justify-content:center;gap:2px;flex-shrink:0;white-space:nowrap;padding:\${small ? '0.5px 4.5px' : '1px 6px'};border-radius:4px;background:rgba(16,185,129,0.22);border:1px solid rgba(52,211,153,0.6);color:#6ee7b7;font-family:monospace;font-size:\${small ? '8px' : '8.8px'};font-weight:900;font-variant-numeric:tabular-nums;line-height:1.35;">\${label}</span>\`;
     }
 
     function renderHud() {
@@ -4217,8 +4248,18 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         const recentMinRes = !activeTrade && lastTradeResult && (Date.now() - lastTradeResult.atMs < 3200) ? lastTradeResult : null;
         const suitDotColor = pairSuitability.status === 'GOOD' ? '#10b981' : pairSuitability.status === 'BAD' ? '#ef4444' : '#f59e0b';
         const suitDotHtml = \`<span id="zad-10s-min-dot" title="\${esc(pairSuitability.badge)}" style="display:inline-block;width:8px;height:8px;border-radius:999px;flex-shrink:0;background:\${suitDotColor};box-shadow:0 0 6px \${suitDotColor};"></span>\`;
+        const acctMeta = getAccountSummaryMeta();
+        const onlineDisplayNum = getOnlineDisplayNum();
         const headerOnlineBadgeSmall = buildOnlineBadgeHtml(true);
         const headerOnlineBadgeFull = buildOnlineBadgeHtml(false);
+        const minAccountTopRow = \`
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;padding-bottom:3px;border-bottom:1px solid rgba(30,41,59,0.9);font-size:8px;">
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#cbd5e1;">👤 <b style="color:#fbbf24;">\${esc(acctMeta.memberName)}</b></span>
+            <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+              <span style="color:\${acctMeta.daysColor};font-weight:900;white-space:nowrap;">\${esc(acctMeta.daysShort)}</span>
+              <span style="padding:0 4px;border-radius:3px;background:rgba(16,185,129,0.18);border:1px solid rgba(52,211,153,0.45);color:#6ee7b7;font-family:monospace;font-weight:900;white-space:nowrap;">👥 \${onlineDisplayNum} متصل</span>
+            </div>
+          </div>\`;
         let minimizedBodyHtml = '';
         if (activeTrade) {
           const minRemMs = Math.max(0, activeTrade.endsAtMs - Date.now());
@@ -4228,6 +4269,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           const minIsCall = activeTrade.direction === 'CALL';
           minimizedBodyHtml = \`
             <div id="zad-10s-min-body" style="padding:5px 7px;display:flex;flex-direction:column;gap:4px;cursor:move;touch-action:none;">
+              \${minAccountTopRow}
               <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;gap:4px;">
                 <span style="font-weight:900;color:\${minIsCall ? '#34d399' : '#f87171'};white-space:nowrap;">\${minIsCall ? '🟢 صعود' : '🔴 هبوط'}</span>
                 <span style="display:inline-flex;align-items:center;gap:4px;min-width:0;color:#38bdf8;font-family:monospace;font-weight:800;"><span style="display:inline-flex;align-items:center;">\${suitDotHtml}</span><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">\${esc(activeTrade.pair)} · $\${activeTrade.stake}</span></span>
@@ -4242,6 +4284,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           const isMinLoss = recentMinRes.status === 'LOSS';
           minimizedBodyHtml = \`
             <div id="zad-10s-min-body" style="padding:5px 7px;display:flex;flex-direction:column;gap:4px;cursor:move;touch-action:none;">
+              \${minAccountTopRow}
               <div style="padding:5px 7px;border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:6px;background:\${isMinWin ? 'rgba(16,185,129,0.2)' : isMinLoss ? 'rgba(239,68,68,0.2)' : 'rgba(148,163,184,0.18)'};border:1.5px solid \${isMinWin ? '#10b981' : isMinLoss ? '#ef4444' : '#64748b'};">
                 <span style="font-weight:900;font-size:10.5px;color:\${isMinWin ? '#6ee7b7' : isMinLoss ? '#fca5a5' : '#e2e8f0'};white-space:nowrap;">
                   \${isMinWin ? '✅ نجاح' : isMinLoss ? '❌ خسارة' : '⚖️ تعادل'}
@@ -4253,6 +4296,7 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         } else {
           minimizedBodyHtml = \`
             <div id="zad-10s-min-body" style="padding:5px 7px;display:flex;flex-direction:column;gap:4px;cursor:move;touch-action:none;">
+              \${minAccountTopRow}
               <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;gap:4px;">
                 <span style="display:inline-flex;align-items:center;gap:4px;min-width:0;color:#38bdf8;font-family:monospace;font-weight:800;">\${suitDotHtml}<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">\${esc(openPairName || 'الشارت')}</span></span>
                 <span style="color:#fbbf24;font-family:monospace;font-weight:900;font-variant-numeric:tabular-nums;white-space:nowrap;">\${latestPrice !== null ? latestPrice : '...'}</span>
@@ -4283,11 +4327,11 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           }
           lastStaticHudKey = nextLockKey;
           root.innerHTML = \`
-            <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#072152 0%,#0d3a8a 100%);border-bottom:1px solid rgba(56,189,248,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:5px;">
-              <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;" dir="ltr">
+            <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#072152 0%,#0d3a8a 100%);border-bottom:1px solid rgba(56,189,248,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:4px;">
+              <div style="display:flex;align-items:center;gap:4px;min-width:0;flex:1;" dir="ltr">
                 <span style="color:#7dd3fc;font-size:11px;line-height:1;opacity:0.8;letter-spacing:-1px;flex-shrink:0;" title="اسحب لتحريك الروبوت">⠿</span>
-                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="font-size:8.8px;font-weight:900;color:#fbbf24;font-family:monospace;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;">\${BRAND_SITE}</a>
-                <span style="font-size:8.5px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;">· v\${BOT_VERSION}</span>
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="font-size:8.2px;font-weight:900;color:#fbbf24;font-family:monospace;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;">\${BRAND_SITE}</a>
+                <span style="font-size:8px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;flex-shrink:0;">v\${BOT_VERSION}</span>
                 \${headerOnlineBadgeSmall}
               </div>
               <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;touch-action:manipulation;">\${minimized ? '+' : '−'}</button>
@@ -4398,11 +4442,11 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                </div>\`;
 
           root.innerHTML = \`
-            <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#092452 0%,#0f3575 100%);border-bottom:1px solid rgba(56,189,248,0.4);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:5px;">
-              <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;" dir="ltr">
+            <div id="zad-10s-hdr" style="padding:7px 8px;background:linear-gradient(135deg,#092452 0%,#0f3575 100%);border-bottom:1px solid rgba(56,189,248,0.4);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:4px;">
+              <div style="display:flex;align-items:center;gap:4px;min-width:0;flex:1;" dir="ltr">
                 <span style="color:#7dd3fc;font-size:11px;line-height:1;opacity:0.8;letter-spacing:-1px;flex-shrink:0;" title="اسحب لتحريك الروبوت">⠿</span>
-                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="font-size:9px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;">\${BRAND_SITE}</a>
-                <span style="font-size:8.6px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;">· v\${BOT_VERSION}</span>
+                <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="font-size:8.2px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.3px;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;">\${BRAND_SITE}</a>
+                <span style="font-size:8px;font-weight:800;color:#bae6fd;font-family:monospace;white-space:nowrap;flex-shrink:0;">v\${BOT_VERSION}</span>
                 \${headerOnlineBadgeSmall}
               </div>
               <button id="zad-10s-btn-min" style="padding:2px 7px;border-radius:4px;border:1px solid rgba(147,197,253,0.45);background:rgba(15,23,42,0.5);color:#e0f2fe;font-size:9px;font-weight:800;cursor:pointer;flex-shrink:0;touch-action:manipulation;">\${minimized ? '+' : '−'}</button>
@@ -4492,6 +4536,8 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
             applyDragTransform();
             if (Date.now() - licenseState.lastVerifiedAtMs > 20000) {
               verifyLicenseNow(false);
+            } else if (Date.now() - licenseState.lastPresenceAtMs > 10000) {
+              sendPresenceHeartbeat(false);
             }
           };
           return;
@@ -4500,18 +4546,18 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         root.style.borderColor = 'rgba(245,158,11,0.88)';
 
         root.innerHTML = \`
-          <div id="zad-10s-hdr" style="padding:7px 7px;background:linear-gradient(135deg,#2d1202 0%,#0f172a 68%,#082f49 100%);border-bottom:1.5px solid rgba(251,191,36,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:4px;">
+          <div id="zad-10s-hdr" style="padding:6px 7px;background:linear-gradient(135deg,#2d1202 0%,#0f172a 68%,#082f49 100%);border-bottom:1.5px solid rgba(251,191,36,0.55);display:flex;justify-content:space-between;align-items:center;cursor:grab;touch-action:none;user-select:none;gap:4px;">
             <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
               <span style="color:#fbbf24;font-size:11px;line-height:1;opacity:0.78;flex-shrink:0;" title="اسحب لتحريك الروبوت">⠿</span>
               <span style="width:7px;height:7px;border-radius:999px;background:\${autoArmChecked && isRunning ? '#10b981' : '#f59e0b'};box-shadow:0 0 6px \${autoArmChecked && isRunning ? '#10b981' : '#f59e0b'};flex-shrink:0;"></span>
-              <div style="min-width:0;line-height:1.2;">
-                <div style="font-size:11px;font-weight:900;color:#ffffff;letter-spacing:0.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:4px;">
-                  <span>\${BRAND_TITLE}</span>
-                  <span style="padding:0 4px;border-radius:3px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.45);color:#fbbf24;font-family:monospace;font-size:8.2px;font-weight:800;">v\${BOT_VERSION}</span>
-                  \${headerOnlineBadgeSmall}
+              <div style="min-width:0;flex:1;line-height:1.25;">
+                <div style="font-size:10.5px;font-weight:900;color:#ffffff;letter-spacing:0.15px;display:flex;align-items:center;gap:4px;flex-wrap:nowrap;">
+                  <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">\${BRAND_TITLE}</span>
+                  <span style="padding:0 4px;border-radius:3px;background:rgba(251,191,36,0.18);border:1px solid rgba(251,191,36,0.45);color:#fbbf24;font-family:monospace;font-size:8px;font-weight:800;flex-shrink:0;">v\${BOT_VERSION}</span>
                 </div>
-                <div style="display:flex;align-items:center;">
-                  <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="display:inline-block;font-size:8.6px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.4px;white-space:nowrap;text-decoration:none;cursor:pointer;-webkit-user-drag:none;" dir="ltr">\${BRAND_SITE}</a>
+                <div style="display:flex;align-items:center;gap:5px;margin-top:1.5px;">
+                  <a id="zad-10s-site-hdr-link" href="\${BRAND_SITE_URL}" target="_blank" rel="noopener noreferrer" draggable="false" style="display:inline-block;font-size:8px;font-weight:900;color:#fbbf24;font-family:monospace;letter-spacing:0.3px;white-space:nowrap;text-decoration:none;cursor:pointer;-webkit-user-drag:none;flex-shrink:0;" dir="ltr">\${BRAND_SITE}</a>
+                  \${headerOnlineBadgeSmall}
                 </div>
               </div>
             </div>
@@ -4523,6 +4569,27 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           </div>
           \${minimized ? minimizedBodyHtml : \`
             <div style="padding:4.5px 6px;display:flex;flex-direction:column;gap:3.5px;">
+              <!-- Account Info Strip Directly Below Header: Member Name + Remaining Days + Live Connected Users -->
+              <div id="zad-10s-account-strip" style="padding:4px 6px;background:linear-gradient(90deg,rgba(15,23,42,0.98),rgba(9,13,22,0.96));border:1px solid #1e293b;border-radius:6px;display:flex;flex-direction:column;gap:2.5px;font-size:8.6px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:5px;">
+                  <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:3px;">
+                    <span style="color:#94a3b8;flex-shrink:0;">👤 العضو:</span>
+                    <strong id="zad-10s-member-name" style="color:#fbbf24;">\${esc(acctMeta.memberName)}</strong>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:3.5px;flex-shrink:0;">
+                    <span id="zad-10s-days-badge" title="\${esc(acctMeta.expiryTooltip)}" style="padding:1px 5px;border-radius:4px;background:\${acctMeta.daysBg};border:1px solid \${acctMeta.daysBorder};color:\${acctMeta.daysColor};font-weight:900;font-size:7.8px;white-space:nowrap;">⏳ \${esc(acctMeta.daysLabel)}</span>
+                    <button id="zad-10s-key-quick-btn" title="بيانات المفتاح والإعدادات" style="padding:1px 4px;border-radius:4px;border:1px solid #334155;background:#1e293b;color:#38bdf8;font-size:8px;font-weight:800;cursor:pointer;touch-action:manipulation;">🔑</button>
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;padding-top:2px;border-top:1px dashed rgba(51,65,85,0.65);font-size:8px;">
+                  <span style="color:#94a3b8;display:inline-flex;align-items:center;gap:3.5px;">
+                    <span style="width:6px;height:6px;border-radius:999px;background:#10b981;box-shadow:0 0 5px #10b981;display:inline-block;flex-shrink:0;"></span>
+                    <span>عدد المتصلين الآن:</span>
+                  </span>
+                  <span id="zad-10s-online-pill" style="padding:0.5px 5.5px;border-radius:4px;background:rgba(16,185,129,0.18);border:1px solid rgba(52,211,153,0.5);color:#6ee7b7;font-weight:900;font-family:monospace;white-space:nowrap;">👥 \${onlineDisplayNum} متصل</span>
+                </div>
+              </div>
+
               <div style="background:#0f172a;border:1px solid #1e293b;border-radius:6px;padding:3.5px 6px;display:flex;flex-direction:column;gap:2.5px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;font-size:9px;">
                   <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
@@ -4611,8 +4678,8 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 <button id="zad-10s-toggle-run" style="padding:3px 5px;border-radius:6px;border:1px solid \${isRunning ? 'rgba(16,185,129,0.55)' : '#334155'};font-weight:800;font-size:8px;cursor:pointer;background:\${isRunning ? 'rgba(16,185,129,0.14)' : '#1e293b'};color:\${isRunning ? '#6ee7b7' : '#cbd5e1'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                   \${isRunning ? '▶️ تحليل الشارت 24/7' : '⏸️ متوقف مؤقتاً'}
                 </button>
-                <button id="zad-10s-lock-cycle" title="\${isRapidOtcActive() ? 'قفل الأرباح ملغى تلقائياً في وضع القنص (5ث/10ث) للعمل بلا توقف' : 'اضغط للتبديل بين أوضاع قفل الأرباح التلقائي (بدون مبلغ)'}" style="padding:3px 5px;border-radius:6px;cursor:pointer;background:\${isRapidOtcActive() ? 'rgba(56,189,248,0.12)' : (profitLockMode === 'OFF' ? '#0f172a' : 'rgba(16,185,129,0.1)')};border:1px solid \${isRapidOtcActive() ? 'rgba(56,189,248,0.45)' : (profitLockMode === 'OFF' ? '#1e293b' : 'rgba(16,185,129,0.45)')};font-size:8px;font-weight:800;color:\${isRapidOtcActive() ? '#7dd3fc' : (profitLockMode === 'OFF' ? '#94a3b8' : '#6ee7b7')};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                  \${isRapidOtcActive() ? '🔓 القفل ملغى (قنص ♾️)' : ('🔒 ' + PROFIT_LOCK_PRESETS[profitLockMode].short + (profitLockMode === 'OFF' ? '' : (' (' + (sessionNetUnits > 0 ? '+' + sessionNetUnits : sessionNetUnits) + ')')))}
+                <button id="zad-10s-lock-cycle" title="\${profitLockMode === 'OFF' ? 'القفل ملغى (عمل مستمر بلا توقف) — اضغط لتفعيل قفل الأمان لفريم 5ث و 10ث وجميع الفريمات' : 'قفل الأمان والأرباح التلقائي (يعمل على 5ث و 10ث) — اضغط للتبديل أو إلغاء القفل'}" style="padding:3px 5px;border-radius:6px;cursor:pointer;background:\${profitLockMode === 'OFF' ? 'rgba(56,189,248,0.12)' : 'rgba(16,185,129,0.1)'};border:1px solid \${profitLockMode === 'OFF' ? 'rgba(56,189,248,0.45)' : 'rgba(16,185,129,0.45)'};font-size:8px;font-weight:800;color:\${profitLockMode === 'OFF' ? '#7dd3fc' : '#6ee7b7'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  \${profitLockMode === 'OFF' ? '🔓 القفل ملغى (♾️)' : ('🔒 ' + PROFIT_LOCK_PRESETS[profitLockMode].short + ' (' + (sessionNetUnits > 0 ? '+' + sessionNetUnits : sessionNetUnits) + ')')}
                 </button>
               </div>
 
@@ -4625,9 +4692,14 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                     </div>
                     <button id="zad-10s-dismiss-lock" title="إغلاق التنبيه" style="border:none;background:transparent;color:#cbd5e1;font-size:10px;cursor:pointer;padding:0 2px;flex-shrink:0;">✕</button>
                   </div>
-                  <button id="zad-10s-unlock-restart" style="width:100%;padding:4px 6px;border-radius:5px;border:1px solid #fbbf24;background:linear-gradient(90deg,#f59e0b,#eab308);color:#020617;font-weight:900;font-size:8.5px;cursor:pointer;">
-                    🔓 فك القفل وإعادة العمل من جديد
-                  </button>
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+                    <button id="zad-10s-unlock-restart" style="width:100%;padding:4px 5px;border-radius:5px;border:1px solid #fbbf24;background:linear-gradient(90deg,#f59e0b,#eab308);color:#020617;font-weight:900;font-size:8px;cursor:pointer;">
+                      🔓 فك القفل وإعادة العمل
+                    </button>
+                    <button id="zad-10s-disable-lock-resume" style="width:100%;padding:4px 5px;border-radius:5px;border:1px solid #38bdf8;background:rgba(14,165,233,0.22);color:#bae6fd;font-weight:900;font-size:8px;cursor:pointer;">
+                      ♾️ إلغاء القفل والمواصلة
+                    </button>
+                  </div>
                 </div>\` : ''}
 
               \${centerHtml}
@@ -4753,15 +4825,13 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 <span style="color:#fbbf24;font-family:monospace;font-weight:800;" dir="ltr">\${compEnabled ? ladderText : '$' + baseStakeUsd + ' (ثابت)'}</span>
               </div>
               <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span style="color:#cbd5e1;">قفل الأرباح التلقائي:</span>
-                \${isRapidOtcActive()
-                  ? '<span style="color:#7dd3fc;font-weight:800;font-size:8.5px;">🔓 ملغى تلقائياً (قنص ♾️)</span>'
-                  : \`<select id="zad-10s-sel-lock" style="background:#020617;color:#6ee7b7;border:1px solid #334155;border-radius:4px;padding:2px 4px;font-size:9px;">
-                  <option value="BALANCED" \${profitLockMode === 'BALANCED' ? 'selected' : ''}>متوازن (+5 صافي + قفل متحرك)</option>
-                  <option value="FAST" \${profitLockMode === 'FAST' ? 'selected' : ''}>سريع (+3 صافي + قفل متحرك)</option>
-                  <option value="TRAILING" \${profitLockMode === 'TRAILING' ? 'selected' : ''}>مفتوح بحماية القمة</option>
-                  <option value="OFF" \${profitLockMode === 'OFF' ? 'selected' : ''}>معطّل (يدوي)</option>
-                </select>\`}
+                <span style="color:#cbd5e1;">قفل الأمان والأرباح (5ث/10ث+):</span>
+                <select id="zad-10s-sel-lock" style="background:#020617;color:#6ee7b7;border:1px solid #334155;border-radius:4px;padding:2px 4px;font-size:9px;">
+                  <option value="BALANCED" \${profitLockMode === 'BALANCED' ? 'selected' : ''}>🔒 متوازن (+5 صافي + قفل متحرك)</option>
+                  <option value="FAST" \${profitLockMode === 'FAST' ? 'selected' : ''}>🔒 سريع (+3 صافي + قفل متحرك)</option>
+                  <option value="TRAILING" \${profitLockMode === 'TRAILING' ? 'selected' : ''}>🔒 مفتوح بحماية القمة</option>
+                  <option value="OFF" \${profitLockMode === 'OFF' ? 'selected' : ''}>🔓 إلغاء القفل (عمل مستمر بلا توقف)</option>
+                </select>
               </div>
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <span style="color:#cbd5e1;">قنص OTC متتابع (5ث/10ث):</span>
@@ -4827,7 +4897,6 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
             if (SUPPORTED_TF.includes(nextTf)) {
               timeframeSec = nextTf;
               lastEntered10sBucket = -1;
-              if (isRapidOtcActive()) sessionLockNotice = null;
               writeStore('timeframeSec', timeframeSec);
               rebuildMicroBars();
               ensure10sExpiryOnQuotex();
@@ -4882,7 +4951,6 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
                 entryTiming = 'INSTANT';
                 writeStore('entryTiming', 'INSTANT');
               }
-              sessionLockNotice = null;
               cooldownUntilMs = 0;
               if (pendingCompAtMs > Date.now() + 350) pendingCompAtMs = Date.now() + 320;
             }
@@ -4917,6 +4985,8 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       if (bTools) bTools.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; showTools = !showTools; if (showTools) showSettings = false; renderHud(); };
       const bSet = root.querySelector('#zad-10s-btn-set');
       if (bSet) bSet.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; showSettings = !showSettings; if (showSettings) showTools = false; renderHud(); };
+      const bKeyQuick = root.querySelector('#zad-10s-key-quick-btn');
+      if (bKeyQuick) bKeyQuick.onclick = () => { clearHudPointerDown(); lastHudTouchAtMs = 0; showSettings = !showSettings; if (showSettings) showTools = false; renderHud(); };
       const bRapid = root.querySelector('#zad-10s-rapid-btn');
       if (bRapid) bRapid.onclick = () => {
         lastHudTouchAtMs = 0;
@@ -4933,7 +5003,6 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           entryTiming = 'INSTANT';
           writeStore('entryTiming', 'INSTANT');
           lastEntered10sBucket = -1;
-          sessionLockNotice = null;
           cooldownUntilMs = 0;
           if (pendingCompAtMs > Date.now() + 350) pendingCompAtMs = Date.now() + 320;
         }
@@ -4945,7 +5014,6 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         rapidOtcMode = true;
         entryTiming = 'INSTANT';
         lastEntered10sBucket = -1;
-        sessionLockNotice = null;
         cooldownUntilMs = 0;
         writeStore('timeframeSec', sec);
         writeStore('rapidOtcMode', true);
@@ -4963,13 +5031,9 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
       const bLockCycle = root.querySelector('#zad-10s-lock-cycle');
       if (bLockCycle) bLockCycle.onclick = () => {
         lastHudTouchAtMs = 0;
-        if (isRapidOtcActive()) {
-          sessionLockNotice = null;
-          renderHud();
-          return;
-        }
         const idx = PROFIT_LOCK_ORDER.indexOf(profitLockMode);
         profitLockMode = PROFIT_LOCK_ORDER[(idx + 1) % PROFIT_LOCK_ORDER.length];
+        if (profitLockMode === 'OFF') sessionLockNotice = null;
         writeStore('profitLockMode', profitLockMode);
         renderHud();
       };
@@ -4984,6 +5048,26 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
         lastHudTouchAtMs = 0;
         const trusted = !ev || ev.isTrusted !== false;
         if (!trusted) return;
+        resetArmedSessionCounters();
+        compStep = 0;
+        compRetryCount = 0;
+        pendingCompAtMs = 0;
+        cooldownUntilMs = 0;
+        isRunning = true;
+        writeStore('isRunning', true);
+        autoArmChecked = true;
+        autoArmUserConfirmed = true;
+        applyStakeToQuotex(baseStakeUsd);
+        playBeep('open');
+        renderHud();
+      };
+      const bDisableLockResume = root.querySelector('#zad-10s-disable-lock-resume');
+      if (bDisableLockResume) bDisableLockResume.onclick = (ev) => {
+        lastHudTouchAtMs = 0;
+        const trusted = !ev || ev.isTrusted !== false;
+        if (!trusted) return;
+        profitLockMode = 'OFF';
+        writeStore('profitLockMode', 'OFF');
         resetArmedSessionCounters();
         compStep = 0;
         compRetryCount = 0;
@@ -5057,7 +5141,6 @@ export function buildTenSecondsOtcRobotScript(opts: TenSecondsConfigOptions = {}
           if (SUPPORTED_TF.includes(nextTf)) {
             timeframeSec = nextTf;
             lastEntered10sBucket = -1;
-            if (isRapidOtcActive()) sessionLockNotice = null;
             writeStore('timeframeSec', timeframeSec);
             rebuildMicroBars();
             ensure10sExpiryOnQuotex();

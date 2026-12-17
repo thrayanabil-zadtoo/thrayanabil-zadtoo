@@ -84,8 +84,12 @@ import {
   sanitizeLegacyContactLinks
 } from './types/platformConfig';
 import {
+  type GoogleSiteUser,
   subscribeFirebaseAdminAuth,
+  subscribeSiteGoogleAuth,
   signInAdminWithGoogle,
+  signInWithGoogleSiteAccount,
+  signOutGoogleSiteAccount,
   signOutFirebaseAdmin,
   canWriteFirestoreAsAdmin,
   getCurrentFirebaseIdToken,
@@ -443,6 +447,7 @@ export default function App() {
   const [loginPassword, setLoginPassword] = useState<string>('');
   const [loginError, setLoginError] = useState<string>('');
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
+  const [siteGoogleUser, setSiteGoogleUser] = useState<GoogleSiteUser | null>(null);
 
   const getAdminHeaders = (tokenOverride?: string, includeJson = true): Record<string, string> => {
     const tok = tokenOverride ?? adminTokenRef.current;
@@ -661,7 +666,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    return subscribeFirebaseAdminAuth((isFbAdmin) => {
+    const unsubAdmin = subscribeFirebaseAdminAuth((isFbAdmin) => {
       setIsFirebaseAdmin(isFbAdmin);
       if (isFbAdmin) {
         ensureExpressAdminToken().then((tok) => {
@@ -671,6 +676,17 @@ export default function App() {
         hasSyncedCloudToServerRef.current = false;
       }
     });
+    const unsubSite = subscribeSiteGoogleAuth((user) => {
+      setSiteGoogleUser(user);
+      if (user) {
+        if (user.displayName) setRegName((prev) => prev || user.displayName);
+        if (user.email) setRegEmail((prev) => prev || user.email);
+      }
+    });
+    return () => {
+      unsubAdmin();
+      unsubSite();
+    };
   }, []);
 
   const checkAdminAuthStatus = async (tokOverride?: string) => {
@@ -1417,68 +1433,117 @@ export default function App() {
     }
   };
 
-  const handleGoogleAdminLogin = async (): Promise<{ ok: boolean; error?: string; email?: string }> => {
+  const handleSiteGoogleLogin = async (openPortalOnMember = false): Promise<{ ok: boolean; error?: string; email?: string }> => {
     setLoginError('');
+    setMemberLookupError('');
     setIsGoogleLoggingIn(true);
     try {
-      const result = await signInAdminWithGoogle();
-      if (!result.ok) {
-        const errMsg = result.error || 'تعذر تسجيل الدخول بحساب المشرف عبر Google.';
+      const res = await signInWithGoogleSiteAccount();
+      if (!res.ok || !res.user) {
+        const errMsg = res.error || 'تعذر تسجيل الدخول بحساب Google.';
         setLoginError(errMsg);
+        setMemberLookupError(errMsg);
         return { ok: false, error: errMsg };
       }
-      setIsFirebaseAdmin(true);
-      setShowLoginModal(false);
-      const localExistingSubs = [...subscribersRef.current];
-      const exchangedTok = await ensureExpressAdminToken();
-      await loadFromCloudFirestoreFallback();
 
-      let cloudWriteError = '';
-      if (localExistingSubs.length > 0) {
-        const mergedMap = new Map<string, VipSubscriber>();
-        for (const s of [...localExistingSubs, ...subscribersRef.current]) {
-          if (s && s.id && !deletedSubscriberIdsRef.current.has(s.id)) {
-            mergedMap.set(s.id, s);
+      setSiteGoogleUser(res.user);
+      if (res.user.displayName) setRegName((prev) => prev || res.user!.displayName);
+      if (res.user.email) setRegEmail((prev) => prev || res.user!.email);
+
+      // If this Google account belongs to Admin, automatically elevate full Admin permissions
+      if (res.user.isAdmin) {
+        setIsFirebaseAdmin(true);
+        setShowLoginModal(false);
+        const localExistingSubs = [...subscribersRef.current];
+        const exchangedTok = await ensureExpressAdminToken();
+        await loadFromCloudFirestoreFallback();
+
+        let cloudWriteError = '';
+        if (localExistingSubs.length > 0) {
+          const mergedMap = new Map<string, VipSubscriber>();
+          for (const s of [...localExistingSubs, ...subscribersRef.current]) {
+            if (s && s.id && !deletedSubscriberIdsRef.current.has(s.id)) {
+              mergedMap.set(s.id, s);
+            }
+          }
+          const mergedAll = Array.from(mergedMap.values());
+          setSubscribers(mergedAll);
+          try {
+            const saved = await saveCloudSubscribers(mergedAll);
+            if (!saved) {
+              cloudWriteError = 'تم تسجيل الدخول عبر Google لكن تعذر حفظ المفاتيح في Firestore.';
+            } else {
+              await syncSubscribersToRobotLicenses(mergedAll);
+            }
+          } catch (fsErr: any) {
+            const rawMsg = String(fsErr?.message || '');
+            const isPermDenied = rawMsg.includes('Missing or insufficient permissions') || rawMsg.includes('permission-denied');
+            cloudWriteError = isPermDenied
+              ? (res.user.tokenHasEmailClaim === false
+                  ? `تم التحقق من (${res.user.email}) عبر Google، لكن Firebase Auth لم يضمّن البريد داخل رمز الجلسة (ID Token) بسبب إعداد "حسابات متعددة لنفس البريد" — فعّل "ربط الحسابات بنفس البريد / One account per email" في Firebase Console > Authentication > Settings ثم أعد الربط.`
+                  : `تم اختيار (${res.user.email}) لكن قواعد Firestore رفضت الكتابة (Missing or insufficient permissions).`)
+              : (rawMsg || 'تعذر حفظ المفاتيح في سحابة Firestore.');
           }
         }
-        const mergedAll = Array.from(mergedMap.values());
-        setSubscribers(mergedAll);
+
+        if (exchangedTok) {
+          await syncCloudSubscribersToServer(exchangedTok);
+        }
+        await fetchSignals(exchangedTok || undefined);
+
+        if (cloudWriteError) {
+          setIsFirebaseAdmin(false);
+          setLoginError(cloudWriteError);
+          return { ok: false, error: cloudWriteError, email: res.user.email };
+        }
+        return { ok: true, email: res.user.email };
+      }
+
+      // Standard Visitor / Member Google Login: verify token on server and link matching VIP membership if present
+      if (res.idToken) {
         try {
-          const saved = await saveCloudSubscribers(mergedAll);
-          if (!saved) {
-            cloudWriteError = 'تم تسجيل الدخول عبر Google لكن تعذر حفظ المفاتيح في Firestore.';
-          } else {
-            await syncSubscribersToRobotLicenses(mergedAll);
+          const memberResp = await fetch('/api/member/google-auth', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken: res.idToken })
+          });
+          const ct = memberResp.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const memberData = await memberResp.json().catch(() => ({}));
+            if (memberResp.ok && memberData?.ok && memberData.subscriber?.id) {
+              localStorage.setItem('zad_vip_member_id', memberData.subscriber.id);
+              setCurrentMemberId(memberData.subscriber.id);
+              setSubscribers((prev) => [
+                memberData.subscriber,
+                ...prev.filter((s) => s.id !== memberData.subscriber.id)
+              ]);
+            } else if (memberResp.status === 403 && memberData?.error) {
+              setMemberLookupError(memberData.error);
+              setLoginError(memberData.error);
+              return { ok: false, error: memberData.error };
+            }
           }
-        } catch (fsErr: any) {
-          const rawMsg = String(fsErr?.message || '');
-          const isPermDenied = rawMsg.includes('Missing or insufficient permissions') || rawMsg.includes('permission-denied');
-          cloudWriteError = isPermDenied
-            ? (result.tokenHasEmailClaim === false
-                ? `تم التحقق من (${result.email}) عبر Google، لكن Firebase Auth لم يضمّن البريد داخل رمز الجلسة (ID Token) بسبب إعداد "حسابات متعددة لنفس البريد" — فعّل "ربط الحسابات بنفس البريد / One account per email" في Firebase Console > Authentication > Settings ثم أعد الربط.`
-                : `تم اختيار (${result.email}) لكن قواعد Firestore رفضت الكتابة (Missing or insufficient permissions).`)
-            : (rawMsg || 'تعذر حفظ المفاتيح في سحابة Firestore.');
-        }
+        } catch (_e) {}
       }
 
-      if (exchangedTok) {
-        await syncCloudSubscribersToServer(exchangedTok);
+      setShowLoginModal(false);
+      if (openPortalOnMember) {
+        setShowMemberPortalModal(true);
       }
-      await fetchSignals(exchangedTok || undefined);
-
-      if (cloudWriteError) {
-        setIsFirebaseAdmin(false);
-        setLoginError(cloudWriteError);
-        return { ok: false, error: cloudWriteError, email: result.email };
-      }
-      return { ok: true, email: result.email };
+      return { ok: true, email: res.user.email };
     } catch (err: any) {
       const errMsg = err?.message || 'حدث خطأ أثناء تسجيل الدخول عبر Google.';
       setLoginError(errMsg);
+      setMemberLookupError(errMsg);
       return { ok: false, error: errMsg };
     } finally {
       setIsGoogleLoggingIn(false);
     }
+  };
+
+  const handleSiteGoogleLogout = async () => {
+    setSiteGoogleUser(null);
+    await signOutGoogleSiteAccount();
   };
 
   const handleAdminLogout = () => {
@@ -3876,10 +3941,16 @@ export default function App() {
           }
         }}
         isAdmin={effectiveIsAdmin}
+        googleUser={siteGoogleUser}
         onOpenLogin={() => {
           checkAdminAuthStatus();
           setShowLoginModal(true);
         }}
+        onOpenMemberPortal={() => {
+          setMemberLookupError('');
+          setShowMemberPortalModal(true);
+        }}
+        onGoogleLogout={handleSiteGoogleLogout}
         onOpenAbout={() => setAboutContactType('about')}
         onOpenContact={() => setAboutContactType('contact')}
       />
@@ -3975,6 +4046,8 @@ export default function App() {
           plans={platformPlans}
           contactLinks={platformContactLinks}
           telegramLink={platformContactLinks.telegramChannelUrl}
+          googleUser={siteGoogleUser}
+          onGoogleSignIn={() => handleSiteGoogleLogin(false)}
         />
       )}
 
@@ -7261,7 +7334,7 @@ export default function App() {
               isAdmin={effectiveIsAdmin}
               isFirebaseAdmin={isFirebaseAdmin}
               onDeleteSubscriber={handleDeleteSubscriber}
-              onGoogleAdminLogin={handleGoogleAdminLogin}
+              onGoogleAdminLogin={() => handleSiteGoogleLogin(false)}
               isGoogleLoggingIn={isGoogleLoggingIn}
               onOpenLoginModal={() => {
                 checkAdminAuthStatus();
@@ -9853,8 +9926,41 @@ export default function App() {
 
             {!currentMember ? (
               <div className="space-y-4">
+                {siteGoogleUser ? (
+                  <div className="p-3 bg-emerald-950/40 border border-emerald-500/40 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="text-emerald-200">
+                      ✅ مسجل حالياً عبر Google: <strong dir="ltr">{siteGoogleUser.email}</strong>
+                      <span className="block text-[11px] text-slate-400 mt-0.5">
+                        لم نجد عضوية VIP مرتبطة بهذا البريد بعد — يمكنك الاشتراك الآن أو ربط عضويتك الحالية أدناه.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleSiteGoogleLogout}
+                      className="px-2.5 py-1 text-[11px] font-bold text-rose-300 bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/40 rounded cursor-pointer"
+                    >
+                      خروج Google
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSiteGoogleLogin(true)}
+                    disabled={isGoogleLoggingIn}
+                    className="w-full py-2.5 px-4 text-xs sm:text-sm font-bold text-slate-900 bg-white hover:bg-slate-100 rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60 shadow"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                      <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                      <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                    </svg>
+                    <span>{isGoogleLoggingIn ? 'جاري التحقق عبر Google...' : 'الدخول السريع بحساب Google'}</span>
+                  </button>
+                )}
+
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  أدخل <strong className="text-white">البريد الإلكتروني أو رقم الموبايل أو معرف التليجرام</strong>، مع <strong className="text-amber-300">كلمة المرور (رقم حساب البروكر إن وجد، أو رقم موبايلك، أو مفتاح الروبوت)</strong> لعرض بيانات عضويتك ومراسلة المشرف:
+                  أو أدخل <strong className="text-white">البريد الإلكتروني أو رقم الموبايل أو معرف التليجرام</strong>، مع <strong className="text-amber-300">كلمة المرور (رقم حساب البروكر إن وجد، أو رقم موبايلك، أو مفتاح الروبوت)</strong> لعرض بيانات عضويتك ومراسلة المشرف:
                 </p>
                 <form onSubmit={handleMemberLookup} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -11388,7 +11494,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Admin Login Modal */}
+      {/* Unified Site & Admin Login Modal */}
       {showLoginModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
           <div className="w-full max-w-md p-6 bg-slate-900 border border-slate-800 rounded-xl space-y-5">
@@ -11396,7 +11502,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <Lock className="w-4 h-4 text-emerald-400" />
                 <h3 className="text-base font-bold text-white">
-                  {adminNeedsSetup ? 'إعداد حساب المشرف لأول مرة' : 'تسجيل دخول المشرف'}
+                  {adminNeedsSetup ? 'إعداد حساب المشرف لأول مرة' : 'تسجيل الدخول إلى الموقع'}
                 </h3>
               </div>
               <button
@@ -11410,20 +11516,44 @@ export default function App() {
               </button>
             </div>
 
-            {typeof window !== 'undefined' &&
-              /(?:zadtoo\.com|\.web\.app|\.firebaseapp\.com)/i.test(window.location.hostname) && (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={handleGoogleAdminLogin}
-                    disabled={isGoogleLoggingIn}
-                    className="w-full py-2.5 px-4 text-sm font-bold text-slate-950 bg-emerald-400 hover:bg-emerald-300 rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>{isGoogleLoggingIn ? 'جاري تسجيل الدخول...' : 'تسجيل الدخول عبر Google'}</span>
-                  </button>
-                </div>
-              )}
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => handleSiteGoogleLogin(false)}
+                disabled={isGoogleLoggingIn}
+                className="w-full py-2.5 px-4 text-sm font-bold text-slate-900 bg-white hover:bg-slate-100 rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 shadow"
+              >
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                </svg>
+                <span>{isGoogleLoggingIn ? 'جاري تسجيل الدخول...' : 'تسجيل الدخول عبر Google'}</span>
+              </button>
+              <p className="text-[11px] text-slate-400 text-center">
+                دخول سريع بضغطة واحدة للزوار والمشتركين والمشرف بحساب Google
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLoginModal(false);
+                  setMemberLookupError('');
+                  setShowMemberPortalModal(true);
+                }}
+                className="w-full py-2 px-3 text-xs font-bold text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 rounded-lg transition-colors cursor-pointer"
+              >
+                دخول الأعضاء بالبريد/الموبايل وكلمة المرور (لوحة VIP)
+              </button>
+            </div>
+
+            <div className="relative flex items-center py-0.5">
+              <div className="flex-grow border-t border-slate-800" />
+              <span className="shrink-0 mx-3 text-[11px] text-slate-500 font-bold">
+                أو دخول المشرف بالبريد وكلمة المرور
+              </span>
+              <div className="flex-grow border-t border-slate-800" />
+            </div>
 
             {adminNeedsSetup && (
               <p className="text-xs text-amber-300 bg-amber-950/50 border border-amber-500/40 rounded-lg p-2.5 leading-relaxed">

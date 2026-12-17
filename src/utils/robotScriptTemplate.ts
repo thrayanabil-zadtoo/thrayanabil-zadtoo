@@ -626,7 +626,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const nowMs = Date.now();
     const secNow = new Date(nowMs + serverOffsetMs).getSeconds();
     const hasPendingSticky = Boolean(activeTradeStickySig && activeTradeStickySig.status === 'PENDING');
-    const isCriticalWindow = hasPendingSticky || secNow >= 46 || secNow <= 10;
+    const isCriticalWindow = hasPendingSticky || secNow >= 44 || secNow <= 12;
 
     let minFeedIntervalMs = 60000;
     if (!sched.marketOpen) {
@@ -636,9 +636,9 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     } else if (sched.inMorningWarmup || sched.inEveningWarmup) {
       minFeedIntervalMs = 10000;
     } else if (isCriticalWindow) {
-      minFeedIntervalMs = 1400;
+      minFeedIntervalMs = 700;
     } else {
-      minFeedIntervalMs = 6000;
+      minFeedIntervalMs = 3500;
     }
 
     if (!forceRefresh && cachedFsFeedResult && (nowMs - lastFsFeedPollAtMs) < minFeedIntervalMs) {
@@ -744,7 +744,8 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
 
     const cloudDateMs = (feedResp && feedResp.serverDateMs) || (licResp && licResp.serverDateMs) || null;
     const hasRecentExpressSync = Date.now() - lastExpressClockSyncMs < 120000;
-    const skewedCloudClock = Boolean(!hasRecentExpressSync && cloudDateMs && Math.abs(cloudDateMs - Date.now()) >= 750);
+    const cloudOffsetCandidate = cloudDateMs ? (cloudDateMs - Date.now()) : serverOffsetMs;
+    const skewedCloudClock = Boolean(!hasRecentExpressSync && cloudDateMs && Math.abs(cloudOffsetCandidate - serverOffsetMs) >= 400);
 
     const payloadOut = {
       ok: true,
@@ -1350,8 +1351,8 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const compactPair = cleanPair.replace('/', '');
     if (cleanPair && !isPairActiveOnQuotex(cleanPair, compactPair)) {
       clickPairOnQuotex(sig.asset);
-      ensureM1ExpiryOnQuotex();
     }
+    ensureM1ExpiryOnQuotex();
     const btn = findTradeButton(sig.direction);
     if (btn && btn.isConnected && btn.offsetParent !== null) {
       prewarmedTradeBtn = btn;
@@ -1365,7 +1366,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     executedSignals.add(sig.id);
     clearScheduledEntryTimers();
 
-    // Fast 0ms path: if pair is already active and Buy/Sell button was pre-cached, click immediately!
+    // Fast 0ms path: if pre-warmed button is valid and pair matches cached/active pair, click immediately!
     const cleanPair = String(sig.asset || '').replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
     const compactPair = cleanPair.replace('/', '');
     const cachedBtnValid = Boolean(
@@ -1375,7 +1376,8 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       prewarmedTradeBtn.offsetParent !== null &&
       !prewarmedTradeBtn.disabled
     );
-    if (cleanPair && isPairActiveOnQuotex(cleanPair, compactPair)) {
+    const fastPairMatch = Boolean(cleanPair && (cachedHudPair === cleanPair || isPairActiveOnQuotex(cleanPair, compactPair)));
+    if (fastPairMatch) {
       if (cachedBtnValid) {
         if (simulateRealClick(prewarmedTradeBtn)) {
           playTone('open');
@@ -1395,7 +1397,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     } else {
       setTimeout(() => {
         if (clickTradeButton(sig.direction)) playTone('open');
-      }, 180);
+      }, 90);
     }
   }
 
@@ -1408,18 +1410,18 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
       }
       const exactLocalMs = Number(scheduledEntrySigObj.targetEntryTimestamp) * 1000 - serverOffsetMs;
       const msLeft = exactLocalMs - Date.now();
-      if (msLeft <= 1800 && precheckDoneSigId !== sig.id) {
+      if (msLeft <= 2200 && precheckDoneSigId !== sig.id) {
         precheckDoneSigId = sig.id;
         warmUpSignalDom(scheduledEntrySigObj);
       }
-      // Fire 380ms before exact :00.00 to absorb browser event + Quotex WebSocket round-trip
-      if (msLeft <= 380 && msLeft >= -8000) {
+      // Fire 550ms before exact :00.00 to absorb browser event + Quotex WebSocket round-trip
+      if (msLeft <= 550 && msLeft >= -10000) {
         executeSignalTradeNow(scheduledEntrySigObj);
         if (!hidden) renderHud();
-      } else if (msLeft < -8000) {
+      } else if (msLeft < -10000) {
         clearScheduledEntryTimers();
       }
-    }, 35);
+    }, 20);
   }
 
   function scheduleExactSignalEntry(sig) {
@@ -1431,14 +1433,14 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     const exactEntryLocalMs = Number(sig.targetEntryTimestamp) * 1000 - serverOffsetMs;
     const msRemaining = exactEntryLocalMs - Date.now();
 
-    if (msRemaining <= 380 && msRemaining >= -8000) {
+    if (msRemaining <= 550 && msRemaining >= -10000) {
       executeSignalTradeNow(sig);
       return;
     }
 
     if (scheduledEntrySigId === sig.id) {
-      // If we entered the final 2.6s window (or clock offset pulled entry closer), switch immediately to 35ms precision loop
-      if (msRemaining <= 2600 && !scheduledPrecisionInterval) {
+      // If we entered the final 3s window (or clock offset pulled entry closer), switch immediately to 20ms precision loop
+      if (msRemaining <= 3000 && !scheduledPrecisionInterval) {
         if (scheduledEntryTimer) { clearTimeout(scheduledEntryTimer); scheduledEntryTimer = null; }
         startPrecisionFinalCountdown(sig);
       }
@@ -1449,22 +1451,22 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
     scheduledEntrySigId = sig.id;
     precheckDoneSigId = '';
 
-    if (msRemaining > 380 && msRemaining <= 180000) {
-      if (msRemaining <= 2600) {
+    if (msRemaining > 550 && msRemaining <= 180000) {
+      if (msRemaining <= 3000) {
         if (msRemaining > 800) {
           precheckDoneSigId = sig.id;
           warmUpSignalDom(sig);
         }
         startPrecisionFinalCountdown(sig);
       } else {
-        // Pre-warm DOM & confirm pair 2.4s before :00.00 and enter precision 35ms loop
+        // Pre-warm DOM & confirm pair 2.6s before :00.00 and enter precision 20ms loop
         scheduledPrecheckTimer = setTimeout(() => {
           if (scheduledEntrySigObj && scheduledEntrySigObj.id === sig.id && precheckDoneSigId !== sig.id) {
             precheckDoneSigId = sig.id;
             warmUpSignalDom(scheduledEntrySigObj);
           }
           startPrecisionFinalCountdown(sig);
-        }, Math.max(0, msRemaining - 2400));
+        }, Math.max(0, msRemaining - 2600));
 
         // Backup wake-up timer in case coarse precheck timer fires slightly late
         scheduledEntryTimer = setTimeout(() => {
@@ -1532,19 +1534,17 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         if (lastAlertedId !== sig.id) {
           lastAlertedId = sig.id;
           playTone('signal');
-          clickPairOnQuotex(sig.asset);
-          ensureM1ExpiryOnQuotex();
+          warmUpSignalDom(sig);
         } else if (diffMs > 0) {
           const cleanSigPair = String(sig.asset || '').replace(/\\s*\\(OTC\\)/gi, '').trim().toUpperCase();
           if (cleanSigPair && !isPairActiveOnQuotex(cleanSigPair, cleanSigPair.replace('/', ''))) {
-            clickPairOnQuotex(sig.asset);
-            ensureM1ExpiryOnQuotex();
+            warmUpSignalDom(sig);
           }
         }
 
         scheduleExactSignalEntry(sig);
 
-        if (tradeMode === 'AUTO' && !executedSignals.has(sig.id) && diffMs <= 200 && diffMs >= -8000) {
+        if (tradeMode === 'AUTO' && !executedSignals.has(sig.id) && diffMs <= 550 && diffMs >= -10000) {
           executeSignalTradeNow(sig);
         }
       } else if ((sig.status === 'WIN' || sig.status === 'LOSS') && !reportedOutcomes.has(sig.id)) {
@@ -2105,10 +2105,10 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         }
       }
 
-      // 3. Fast non-blocking Express race: skip if fresh same-browser Express bridge already answered; never probe static zadtoo.com
+      // 3. Non-blocking Express check: NEVER stall Firestore polling behind a slow 2s Express race
       let expressRejectData = null;
       const needClockCalib = Date.now() - lastExpressClockSyncMs >= 120000;
-      const shouldProbeExpress = !fromBridge && (!resolvedData || (resolvedData.authorized === true && (!resolvedData.activeSignal || needClockCalib)));
+      const shouldProbeExpress = !fromBridge && (!resolvedData || (!resolvedData.activeSignal && needClockCalib));
       if (shouldProbeExpress) {
         const nowMs = Date.now();
         const orderedOrigins = [
@@ -2127,7 +2127,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
 
             orderedOrigins.forEach((origin) => {
               const feedUrl = \`\${origin}/api/quotex-robot/feed?apiKey=\${encodeURIComponent(apiKey)}\`;
-              requestJson(feedUrl, 'GET', undefined, 2000).then((resp) => {
+              requestJson(feedUrl, 'GET', undefined, 1200).then((resp) => {
                 if (settled) return;
                 if (resp && resp.data && resp.data.authorized === true) {
                   resp.data._rttHalfMs = resp.rttHalfMs || 0;
@@ -2142,10 +2142,10 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
                 } else if (resp && resp.data && typeof resp.data.authorized === 'boolean') {
                   bestReject = resp.data;
                 } else if (resp && resp.isHtmlRedirect) {
-                  originCooldownUntil.set(origin, Date.now() + 45000);
+                  originCooldownUntil.set(origin, Date.now() + 60000);
                 } else if (resp && resp.error && resp.error !== 'HTML_REDIRECT') {
                   bestErr = resp.error;
-                  originCooldownUntil.set(origin, Date.now() + 15000);
+                  originCooldownUntil.set(origin, Date.now() + 30000);
                 }
                 pending -= 1;
                 if (pending <= 0 && !settled) {
@@ -2218,7 +2218,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
 
   renderHud();
   pollFeed();
-  setInterval(pollFeed, 1000);
+  setInterval(pollFeed, 600);
   setInterval(() => {
     const activeEl = document.activeElement;
     const isTypingKey = showKeyPanel && activeEl && activeEl.id === 'zad-inp-key';

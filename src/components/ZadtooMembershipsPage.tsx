@@ -37,6 +37,8 @@ interface ZadtooMembershipsPageProps {
   telegramLink?: string;
   plans?: SubscriptionPlan[];
   contactLinks?: PlatformContactLinks;
+  googleUser?: { email: string; displayName: string } | null;
+  onGoogleSignIn?: () => Promise<{ ok: boolean; error?: string } | void>;
 }
 
 export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
@@ -44,7 +46,9 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
   onSubscriberRegistered,
   telegramLink = 'https://t.me/ZadNBFX',
   plans: propPlans,
-  contactLinks: propContactLinks
+  contactLinks: propContactLinks,
+  googleUser = null,
+  onGoogleSignIn
 }) => {
   const [plans, setPlans] = useState<SubscriptionPlan[]>(() => {
     if (propPlans && propPlans.length > 0) return propPlans;
@@ -150,6 +154,13 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
     if (propContactLinks) setContactLinks(sanitizeLegacyContactLinks(propContactLinks));
   }, [propContactLinks]);
 
+  useEffect(() => {
+    if (googleUser) {
+      if (!subscriberName && googleUser.displayName) setSubscriberName(googleUser.displayName);
+      if (!subscriberEmail && googleUser.email) setSubscriberEmail(googleUser.email);
+    }
+  }, [googleUser]);
+
   const activePlans = plans.filter(p => p.enabled !== false);
 
   const handleOpenSubscribe = (
@@ -162,6 +173,10 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
     setSelectedPlanModal({ id, name, price, badge, isReferralFree });
     setSubmittedSuccess(false);
     setSubmitError(null);
+    if (googleUser) {
+      if (!subscriberName && googleUser.displayName) setSubscriberName(googleUser.displayName);
+      if (!subscriberEmail && googleUser.email) setSubscriberEmail(googleUser.email);
+    }
     if (isReferralFree) {
       setPaymentMethod('free_referral');
     } else {
@@ -574,6 +589,31 @@ export const ZadtooMembershipsPage: React.FC<ZadtooMembershipsPageProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Google Quick Sign-In / Prefill Bar */}
+                {googleUser ? (
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-bold text-emerald-800 truncate">
+                      ✓ مسجل عبر Google: <span className="font-mono-num" dir="ltr">{googleUser.email}</span>
+                    </span>
+                  </div>
+                ) : onGoogleSignIn ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onGoogleSignIn();
+                    }}
+                    className="w-full py-2 px-3 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl text-slate-800 font-bold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-2xs"
+                  >
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                      <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                      <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                    </svg>
+                    <span>متابعة بحساب Google (تعبئة تلقائية)</span>
+                  </button>
+                ) : null}
 
                 {/* If Quotex Free Referral plan */}
                 {selectedPlanModal.isReferralFree ? (

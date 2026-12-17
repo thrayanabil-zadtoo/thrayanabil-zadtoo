@@ -492,6 +492,33 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
     loadAllLicenses();
   }, [loadAllLicenses, firebaseSignedIn]);
 
+  useEffect(() => {
+    if (!isAdmin) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch('/api/ten-seconds-robot/licenses', {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'include',
+          headers: buildAuthHeaders()
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (data?.ok) {
+          if (typeof data.onlineUsersCount === 'number') {
+            setOnlineUsersCount(Math.max(0, Math.round(data.onlineUsersCount)));
+          }
+          if (typeof data.armedUsersCount === 'number') {
+            setArmedUsersCount(Math.max(0, Math.round(data.armedUsersCount)));
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 25000);
+    return () => window.clearInterval(timer);
+  }, [isAdmin, buildAuthHeaders]);
+
   const handleSaveAdminNotifyChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = adminNotifyChatId.trim();
@@ -1731,7 +1758,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
                   <span>نظام القنص السريع المتتابع OTC (فريم 5 ثوانٍ و 10 ثوانٍ — صفقة تلو صفقة)</span>
                 </div>
                 <p className={`text-[11px] leading-relaxed ${mutedCls}`}>
-                  محرك متكيف ذكي يميّز تلقائياً بين أزواج الارتداد العرضية وأزواج الاتجاه الممتد (Bollinger Z-Score + RSI6 + EMA6/18 + فلتر تجنب التذبذب 50/50) مع إلغاء قفل الأرباح تلقائياً في فريم 5ث و 10ث للعمل المتواصل دون توقف.
+                  محرك متكيف ذكي يميّز تلقائياً بين أزواج الارتداد العرضية وأزواج الاتجاه الممتد (Bollinger Z-Score + RSI6 + EMA6/18 + فلتر تجنب التذبذب 50/50) مع دعم كامل لقفل الأمان والأرباح على فريمي 5ث و 10ث وإمكانية إلغائه متى شئت.
                 </p>
               </div>
               <button
@@ -1873,11 +1900,11 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
             {/* Profit Lock Mode */}
             <div className={`p-3.5 rounded-lg space-y-2.5 ${subSurfaceCls}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className={`block font-bold ${labelCls}`}>🔒 قفل الأرباح التلقائي (بصافي الصفقات + حماية القمة)</label>
-                <span className={`text-[11px] font-bold ${config.rapidOtcMode && config.timeframeSec <= 10 ? 'text-sky-400' : mutedCls}`}>
-                  {config.rapidOtcMode && config.timeframeSec <= 10
-                    ? '🔓 ملغى تلقائياً أثناء القنص (5ث و 10ث)'
-                    : 'يعمل لأي مبلغ ($1 فأعلى)'}
+                <label className={`block font-bold ${labelCls}`}>🔒 قفل الأمان والأرباح التلقائي (يعمل على 5ث و 10ث وجميع الفريمات)</label>
+                <span className={`text-[11px] font-bold ${config.profitLockMode === 'OFF' ? 'text-sky-400' : 'text-emerald-400'}`}>
+                  {config.profitLockMode === 'OFF'
+                    ? '🔓 القفل ملغى (عمل مستمر بلا توقف)'
+                    : '🔒 مفعّل لحماية الرصيد والأرباح (5ث / 10ث+)'}
                 </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
@@ -1885,7 +1912,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
                   { id: 'BALANCED', title: 'متوازن (+5)', sub: 'قفل +5 صافي أو تراجع 2 من القمة' },
                   { id: 'FAST', title: 'سريع (+3)', sub: 'قفل +3 صافي أو تراجع 2 من القمة' },
                   { id: 'TRAILING', title: 'قفل القمة', sub: 'مفتوح ويقفل عند تراجع 2 من القمة' },
-                  { id: 'OFF', title: 'معطّل', sub: 'إغلاق يدوي فقط' }
+                  { id: 'OFF', title: '🔓 إلغاء القفل', sub: 'معطّل — عمل متواصل بلا توقف' }
                 ].map((opt) => (
                   <button
                     key={opt.id}
@@ -1956,7 +1983,7 @@ export const TenSecondsOtcAdminSection: React.FC<TenSecondsOtcAdminSectionProps>
             <ul className={`space-y-1.5 list-disc pr-4 ${mutedCls}`}>
               <li><strong>ترابط تشفيري + تشويش احترافي ضد التعديل:</strong> معادلات الإشارة والمؤشرات وزر التنفيذ مرتبطة رياضياً بمصفوفة تشغيل لا تُمنح إلا من الخادم بعد فحص المفتاح، مع تشويش هيكلي آمن وحماية ذاتية عند التصدير.</li>
               <li><strong>مربوط بصلاحية حية مع الموقع والسحابة:</strong> يتطلب إدخال مفتاح تفعيل ساري مع خيار الإيقاف الشامل أو القفل لجهاز واحد.</li>
-              <li><strong>محرك قنص OTC المتكيف:</strong> مخصص لفريمات <strong>5ث و 10ث</strong> مع إلغاء قفل الأرباح التلقائي للاستمرار صفقة تلو صفقة بدون توقف.</li>
+              <li><strong>محرك قنص OTC المتكيف:</strong> مخصص لفريمات <strong>5ث و 10ث</strong> مع إعادة تفعيل قفل الأمان والأرباح التلقائي وإمكانية إلغائه أو فكه بضغطة واحدة.</li>
               <li><strong>رقم الإصدار بالواجهة:</strong> يظهر <span className="font-mono font-bold text-amber-500" dir="ltr">v{TEN_SECONDS_BOT_VERSION}</span> أعلى شاشة الدخول وأعلى اللوحة بجانب «روبوت ابوسليم».</li>
             </ul>
           </div>

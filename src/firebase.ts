@@ -213,6 +213,41 @@ export async function getCurrentFirebaseSessionTokens(): Promise<{
   }
 }
 
+export interface GoogleSiteUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL: string;
+  emailVerified: boolean;
+  isAdmin: boolean;
+  tokenHasEmailClaim: boolean;
+}
+
+function buildGoogleSiteUser(
+  user: User | null,
+  additionalProfile?: Record<string, any> | null,
+  claims?: Record<string, any> | null
+): GoogleSiteUser | null {
+  if (!user) return null;
+  const adminRes = resolveUserAdminIdentity(user, additionalProfile, claims);
+  const displayName = String(
+    user.displayName ||
+      additionalProfile?.name ||
+      adminRes.primaryEmail?.split('@')[0] ||
+      'عضو Google'
+  ).trim();
+  const photoURL = String(user.photoURL || additionalProfile?.picture || '').trim();
+  return {
+    uid: user.uid,
+    email: adminRes.primaryEmail,
+    displayName,
+    photoURL,
+    emailVerified: adminRes.isEmailVerified,
+    isAdmin: adminRes.ok,
+    tokenHasEmailClaim: adminRes.tokenHasEmailClaim
+  };
+}
+
 export function subscribeFirebaseAdminAuth(callback: (isFbAdmin: boolean) => void): () => void {
   getRedirectResult(auth)
     .then(async (res) => {
@@ -227,7 +262,6 @@ export function subscribeFirebaseAdminAuth(callback: (isFbAdmin: boolean) => voi
           callback(true);
         } else {
           verifiedAdminUidCache.delete(res.user.uid);
-          await signOut(auth).catch(() => {});
           callback(false);
         }
       }
@@ -246,6 +280,43 @@ export function subscribeFirebaseAdminAuth(callback: (isFbAdmin: boolean) => voi
     }
     const resolved = await resolveUserAdminIdentityAsync(user, null, false);
     callback(resolved.ok);
+  });
+}
+
+export function subscribeSiteGoogleAuth(callback: (siteUser: GoogleSiteUser | null) => void): () => void {
+  getRedirectResult(auth)
+    .then(async (res) => {
+      if (res?.user) {
+        const additionalInfo = getAdditionalUserInfo(res);
+        if (!res.user.email) await res.user.reload().catch(() => {});
+        const tokenRes = await res.user.getIdTokenResult(false).catch(() => null);
+        callback(
+          buildGoogleSiteUser(
+            res.user,
+            (additionalInfo?.profile as Record<string, any>) || null,
+            (tokenRes?.claims as Record<string, any>) || null
+          )
+        );
+      }
+    })
+    .catch(() => {});
+
+  return onAuthStateChanged(auth, async (user) => {
+    if (!user) {
+      callback(null);
+      return;
+    }
+    if (!user.email) {
+      await user.reload().catch(() => {});
+    }
+    const tokenRes = await user.getIdTokenResult(false).catch(() => null);
+    callback(
+      buildGoogleSiteUser(
+        user,
+        null,
+        (tokenRes?.claims as Record<string, any>) || null
+      )
+    );
   });
 }
 
@@ -352,6 +423,73 @@ export async function signInAdminWithGoogle(): Promise<{
     const formatted = formatGoogleAuthError(err);
     return { ok: false, ...formatted };
   }
+}
+
+export async function signInWithGoogleSiteAccount(): Promise<{
+  ok: boolean;
+  user?: GoogleSiteUser;
+  idToken?: string;
+  error?: string;
+  code?: string;
+}> {
+  const provider = new GoogleAuthProvider();
+  provider.addScope('email');
+  provider.addScope('profile');
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    await setPersistence(auth, browserLocalPersistence).catch(() => {});
+    const cred = await signInWithPopup(auth, provider);
+    const additionalInfo = getAdditionalUserInfo(cred);
+    if (!cred.user.email) {
+      await cred.user.reload().catch(() => {});
+    }
+    const tokenRes = await cred.user.getIdTokenResult(true).catch(() => null);
+    const idToken = tokenRes?.token || (await cred.user.getIdToken().catch(() => ''));
+    const siteUser = buildGoogleSiteUser(
+      cred.user,
+      (additionalInfo?.profile as Record<string, any>) || null,
+      (tokenRes?.claims as Record<string, any>) || null
+    );
+    if (!siteUser || !siteUser.email) {
+      return {
+        ok: false,
+        code: 'auth/missing-email',
+        error: 'لم يرسل حساب Google البريد الإلكتروني — تأكد من صلاحيات الحساب وأعد المحاولة.'
+      };
+    }
+    return {
+      ok: true,
+      user: siteUser,
+      idToken
+    };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const isPublishedHosting = /(?:zadtoo\.com|\.web\.app|\.firebaseapp\.com)$/i.test(host);
+
+    if (
+      !inIframe &&
+      isPublishedHosting &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      try {
+        await signInWithRedirect(auth, provider);
+        return { ok: false, code: 'auth/redirecting', error: 'جاري التحويل لإتمام تسجيل الدخول عبر Google...' };
+      } catch (redirErr: any) {
+        const formattedRedir = formatGoogleAuthError(redirErr);
+        return { ok: false, ...formattedRedir };
+      }
+    }
+
+    const formatted = formatGoogleAuthError(err);
+    return { ok: false, ...formatted };
+  }
+}
+
+export async function signOutGoogleSiteAccount(): Promise<void> {
+  verifiedAdminUidCache.clear();
+  await signOut(auth).catch(() => {});
 }
 
 export async function signOutFirebaseAdmin(): Promise<void> {
