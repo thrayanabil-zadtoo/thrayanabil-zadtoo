@@ -403,6 +403,8 @@ const PLATFORM_VIDEOS_DOC_ID = 'platform_videos_v1';
 const TEN_SECONDS_LICENSES_DOC_ID = 'ten_seconds_licenses_v1';
 const TELEGRAM_LOCKS_DOC_ID = 'telegram_daily_locks_v1';
 const TELEGRAM_BOT_STATE_DOC_ID = 'telegram_bot_state';
+const ADMIN_AUTH_DOC_ID = 'admin_auth_v1';
+let hasAdminAuthCloudSynced = false;
 let firestoreWriteBackoffUntilMs = 0;
 let firestoreReadBackoffUntilMs = 0;
 let lastFirestoreQuotaWarnAtMs = 0;
@@ -758,7 +760,7 @@ async function lookupRobotLicenseInFirestore(cleanKeyUpper: string): Promise<Vip
   }
 }
 
-const ADMIN_SESSION_SECRET: string = (() => {
+let ADMIN_SESSION_SECRET: string = (() => {
   const fromEnv = (process.env.ADMIN_SESSION_SECRET || '').trim();
   if (fromEnv && fromEnv.length >= 16) return fromEnv;
   const store = readAdminAuthStore();
@@ -769,6 +771,115 @@ const ADMIN_SESSION_SECRET: string = (() => {
   writeAdminAuthStore({ ...store, sessionSecret: generated });
   return generated;
 })();
+
+async function syncAdminAuthToFirestoreServer(explicitStore?: AdminAuthStore): Promise<boolean> {
+  if (Date.now() < firestoreWriteBackoffUntilMs) return false;
+  const idToken = await getServerAdminFirebaseIdToken();
+  if (!idToken) return false;
+  const src = explicitStore || readAdminAuthStore();
+  const cleanEmail = String(src.email || '').trim().toLowerCase();
+  if (!cleanEmail || !ADMIN_EMAILS.includes(cleanEmail) || !src.salt || !src.passwordHash) {
+    return false;
+  }
+  const nowIso = String(src.updatedAt || new Date().toISOString());
+  const payloadObj: Record<string, string> = {
+    email: cleanEmail,
+    salt: String(src.salt),
+    passwordHash: String(src.passwordHash),
+    updatedAt: nowIso
+  };
+  if (src.sessionSecret && String(src.sessionSecret).length >= 32) {
+    payloadObj.sessionSecret = String(src.sessionSecret);
+  }
+  const payloadStr = JSON.stringify(payloadObj);
+  if (payloadStr.length > 16_000) return false;
+  try {
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${ADMIN_AUTH_DOC_ID}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`
+      },
+      body: JSON.stringify({
+        fields: {
+          updatedAt: toFirestoreRestValue(nowIso),
+          payload: toFirestoreRestValue(payloadStr)
+        }
+      })
+    });
+    if (resp.ok) {
+      hasAdminAuthCloudSynced = true;
+      return true;
+    }
+    return false;
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function reconcileAdminAuthWithFirestore(idToken: string): Promise<void> {
+  try {
+    const local = readAdminAuthStore();
+    const localValid = Boolean(
+      local.email &&
+        ADMIN_EMAILS.includes(String(local.email).trim().toLowerCase()) &&
+        local.salt &&
+        local.passwordHash
+    );
+    const resp = await fetch(`${FIRESTORE_SERVER_REST_BASE}/system_state/${ADMIN_AUTH_DOC_ID}`, {
+      headers: { Authorization: `Bearer ${idToken}` }
+    });
+    if (resp.status === 404) {
+      if (localValid) {
+        await syncAdminAuthToFirestoreServer(local);
+      } else {
+        hasAdminAuthCloudSynced = true;
+      }
+      return;
+    }
+    if (!resp.ok) return;
+    const docJson: any = await resp.json().catch(() => null);
+    const payloadStr = String(docJson?.fields?.payload?.stringValue || '');
+    const cloud = payloadStr ? JSON.parse(payloadStr) : null;
+    const cloudEmail = String(cloud?.email || '').trim().toLowerCase();
+    const cloudValid = Boolean(
+      cloud &&
+        cloudEmail &&
+        ADMIN_EMAILS.includes(cloudEmail) &&
+        typeof cloud.salt === 'string' &&
+        cloud.salt.length >= 16 &&
+        typeof cloud.passwordHash === 'string' &&
+        cloud.passwordHash.length >= 64
+    );
+
+    const envHasSessionSecret = (process.env.ADMIN_SESSION_SECRET || '').trim().length >= 16;
+    const localUpdatedAt = String(local.updatedAt || '');
+    const cloudUpdatedAt = String(cloud?.updatedAt || '');
+
+    if (cloudValid && (!localValid || (cloudUpdatedAt && cloudUpdatedAt > localUpdatedAt))) {
+      const mergedSecret =
+        !envHasSessionSecret && typeof cloud.sessionSecret === 'string' && cloud.sessionSecret.length >= 32
+          ? cloud.sessionSecret
+          : local.sessionSecret;
+      writeAdminAuthStore({
+        ...local,
+        email: cloudEmail,
+        salt: cloud.salt,
+        passwordHash: cloud.passwordHash,
+        sessionSecret: mergedSecret,
+        updatedAt: cloudUpdatedAt || new Date().toISOString()
+      });
+      if (!envHasSessionSecret && mergedSecret && mergedSecret.length >= 32) {
+        ADMIN_SESSION_SECRET = mergedSecret;
+      }
+      hasAdminAuthCloudSynced = true;
+    } else if (localValid && (!cloudValid || (localUpdatedAt && localUpdatedAt > cloudUpdatedAt))) {
+      await syncAdminAuthToFirestoreServer(local);
+    } else {
+      hasAdminAuthCloudSynced = true;
+    }
+  } catch (_e) {}
+}
 
 function hashAdminPassword(password: string, salt?: string): { salt: string; hash: string } {
   const actualSalt = salt || crypto.randomBytes(16).toString('hex');
@@ -4026,6 +4137,10 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
           if (matchedAdminId) {
             telegramBotConfigStore.adminNotificationChatId = matchedAdminId;
           }
+        }
+
+        if (forceCloud || !hasAdminAuthCloudSynced) {
+          await reconcileAdminAuthWithFirestore(idToken);
         }
       }
     } catch (_e) {
@@ -12394,7 +12509,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/setup', (req, res) => {
+  app.post('/api/admin/setup', async (req, res) => {
     if (!adminNeedsFirstRunSetup()) {
       return res.status(403).json({ ok: false, error: 'تم إعداد حساب المشرف مسبقاً. يرجى تسجيل الدخول.' });
     }
@@ -12408,13 +12523,16 @@ async function startServer() {
     }
     const { salt, hash } = hashAdminPassword(cleanPass);
     const prev = readAdminAuthStore();
-    writeAdminAuthStore({
+    const nextStore: AdminAuthStore = {
       ...prev,
       email: cleanEmail,
       salt,
       passwordHash: hash,
+      sessionSecret: prev.sessionSecret || ADMIN_SESSION_SECRET,
       updatedAt: new Date().toISOString()
-    });
+    };
+    writeAdminAuthStore(nextStore);
+    syncAdminAuthToFirestoreServer(nextStore).catch(() => {});
     const token = issueAdminSessionToken(cleanEmail);
     setAdminSessionCookie(req, res, token);
     return res.json({ ok: true, token, email: cleanEmail });

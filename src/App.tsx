@@ -1421,7 +1421,8 @@ export default function App() {
         setShowLoginModal(false);
         setActiveView(prev => (prev === 'robot' ? 'robot' : 'admin'));
         setLoginPassword('');
-        await fetchSignals(data.token);
+        setIsLoggingIn(false);
+        void fetchSignals(data.token);
       } else {
         setLoginError(data?.error || 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
       }
