@@ -3241,6 +3241,24 @@ export default function App() {
     const activeLosses = autoPilot.oneGaleEnabled ? lossesWithGale : firstCandleLossesNoGale;
     const activeWinRate = autoPilot.oneGaleEnabled ? winRateWithGale : winRateNoGale;
 
+    const m1Bucket = { total: 0, wins: 0, losses: 0 };
+    const m5Bucket = { total: 0, wins: 0, losses: 0 };
+    for (const sig of todaySignals) {
+      if (!sig || sig.status === 'PENDING' || sig.status === 'DRAW') continue;
+      const isM5 =
+        (sig as { expirySeconds?: number }).expirySeconds === 300 ||
+        /\bM5\b|5\s*دق/i.test(String(sig.timeframe || ''));
+      const bucket = isM5 ? m5Bucket : m1Bucket;
+      bucket.total += 1;
+      const isWin = sig.status === 'WIN' || (autoPilot.oneGaleEnabled && sig.status === 'WIN_GALE1');
+      if (isWin) bucket.wins += 1;
+      else bucket.losses += 1;
+    }
+    const fmtTfLine = (label: string, b: { total: number; wins: number; losses: number }) =>
+      b.total > 0
+        ? `• ${label}: ${b.total} صفقة (${b.wins} ربح ✅ | ${b.losses} خسارة ❌ | ${Math.round((b.wins / b.total) * 100)}%)`
+        : `• ${label}: 0 صفقة`;
+
     const telegramReportText = [
       `📊 التقرير المختصر لختام التداول | ${formatterOptions.channelTitle || 'ZAD FX | إشارات أبوسليم'}`,
       `📅 التاريخ: ${todayEgypt} (${formatHourAr(endH)})`,
@@ -3248,6 +3266,10 @@ export default function App() {
       `✅ عدد الربح: ${activeWins}`,
       `❌ عدد الخسارة: ${activeLosses}`,
       `🎯 النسبة: ${activeWinRate}%`,
+      ``,
+      `⏱️ توزيع الصفقات حسب الفريم:`,
+      fmtTfLine('فريم 1 دقيقة (M1)', m1Bucket),
+      fmtTfLine('فريم 5 دقائق (M5)', m5Bucket),
       `━━━━━━━━━━━━━━━━━━━━`,
       `${formatterOptions.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
     ].join('\n');

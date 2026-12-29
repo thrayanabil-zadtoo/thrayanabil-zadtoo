@@ -10945,6 +10945,10 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
 
     const isWin = totalDecisive > 0 && (winRate >= 60 || wins > losses);
     const livePairHighlights = buildSessionPairHighlightsText(todayCompletedLiveSignals);
+    const liveTimeframeBreakdown = buildSessionTimeframeBreakdownText(
+      todayCompletedLiveSignals,
+      Boolean(autoPilot.oneGaleEnabled)
+    );
 
     let msg = '';
     if (isWin) {
@@ -10958,6 +10962,7 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
         `✅ عدد الصفقات الرابحة: ${wins}`,
         `❌ عدد الصفقات الخاسرة: ${losses}`,
         `🎯 نسبة النجاح المحققة: ${winRate}%`,
+        ...(liveTimeframeBreakdown ? ['', liveTimeframeBreakdown] : []),
         ...(livePairHighlights ? [livePairHighlights] : []),
         '━━━━━━━━━━━━━━━━━━━',
         '🛑 تم الاكتفاء بهذا القدر وإغلاق إشارات القناة الخاصة لليوم لحماية رأس المال والأرباح (لن يُعاد بث الإشارات اليوم).',
@@ -10977,6 +10982,7 @@ async function sendLiveBroadcastClosingReport(_reason?: string): Promise<void> {
         `✅ عدد الصفقات الرابحة: ${wins}`,
         `❌ عدد الصفقات الخاسرة: ${losses}`,
         `🎯 نسبة النجاح المحققة: ${winRate}%`,
+        ...(liveTimeframeBreakdown ? ['', liveTimeframeBreakdown] : []),
         ...(livePairHighlights ? [livePairHighlights] : []),
         '━━━━━━━━━━━━━━━━━━━',
         'شكراً لكم، نكتفي بهذا القدر ولنا لقاء غداً بإذن الله في الساعة 10:30 صباحاً 🤝🛡️',
@@ -11633,6 +11639,10 @@ export interface EndOfDayFinalReport {
   bestPairByProfitAndWins: PairPerformanceSummary | null;
   mostSelectedPair: PairPerformanceSummary | null;
   pairBreakdown: PairPerformanceSummary[];
+  timeframeBreakdown?: {
+    m1: { total: number; wins: number; losses: number; winRate: number };
+    m5: { total: number; wins: number; losses: number; winRate: number };
+  };
   telegramReportText: string;
 }
 
@@ -11757,6 +11767,9 @@ function buildEndOfDayFinalReport(customDateStr?: string): EndOfDayFinalReport {
   const activeLosses = autoPilot.oneGaleEnabled ? lossesWithGale : firstCandleLossesNoGale;
   const activeWinRate = autoPilot.oneGaleEnabled ? winRateWithGale : winRateNoGale;
 
+  const timeframeBreakdown = computeTimeframeBreakdownStats(daySignals, Boolean(autoPilot.oneGaleEnabled));
+  const timeframeBreakdownText = formatTimeframeBreakdownText(timeframeBreakdown);
+
   const telegramReportText = [
     `📊 التقرير المختصر لختام التداول | ${appSettings.channelTitle || 'ZAD FX | إشارات أبوسليم'}`,
     `📅 التاريخ: ${todayEgypt} (${formatHourArabic(endHour)})`,
@@ -11764,6 +11777,7 @@ function buildEndOfDayFinalReport(customDateStr?: string): EndOfDayFinalReport {
     `✅ عدد الربح: ${activeWins}`,
     `❌ عدد الخسارة: ${activeLosses}`,
     `🎯 النسبة: ${activeWinRate}%`,
+    ...(timeframeBreakdownText ? ['', timeframeBreakdownText] : []),
     `━━━━━━━━━━━━━━━━━━━━`,
     `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
   ].join('\n');
@@ -11789,6 +11803,7 @@ function buildEndOfDayFinalReport(customDateStr?: string): EndOfDayFinalReport {
     bestPairByProfitAndWins,
     mostSelectedPair,
     pairBreakdown,
+    timeframeBreakdown,
     telegramReportText
   };
 }
@@ -11801,6 +11816,7 @@ async function dispatchEndOfDayReportToTelegram(
   customText?: string
 ): Promise<{ ok: boolean; sentFree: boolean; sentVip: boolean; error?: string; report: EndOfDayFinalReport }> {
   const report = buildEndOfDayFinalReport();
+  const tfText = report.timeframeBreakdown ? formatTimeframeBreakdownText(report.timeframeBreakdown) : '';
   const freeText = (customText && customText.trim()) ? customText.trim() : [
     `📊 التقرير الختامي لجلسة التداول للقناة العامة | ${appSettings.channelTitle || 'ZAD FX | إشارات أبوسليم'}`,
     `📅 التاريخ: ${report.date} (إغلاق الجلسة 03:00 عصراً بتوقيت مصر)`,
@@ -11808,6 +11824,7 @@ async function dispatchEndOfDayReportToTelegram(
     `✅ عدد الصفقات الرابحة: ${report.oneGaleActiveInBot ? report.totalWinsWithGale : report.directWins}`,
     `❌ عدد الصفقات الخاسرة: ${report.oneGaleActiveInBot ? report.lossesWithGale : report.firstCandleLossesNoGale}`,
     `🎯 نسبة النجاح: ${report.oneGaleActiveInBot ? report.winRateWithGale : report.winRateNoGale}%`,
+    ...(tfText ? ['', tfText] : []),
     `━━━━━━━━━━━━━━━━━━━━`,
     `🛑 تم اختتام جلسة التداول لهذا اليوم عند الساعة 03:00 عصراً بتوقيت مصر.`,
     `👑 للاستمرار في التداول وتلقي التوصيات الحصرية، انضم إلى قناة VIP:`,
@@ -11824,6 +11841,7 @@ async function dispatchEndOfDayReportToTelegram(
     `✅ عدد الصفقات الرابحة: ${report.oneGaleActiveInBot ? report.totalWinsWithGale : report.directWins}`,
     `❌ عدد الصفقات الخاسرة: ${report.oneGaleActiveInBot ? report.lossesWithGale : report.firstCandleLossesNoGale}`,
     `🎯 نسبة النجاح العامة: ${report.oneGaleActiveInBot ? report.winRateWithGale : report.winRateNoGale}%`,
+    ...(tfText ? ['', tfText] : []),
     `━━━━━━━━━━━━━━━━━━━━`,
     `✨ نشكر جميع أعضاء VIP على مشاركتهم وتفاعلهم. نلتقي بكم غداً في تمام الساعة 09:00 صباحاً بتوقيت مصر 🤝`,
     `${appSettings.channelSignature || '💡 نركز على الفرص القوية فقط — التزم بإدارة رأس المال'}`
@@ -12186,6 +12204,10 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
 
     const morningSignalsToday = morningAnySignalsToday.filter(s => s.status !== 'PENDING' && Boolean(s.telegramMessageId));
     const morningPairHighlights = buildSessionPairHighlightsText(morningSignalsToday);
+    const morningTimeframeBreakdown = buildSessionTimeframeBreakdownText(
+      morningSignalsToday,
+      Boolean(autoPilot.oneGaleEnabled)
+    );
 
     const reportText = isWin
       ? [
@@ -12196,6 +12218,7 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
           `✅ عدد الصفقات الرابحة: ${wins}`,
           `❌ عدد الصفقات الخاسرة: ${losses}`,
           `📈 نسبة النجاح المحققة: ${winRate}%`,
+          ...(morningTimeframeBreakdown ? ['', morningTimeframeBreakdown] : []),
           ...(morningPairHighlights ? [morningPairHighlights] : []),
           `━━━━━━━━━━━━━━━━━━━━`,
           `🛑 انتهى وقت الجلسة الصباحية للقناة العامة عند الساعة 01:00 ظهراً، ولن يتم بث أي إشارات أو تحليلات أخرى في القناة العامة لليوم.`,
@@ -12213,6 +12236,7 @@ async function checkAndSendMorningSessionClosingReport(forceClose = false): Prom
           `✅ عدد الصفقات الرابحة: ${wins}`,
           `❌ عدد الصفقات الخاسرة: ${losses}`,
           `🎯 نسبة النجاح: ${winRate}%`,
+          ...(morningTimeframeBreakdown ? ['', morningTimeframeBreakdown] : []),
           ...(morningPairHighlights ? [morningPairHighlights] : []),
           `━━━━━━━━━━━━━━━━━━━━`,
           `🛑 انتهى وقت الجلسة الصباحية للقناة العامة لليوم، ولن يتم إرسال أي إشارات أو تحليلات أخرى في القناة العامة حتى غداً الساعة 10:30 صباحاً 🤝`,
@@ -12310,6 +12334,54 @@ function buildSessionPairHighlightsText(targetSignals: SignalItem[]): string {
     lines.push(`💵 صافي نمو المحفظة التقديري (بالتزام 2% لكل صفقة): +${netReturnPct}% 📈`);
   }
   return lines.join('\n');
+}
+
+interface TimeframeBreakdownStats {
+  m1: { total: number; wins: number; losses: number; winRate: number };
+  m5: { total: number; wins: number; losses: number; winRate: number };
+}
+
+/**
+ * Computes completed trade counts, wins, losses, and win rates broken down by timeframe (M1 vs M5)
+ */
+function computeTimeframeBreakdownStats(
+  targetSignals: SignalItem[],
+  oneGaleEnabled: boolean
+): TimeframeBreakdownStats {
+  const m1 = { total: 0, wins: 0, losses: 0, winRate: 0 };
+  const m5 = { total: 0, wins: 0, losses: 0, winRate: 0 };
+  if (Array.isArray(targetSignals)) {
+    for (const s of targetSignals) {
+      if (!s || s.status === 'PENDING' || s.status === 'DRAW') continue;
+      const bucket = getSignalTimeframe(s) === 'M5' ? m5 : m1;
+      bucket.total += 1;
+      const isWin = s.status === 'WIN' || (oneGaleEnabled && s.status === 'WIN_GALE1');
+      if (isWin) bucket.wins += 1;
+      else bucket.losses += 1;
+    }
+  }
+  m1.winRate = m1.total > 0 ? Math.round((m1.wins / m1.total) * 100) : 0;
+  m5.winRate = m5.total > 0 ? Math.round((m5.wins / m5.total) * 100) : 0;
+  return { m1, m5 };
+}
+
+function formatTimeframeBreakdownText(stats: TimeframeBreakdownStats): string {
+  const fmtLine = (label: string, b: { total: number; wins: number; losses: number; winRate: number }) =>
+    b.total > 0
+      ? `• ${label}: ${b.total} صفقة (${b.wins} ربح ✅ | ${b.losses} خسارة ❌ | ${b.winRate}%)`
+      : `• ${label}: 0 صفقة`;
+  return [
+    '⏱️ توزيع الصفقات حسب الفريم:',
+    fmtLine('فريم 1 دقيقة (M1)', stats.m1),
+    fmtLine('فريم 5 دقائق (M5)', stats.m5)
+  ].join('\n');
+}
+
+function buildSessionTimeframeBreakdownText(
+  targetSignals: SignalItem[],
+  oneGaleEnabled: boolean
+): string {
+  return formatTimeframeBreakdownText(computeTimeframeBreakdownStats(targetSignals, oneGaleEnabled));
 }
 
 async function checkAndSendVipClosingReport(): Promise<void> {
