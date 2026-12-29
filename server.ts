@@ -629,7 +629,11 @@ async function writeCloudLocksDocCas(
   }
 }
 
-async function claimFirestoreDistributedSignalLock(targetEntryTimestamp: number, asset: string): Promise<boolean> {
+async function claimFirestoreDistributedSignalLock(
+  targetEntryTimestamp: number,
+  asset: string,
+  timeframe: 'M1' | 'M5' = 'M1'
+): Promise<boolean> {
   if (await isSecondaryContainerYieldingToPrimary()) {
     return false;
   }
@@ -638,14 +642,17 @@ async function claimFirestoreDistributedSignalLock(targetEntryTimestamp: number,
 
   const docSnap = await readCloudLocksDoc(idToken);
   if (!docSnap) return true;
-  const minuteKey = String(targetEntryTimestamp);
+  const minuteKey = timeframe === 'M5' ? `m5_${targetEntryTimestamp}` : String(targetEntryTimestamp);
   if (docSnap.data.signalMinuteLocks[minuteKey]) {
     return false;
   }
-  // Also enforce global 150s cooldown across all containers
-  for (const entry of Object.values(docSnap.data.signalMinuteLocks)) {
+  // Enforce cooldown per timeframe only (so an M1 signal and an M5 signal never block each other in BOTH mode)
+  const cooldownMs = timeframe === 'M5' ? 420_000 : 150_000;
+  for (const [k, entry] of Object.entries(docSnap.data.signalMinuteLocks)) {
+    const entryIsM5 = k.startsWith('m5_');
+    if (entryIsM5 !== (timeframe === 'M5')) continue;
     const lockedMs = entry?.lockedAt ? new Date(entry.lockedAt).getTime() : 0;
-    if (lockedMs > 0 && Date.now() - lockedMs < 150_000) {
+    if (lockedMs > 0 && Date.now() - lockedMs < cooldownMs) {
       return false;
     }
   }
@@ -1276,7 +1283,7 @@ export interface AutoPilotConfig {
   primaryFixedPair?: string; // الزوج الثابت اليومي (الافتراضي: EUR/JPY)
   allowedPairs?: string[]; // قائمة الأزواج النشطة
   customPairsList?: string[]; // كافة الأزواج المتاحة القابلة للإضافة والتعديل
-  timeframeMode?: 'M1' | 'M5'; // الإطار الزمني الرسمي للجلسات (الافتراضي: M1)
+  timeframeMode?: 'M1' | 'M5' | 'BOTH'; // الإطار الزمني الرسمي للجلسات (الافتراضي: BOTH — إرسال M1 و M5 معاً)
   realOhlcPairsMigratedV1?: boolean;
   realOhlcPairsMigratedV2?: boolean;
   realOhlcPairsMigratedV3?: boolean;
@@ -1608,7 +1615,7 @@ const defaultAutoPilot: AutoPilotConfig = {
   primaryFixedPair: 'EUR/JPY',
   allowedPairs: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
   customPairsList: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
-  timeframeMode: 'M1',
+  timeframeMode: 'BOTH',
   realOhlcPairsMigratedV1: true,
   realOhlcPairsMigratedV2: true,
   realOhlcPairsMigratedV3: true
@@ -3811,7 +3818,7 @@ function applyParsedState(parsed: Partial<PersistedState>) {
               : parsed.autopilot.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'))
           )
         : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
-      timeframeMode: parsed.autopilot.timeframeMode === 'M5' ? 'M5' : 'M1',
+      timeframeMode: parsed.autopilot.timeframeMode === 'M5' ? 'M5' : parsed.autopilot.timeframeMode === 'M1' ? 'M1' : 'BOTH',
       realOhlcPairsMigratedV1: true,
       realOhlcPairsMigratedV2: true,
       realOhlcPairsMigratedV3: true
@@ -4164,8 +4171,15 @@ function getSignalTimeframe(s: Pick<SignalItem, 'timeframe' | 'expirySeconds'> |
   return 'M1';
 }
 
-function getActiveTimeframeMode(): 'M1' | 'M5' {
-  return autoPilot.timeframeMode === 'M5' ? 'M5' : 'M1';
+function getActiveTimeframeMode(): 'M1' | 'M5' | 'BOTH' {
+  if (autoPilot.timeframeMode === 'M5') return 'M5';
+  if (autoPilot.timeframeMode === 'M1') return 'M1';
+  return 'BOTH';
+}
+
+function isOfficialTelegramTimeframeEnabled(tf: 'M1' | 'M5'): boolean {
+  const mode = getActiveTimeframeMode();
+  return mode === 'BOTH' || mode === tf;
 }
 
 let latestRobotOnlyM1Signal: SignalItem | null = null;
@@ -4184,7 +4198,8 @@ function getLiveRobotActiveSignal(
   // Strict Market Guard: Never return any active signal if global Forex market is closed
   if (!isGlobalForexMarketOpen()) return null;
 
-  const targetTf: 'M1' | 'M5' = timeframeFilter || getActiveTimeframeMode();
+  const fallbackMode = getActiveTimeframeMode();
+  const targetTf: 'M1' | 'M5' = timeframeFilter || (fallbackMode === 'M5' ? 'M5' : 'M1');
   const durSec = targetTf === 'M5' ? 300 : 60;
   const maxAgeSec = targetTf === 'M5' ? 420 : 180;
   const maxLeadSec = targetTf === 'M5' ? 360 : 180;
@@ -4521,7 +4536,11 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
 
     const sanitizedSignalM1 = sanitizeLiveSig(liveSigM1, 'M1');
     const sanitizedSignalM5 = sanitizeLiveSig(liveSigM5, 'M5');
-    const sanitizedSignal = activeTfMode === 'M5' ? sanitizedSignalM5 : sanitizedSignalM1;
+    const sanitizedSignal = activeTfMode === 'M5'
+      ? sanitizedSignalM5
+      : activeTfMode === 'M1'
+      ? sanitizedSignalM1
+      : (sanitizedSignalM1 || sanitizedSignalM5);
 
     const updatedAt = customIso || new Date().toISOString();
     const tradingHoursMessage = workingStatus.isLocked
@@ -9598,19 +9617,17 @@ async function dispatchVipMomentumPauseSignal(
   const targetEntryTimestamp = Math.floor(targetEntryDate.getTime() / 1000);
   const entryMinute = String(targetEntryDate.getMinutes()).padStart(2, '0');
 
-  // 2. Duplicate guard on exact same candle timestamp:
+  // 2. Duplicate guard on exact same M1 candle timestamp:
   const duplicateExists = signalsStore.some(
-    s => s.targetEntryTimestamp === targetEntryTimestamp
+    s => getSignalTimeframe(s) === 'M1' && s.targetEntryTimestamp === targetEntryTimestamp
   );
   if (duplicateExists) {
-    return { ok: false, error: 'تم إرسال إشارة لهذه الشمعة بالفعل' };
+    return { ok: false, error: 'تم إرسال إشارة M1 لهذه الشمعة بالفعل' };
   }
 
-  // 3. Strict Post-Trade Cooldown Requirement:
-  // "المسج كل دقيقتين بعد اغلاق الصفقة التي مفتوحة"
-  // Trade candle runs for 60 seconds. Must wait 120 seconds AFTER candle closes (total 180s from entry).
+  // 3. Strict Post-Trade Cooldown Requirement (M1 only — never blocked by M5 signals):
   const latestVipSignal = signalsStore.find(
-    s => s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || Boolean(s.vipTelegramMessageId)
+    s => getSignalTimeframe(s) === 'M1' && (s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || Boolean(s.vipTelegramMessageId))
   );
   if (latestVipSignal) {
     const tradeCloseTimeMs = latestVipSignal.targetEntryTimestamp
@@ -9626,8 +9643,8 @@ async function dispatchVipMomentumPauseSignal(
     }
   }
 
-  // When official Telegram session mode is M5, keep M1 completely isolated as robot-only (never claim official locks or pollute signalsStore/WebPush)
-  if (isAuto && getActiveTimeframeMode() === 'M5') {
+  // When official Telegram session mode is M5 only, keep M1 isolated as robot-only (never claim official locks or pollute signalsStore/WebPush)
+  if (isAuto && !isOfficialTelegramTimeframeEnabled('M1')) {
     const robotM1Sig: SignalItem = {
       id: `sig-mp1r-${targetEntryTimestamp}`,
       asset: candidate.pair,
@@ -9690,11 +9707,11 @@ async function dispatchVipMomentumPauseSignal(
     }
   }
   if (isAuto) {
-    const cloudSignalLockClaimed = await claimFirestoreDistributedSignalLock(targetEntryTimestamp, candidate.pair);
+    const cloudSignalLockClaimed = await claimFirestoreDistributedSignalLock(targetEntryTimestamp, candidate.pair, 'M1');
     if (!cloudSignalLockClaimed) {
       return {
         ok: false,
-        error: 'تم إرسال إشارة لهذه الدقيقة عبر الخادم الرئيسي مسبقاً (منع التعارض)'
+        error: 'تم إرسال إشارة M1 لهذه الدقيقة عبر الخادم الرئيسي مسبقاً (منع التعارض)'
       };
     }
   }
@@ -9777,7 +9794,7 @@ async function dispatchVipMomentumPauseSignal(
     `━━━━━━━━━━━━━━━━━━━━`,
     `📊 الزوج: ${candidate.pair} (🌐)`,
     `🎯 الاتجاه: ${dirSymbol}`,
-    `⏱️ وقت الدخول: :${entryMinute} (تنفيذ فوري عند :00.00 ⚡)`,
+    `⏱️ المدة: 1 دقيقة (M1) | الدخول الدقيق: :${entryMinute}:00 (تنفيذ فوري عند :00.00 ⚡)`,
     `💰 العائد المتوقع على المنصة: 85%+ (صفقة مباشرة بدون مضاعفات Zero Gale)`,
     `🎯 قوة ونسبة نجاح الإشارة المتوقعة: ${successPercent}% 📈`,
     `📈 التوافق الفني (${confluence.supportingCount} من 4 مؤشرات معتمدة ✅):`,
@@ -9820,7 +9837,7 @@ async function dispatchVipMomentumPauseSignal(
   // Update signalsStore in memory (instant /api/quotex-robot/feed) AND push robot_feed/live + Telegram in parallel FIRST!
   signalsStore = [
     newSignal,
-    ...signalsStore.filter(s => s.id !== newSignal.id && s.targetEntryTimestamp !== targetEntryTimestamp)
+    ...signalsStore.filter(s => s.id !== newSignal.id && !(getSignalTimeframe(s) === 'M1' && s.targetEntryTimestamp === targetEntryTimestamp))
   ].slice(0, 50);
 
   lastDispatchedEpochMinute = targetEntryTimestamp;
@@ -10005,7 +10022,7 @@ async function dispatchM5MomentumPauseSignal(
   const targetEntryDate = new Date(targetEntryTimestamp * 1000);
   const entryMinute = String(targetEntryDate.getMinutes()).padStart(2, '0');
   const entryHour = String(targetEntryDate.getHours()).padStart(2, '0');
-  const isOfficialM5 = getActiveTimeframeMode() === 'M5';
+  const isOfficialM5 = isOfficialTelegramTimeframeEnabled('M5');
 
   let successPercent = 87 + (confluence.supportingCount || 3) * 2;
   if (confluence.momentumPause?.isContinuation) successPercent += 2;
@@ -10097,7 +10114,7 @@ async function dispatchM5MomentumPauseSignal(
 
   // Official M5 mode: send to Telegram + Web Push + Robot cloud feed + track stats
   if (isAuto) {
-    const cloudSignalLockClaimed = await claimFirestoreDistributedSignalLock(targetEntryTimestamp, candidate.pair);
+    const cloudSignalLockClaimed = await claimFirestoreDistributedSignalLock(targetEntryTimestamp, candidate.pair, 'M5');
     if (!cloudSignalLockClaimed) {
       return { ok: false, error: 'تم إرسال إشارة M5 لنفس الشمعة عبر الخادم الرئيسي مسبقاً' };
     }
@@ -10105,7 +10122,7 @@ async function dispatchM5MomentumPauseSignal(
 
   signalsStore = [
     newSignal,
-    ...signalsStore.filter(s => s.id !== newSignal.id && s.targetEntryTimestamp !== targetEntryTimestamp)
+    ...signalsStore.filter(s => s.id !== newSignal.id && !(getSignalTimeframe(s) === 'M5' && s.targetEntryTimestamp === targetEntryTimestamp))
   ].slice(0, 50);
 
   const activeVipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
@@ -10467,10 +10484,9 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       return;
     }
 
-    // 2. Strict Post-Trade Cooldown Guard:
-    // Wait strictly 120 seconds (2 minutes) AFTER trade candle closes to capture back-to-back quality setups across different pairs.
+    // 2. Strict Post-Trade Cooldown Guard (M1 only — never blocked by M5 signals):
     const latestVip = signalsStore.find(
-      s => s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || Boolean(s.vipTelegramMessageId)
+      s => getSignalTimeframe(s) === 'M1' && (s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || Boolean(s.vipTelegramMessageId))
     );
     if (latestVip) {
       // 1-minute expiration: trade candle closes 60 seconds after entry
@@ -10483,9 +10499,9 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
       }
     }
 
-    // Pending trade guard: Never dispatch a new trade while any active trade is pending or executing
+    // Pending M1 trade guard: Never dispatch a new M1 trade while another M1 trade is pending
     const hasPendingTrade = signalsStore.some(
-      s => s.status === 'PENDING' && Date.now() - new Date(s.createdAt).getTime() < 80 * 1000
+      s => getSignalTimeframe(s) === 'M1' && s.status === 'PENDING' && Date.now() - new Date(s.createdAt).getTime() < 80 * 1000
     );
     if (hasPendingTrade) return;
 
@@ -13855,7 +13871,11 @@ async function startServer() {
       : null;
     const activeSignalM1Payload = formatRobotFeedSignal(latestSigM1, 'M1');
     const activeSignalM5Payload = formatRobotFeedSignal(latestSigM5, 'M5');
-    const activeSignalPayload = activeTfMode === 'M5' ? activeSignalM5Payload : activeSignalM1Payload;
+    const activeSignalPayload = activeTfMode === 'M5'
+      ? activeSignalM5Payload
+      : activeTfMode === 'M1'
+      ? activeSignalM1Payload
+      : (activeSignalM1Payload || activeSignalM5Payload);
 
     res.json({
       ok: true,
@@ -15567,7 +15587,7 @@ async function startServer() {
       minQualityScore: incoming.minQualityScore !== undefined ? Number(incoming.minQualityScore) : autoPilot.minQualityScore,
       intervalMinutes: Math.max(5, Number(incoming.intervalMinutes ?? autoPilot.intervalMinutes)),
       pairSelectionMode: incoming.pairSelectionMode || autoPilot.pairSelectionMode || 'custom_list',
-      timeframeMode: incoming.timeframeMode === 'M5' ? 'M5' : incoming.timeframeMode === 'M1' ? 'M1' : (autoPilot.timeframeMode || 'M1'),
+      timeframeMode: incoming.timeframeMode === 'M5' ? 'M5' : incoming.timeframeMode === 'M1' ? 'M1' : incoming.timeframeMode === 'BOTH' ? 'BOTH' : (autoPilot.timeframeMode || 'BOTH'),
       primaryFixedPair: incoming.primaryFixedPair ? String(incoming.primaryFixedPair).toUpperCase().trim() : (autoPilot.primaryFixedPair || 'EUR/JPY'),
       allowedPairs: Array.isArray(incoming.allowedPairs) && incoming.allowedPairs.length > 0 ? incoming.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY')) : (autoPilot.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY']),
       customPairsList: Array.isArray(incoming.customPairsList) && incoming.customPairsList.length > 0 ? incoming.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY')) : (autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY']),

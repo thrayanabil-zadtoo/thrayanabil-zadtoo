@@ -791,7 +791,7 @@ export function buildFloatingQuotexRobotScript(opts: RobotScriptBuildOptions): s
         tradeStakeUsd: Number(licDoc.tradeStake) || 5
       },
       allowedPairs: Array.isArray(feedMeta.allowedPairs) && feedMeta.allowedPairs.length > 0 ? feedMeta.allowedPairs : PERMANENT_SIX_PAIRS,
-      timeframeMode: feedMeta.timeframeMode === 'M5' ? 'M5' : 'M1',
+      timeframeMode: feedMeta.timeframeMode === 'M5' ? 'M5' : feedMeta.timeframeMode === 'M1' ? 'M1' : 'BOTH',
       activeSignal,
       activeSignalM1,
       activeSignalM5

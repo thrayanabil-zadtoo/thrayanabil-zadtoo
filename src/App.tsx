@@ -345,7 +345,7 @@ export interface AutoPilotConfig {
   resultNotificationStyle?: 'emoji_size' | 'photo';
   autoDailyReportEnabled?: boolean;
   lastDailyReportSentDate?: string;
-  timeframeMode?: 'M1' | 'M5';
+  timeframeMode?: 'M1' | 'M5' | 'BOTH';
   lastRunAt: string | null;
   nextRunAt: string | null;
   totalAutoSent: number;

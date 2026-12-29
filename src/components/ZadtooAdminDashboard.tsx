@@ -1108,29 +1108,37 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
             </div>
           </div>
 
-          {/* Official Telegram Session Timeframe Selector (M1 / M5) */}
+          {/* Official Telegram Session Timeframe Selector (M1 / M5 / BOTH) */}
           <div className="p-3.5 bg-sky-50/70 border border-sky-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="text-xs font-black text-slate-900">
-                ⏱️ الإطار الزمني الرسمي للجلسات (تيليجرام + الروبوت الافتراضي)
+                ⏱️ الإطار الزمني لإشارات تيليجرام الرسمية (M1 / M5 / الإثنان معاً)
               </div>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                لكل فريم مؤشرات مضبوطة تلقائياً: M1 بفلتر M5، وM5 بفلتر M15 + SuperTrend(10,2.5) + ADX ≥ 22.
+                عند اختيار <strong>الإثنان معاً</strong> تصل إشارات الدقيقة و5 دقائق لتيليجرام بوسم واضح لكل فريم، وكل عضو يشغّل الفريم الذي يختاره داخل الروبوت فقط.
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              {(['M1', 'M5'] as const).map((tf) => {
-                const activeTf = (autoPilot?.timeframeMode === 'M5' ? 'M5' : 'M1') === tf;
+            <div className="flex flex-wrap items-center gap-2">
+              {([
+                { id: 'BOTH', label: 'الإثنان معاً (M1 + M5)' },
+                { id: 'M1', label: '1 دقيقة (M1) فقط' },
+                { id: 'M5', label: '5 دقائق (M5) فقط' }
+              ] as const).map((opt) => {
+                const currentTfMode =
+                  autoPilot?.timeframeMode === 'M1' || autoPilot?.timeframeMode === 'M5'
+                    ? autoPilot.timeframeMode
+                    : 'BOTH';
+                const activeTf = currentTfMode === opt.id;
                 return (
                   <button
-                    key={`tf-mode-${tf}`}
+                    key={`tf-mode-${opt.id}`}
                     type="button"
                     disabled={isSavingPair || !onSaveAutoPilot}
                     onClick={async () => {
                       if (!onSaveAutoPilot) return;
                       setIsSavingPair(true);
                       try {
-                        await onSaveAutoPilot({ timeframeMode: tf });
+                        await onSaveAutoPilot({ timeframeMode: opt.id });
                       } finally {
                         setIsSavingPair(false);
                       }
@@ -1141,7 +1149,7 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
                         : 'bg-white text-slate-700 border-slate-300 hover:border-sky-400'
                     }`}
                   >
-                    {tf === 'M1' ? '1 دقيقة (M1)' : '5 دقائق (M5)'}
+                    {opt.label}
                   </button>
                 );
               })}
