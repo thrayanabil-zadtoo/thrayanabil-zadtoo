@@ -100,15 +100,14 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
   // Fallback defaults for pairs if autoPilot is loading
   const currentMode = autoPilot?.pairSelectionMode || 'fixed_single';
   const fixedPair = autoPilot?.primaryFixedPair || 'EUR/JPY';
-  const allowedPairs = autoPilot?.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+  const allowedPairs = autoPilot?.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
   const customPairs = autoPilot?.customPairsList || [
     'EUR/JPY',
     'GBP/JPY',
     'USD/CAD',
     'USD/CHF',
     'EUR/GBP',
-    'AUD/JPY',
-    'NZD/JPY'
+    'AUD/JPY'
   ];
 
   // Chart data for 7-day performance matching Screen 5
@@ -148,7 +147,7 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
     setTimeout(() => setBroadcastSuccessMessage(''), 4000);
   };
 
-  const PRIMARY_6_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+  const PRIMARY_6_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
 
   const handleSelectMode = async (mode: 'fixed_single' | 'custom_list' | 'all_global') => {
     if (!onSaveAutoPilot) return;
@@ -181,7 +180,7 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
         customPairsList: PRIMARY_6_PAIRS,
         pairSelectionMode: 'custom_list'
       });
-      setBroadcastSuccessMessage('⚡ تم تفعيل وتثبيت الـ 7 أزواج المعتمدة (شموع حقيقية) بنجاح: (EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY, NZD/JPY)!');
+      setBroadcastSuccessMessage('⚡ تم تفعيل وتثبيت الـ 6 أزواج المعتمدة (شموع حقيقية) بنجاح: (EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY)!');
       setTimeout(() => setBroadcastSuccessMessage(''), 5000);
     } finally {
       setIsSavingPair(false);
@@ -1109,6 +1108,46 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
             </div>
           </div>
 
+          {/* Official Telegram Session Timeframe Selector (M1 / M5) */}
+          <div className="p-3.5 bg-sky-50/70 border border-sky-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-black text-slate-900">
+                ⏱️ الإطار الزمني الرسمي للجلسات (تيليجرام + الروبوت الافتراضي)
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                لكل فريم مؤشرات مضبوطة تلقائياً: M1 بفلتر M5، وM5 بفلتر M15 + SuperTrend(10,2.5) + ADX ≥ 22.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {(['M1', 'M5'] as const).map((tf) => {
+                const activeTf = (autoPilot?.timeframeMode === 'M5' ? 'M5' : 'M1') === tf;
+                return (
+                  <button
+                    key={`tf-mode-${tf}`}
+                    type="button"
+                    disabled={isSavingPair || !onSaveAutoPilot}
+                    onClick={async () => {
+                      if (!onSaveAutoPilot) return;
+                      setIsSavingPair(true);
+                      try {
+                        await onSaveAutoPilot({ timeframeMode: tf });
+                      } finally {
+                        setIsSavingPair(false);
+                      }
+                    }}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-black border transition-all cursor-pointer ${
+                      activeTf
+                        ? 'bg-sky-600 text-white border-sky-600 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-300 hover:border-sky-400'
+                    }`}
+                  >
+                    {tf === 'M1' ? '1 دقيقة (M1)' : '5 دقائق (M5)'}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* 3 Modes selector */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <button
@@ -1211,10 +1250,10 @@ export const ZadtooAdminDashboard: React.FC<ZadtooAdminDashboardProps> = ({
                   disabled={isSavingPair}
                   onClick={handleActivatePrimary6Pairs}
                   className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                  title="تفعيل الأزواج السبعة المعتمدة فوراً (شموع مكتملة): EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY, NZD/JPY"
+                  title="تفعيل الأزواج الستة المعتمدة فوراً (شموع مكتملة): EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY"
                 >
                   <Zap className="w-3.5 h-3.5" />
-                  <span>⚡ تفعيل الـ 7 أزواج المعتمدة دفعة واحدة</span>
+                  <span>⚡ تفعيل الـ 6 أزواج المعتمدة دفعة واحدة</span>
                 </button>
                 <span className="text-[11px] text-slate-500 font-bold bg-white px-2 py-1 rounded-lg border border-slate-200">
                   المفعلة: {allowedPairs.length} من {customPairs.length}

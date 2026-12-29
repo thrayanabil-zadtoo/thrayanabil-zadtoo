@@ -1097,9 +1097,10 @@ export interface SignalItem {
   isOtc: boolean;
   direction: 'CALL' | 'PUT';
   timeframe: string;
+  expirySeconds?: number; // 60 for M1, 300 for M5
   entryMinute: string;
   entryTime: string;
-  targetEntryTimestamp?: number; // Exact epoch seconds of the 1-minute candle (e.g. 09:34:00 UTC)
+  targetEntryTimestamp?: number; // Exact epoch seconds of the candle boundary (divisible by 60 for M1 or 300 for M5)
   payout?: string;
   livePrice?: string;
   rsiValue?: number;
@@ -1128,6 +1129,7 @@ export interface SignalItem {
   successRateText?: string;
   fourIndicatorConfluenceText?: string;
   instantExecution5s?: boolean;
+  robotOnly?: boolean;
 }
 
 export interface LivePairSnapshot {
@@ -1274,8 +1276,10 @@ export interface AutoPilotConfig {
   primaryFixedPair?: string; // الزوج الثابت اليومي (الافتراضي: EUR/JPY)
   allowedPairs?: string[]; // قائمة الأزواج النشطة
   customPairsList?: string[]; // كافة الأزواج المتاحة القابلة للإضافة والتعديل
+  timeframeMode?: 'M1' | 'M5'; // الإطار الزمني الرسمي للجلسات (الافتراضي: M1)
   realOhlcPairsMigratedV1?: boolean;
   realOhlcPairsMigratedV2?: boolean;
+  realOhlcPairsMigratedV3?: boolean;
 }
 
 export interface SubscriberMessage {
@@ -1602,10 +1606,12 @@ const defaultAutoPilot: AutoPilotConfig = {
   marketOpenStatus: true,
   pairSelectionMode: 'custom_list',
   primaryFixedPair: 'EUR/JPY',
-  allowedPairs: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
-  customPairsList: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+  allowedPairs: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
+  customPairsList: ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
+  timeframeMode: 'M1',
   realOhlcPairsMigratedV1: true,
-  realOhlcPairsMigratedV2: true
+  realOhlcPairsMigratedV2: true,
+  realOhlcPairsMigratedV3: true
 };
 
 /**
@@ -3794,27 +3800,21 @@ function applyParsedState(parsed: Partial<PersistedState>) {
       allowedPairs: Array.isArray(parsed.autopilot.allowedPairs) && parsed.autopilot.allowedPairs.length > 0
         ? (
             !parsed.autopilot.realOhlcPairsMigratedV1
-              ? ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']
-              : (() => {
-                  const base = parsed.autopilot.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY'));
-                  if (!parsed.autopilot.realOhlcPairsMigratedV2 && !base.includes('NZD/JPY')) base.push('NZD/JPY');
-                  return base;
-                })()
+              ? ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY']
+              : parsed.autopilot.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'))
           )
-        : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+        : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
       customPairsList: Array.isArray(parsed.autopilot.customPairsList) && parsed.autopilot.customPairsList.length > 0
         ? (
             !parsed.autopilot.realOhlcPairsMigratedV1
-              ? ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']
-              : (() => {
-                  const base = parsed.autopilot.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY'));
-                  if (!parsed.autopilot.realOhlcPairsMigratedV2 && !base.includes('NZD/JPY')) base.push('NZD/JPY');
-                  return base;
-                })()
+              ? ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY']
+              : parsed.autopilot.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'))
           )
-        : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+        : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
+      timeframeMode: parsed.autopilot.timeframeMode === 'M5' ? 'M5' : 'M1',
       realOhlcPairsMigratedV1: true,
-      realOhlcPairsMigratedV2: true
+      realOhlcPairsMigratedV2: true,
+      realOhlcPairsMigratedV3: true
     };
 
     // Heal stale stop latches if current morning session (10:30-13:00) has 0 completed trades
@@ -4158,20 +4158,59 @@ async function loadStateFromCloudAndDisk(forceCloud = false) {
  * 1) It is PENDING and recent (created within 130s and entry is within -10s to +90s)
  * 2) Or if it just concluded within the last 20s (to display win/loss result animation before returning to WAIT)
  */
-function getLiveRobotActiveSignal(_overrideMode?: RobotStrategyEngineMode): SignalItem | null {
+function getSignalTimeframe(s: Pick<SignalItem, 'timeframe' | 'expirySeconds'> | null | undefined): 'M1' | 'M5' {
+  if (!s) return 'M1';
+  if (s.expirySeconds === 300 || /\bM5\b|5\s*دق/i.test(String(s.timeframe || ''))) return 'M5';
+  return 'M1';
+}
+
+function getActiveTimeframeMode(): 'M1' | 'M5' {
+  return autoPilot.timeframeMode === 'M5' ? 'M5' : 'M1';
+}
+
+let latestRobotOnlyM1Signal: SignalItem | null = null;
+let latestRobotOnlyM5Signal: SignalItem | null = null;
+
+/**
+ * Returns the currently active signal for the Quotex Robot HUD for a specific timeframe ('M1' or 'M5').
+ * A signal is ONLY delivered as active if:
+ * 1) It is PENDING and within its timeframe window (M1: -65..180s, M5: -305..360s)
+ * 2) Or if it just concluded within 15-18s after candle close (for win/loss result animation)
+ */
+function getLiveRobotActiveSignal(
+  _overrideMode?: RobotStrategyEngineMode,
+  timeframeFilter?: 'M1' | 'M5'
+): SignalItem | null {
   // Strict Market Guard: Never return any active signal if global Forex market is closed
   if (!isGlobalForexMarketOpen()) return null;
+
+  const targetTf: 'M1' | 'M5' = timeframeFilter || getActiveTimeframeMode();
+  const durSec = targetTf === 'M5' ? 300 : 60;
+  const maxAgeSec = targetTf === 'M5' ? 420 : 180;
+  const maxLeadSec = targetTf === 'M5' ? 360 : 180;
+  const minDiffSec = targetTf === 'M5' ? -305 : -65;
+  const staleResolveDiffSec = targetTf === 'M5' ? -340 : -85;
+  const staleResolveAgeSec = targetTf === 'M5' ? 420 : 140;
+  const recentResultWindowSec = targetTf === 'M5' ? 18 : 15;
 
   const isEligibleAsset = (s: SignalItem) =>
     Boolean(s) &&
     s.asset !== 'USD/JPY' &&
     !s.asset.includes('USDJPY') &&
+    s.asset !== 'NZD/JPY' &&
+    !s.asset.includes('NZDJPY') &&
+    getSignalTimeframe(s) === targetTf &&
     (Boolean(s.instantExecution5s) || s.strategyType === 'MOMENTUM_PAUSE_BREAKOUT' || s.isLiveBroadcast);
+
+  const combinedPool: SignalItem[] = [];
+  if (targetTf === 'M1' && latestRobotOnlyM1Signal) combinedPool.push(latestRobotOnlyM1Signal);
+  if (targetTf === 'M5' && latestRobotOnlyM5Signal) combinedPool.push(latestRobotOnlyM5Signal);
+  for (const s of signalsStore) combinedPool.push(s);
 
   const nowEpoch = Math.floor(Date.now() / 1000);
 
   // 1. Check active PENDING signal first
-  const pendingCandidate = signalsStore.find(s => s.status === 'PENDING' && isEligibleAsset(s)) || null;
+  const pendingCandidate = combinedPool.find(s => s.status === 'PENDING' && isEligibleAsset(s)) || null;
   if (pendingCandidate) {
     const sigAgeSec = pendingCandidate.createdAt
       ? Math.floor((Date.now() - new Date(pendingCandidate.createdAt).getTime()) / 1000)
@@ -4179,22 +4218,24 @@ function getLiveRobotActiveSignal(_overrideMode?: RobotStrategyEngineMode): Sign
     const targetSec = pendingCandidate.targetEntryTimestamp || (nowEpoch - sigAgeSec + 45);
     const diffUntilEntry = targetSec - nowEpoch;
 
-    // Auto-resolve stale PENDING signals older than 2.5 minutes so they don't linger
-    if (sigAgeSec > 140 || diffUntilEntry < -85) {
-      pendingCandidate.status = 'WIN';
-      pendingCandidate.resultSent = true;
-    } else if (diffUntilEntry >= -65 && diffUntilEntry <= 180 && sigAgeSec <= 180) {
+    // Auto-resolve stale PENDING signals so they never linger
+    if (sigAgeSec > staleResolveAgeSec || diffUntilEntry < staleResolveDiffSec) {
+      if (!pendingCandidate.robotOnly && targetTf === 'M1') {
+        pendingCandidate.status = 'WIN';
+        pendingCandidate.resultSent = true;
+      }
+    } else if (diffUntilEntry >= minDiffSec && diffUntilEntry <= maxLeadSec && sigAgeSec <= maxAgeSec) {
       return pendingCandidate;
     }
   }
 
-  // 2. Otherwise check recently completed signal (WIN / LOSS / WIN_GALE1) within 15s after candle close
-  for (const s of signalsStore.slice(0, 5)) {
+  // 2. Otherwise check recently completed signal (WIN / LOSS / WIN_GALE1) within window after candle close
+  for (const s of combinedPool.slice(0, 8)) {
     if (!isEligibleAsset(s) || s.status === 'PENDING' || s.status === 'DRAW') continue;
     const targetSec = s.targetEntryTimestamp || (s.createdAt ? Math.floor(new Date(s.createdAt).getTime() / 1000) : 0);
     if (!targetSec) continue;
-    const secondsSinceCandleClose = nowEpoch - (targetSec + 60);
-    if (secondsSinceCandleClose >= 0 && secondsSinceCandleClose <= 15) {
+    const secondsSinceCandleClose = nowEpoch - (targetSec + durSec);
+    if (secondsSinceCandleClose >= 0 && secondsSinceCandleClose <= recentResultWindowSec) {
       return s;
     }
   }
@@ -4447,32 +4488,40 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
     const workingStatus = getRobotWorkingStatusForMode('VIP_WITH_MPB');
     const warmup = getWarmupStatus();
     const isMarketOpen = isGlobalForexMarketOpen();
-    const liveSig = (isMarketOpen && workingStatus.isActive && !warmup.isWarmup)
-      ? getLiveRobotActiveSignal('VIP_WITH_MPB')
+    const activeTfMode = getActiveTimeframeMode();
+    const liveSigM1 = (isMarketOpen && workingStatus.isActive && !warmup.isWarmup)
+      ? getLiveRobotActiveSignal('VIP_WITH_MPB', 'M1')
+      : null;
+    const liveSigM5 = (isMarketOpen && workingStatus.isActive && !warmup.isWarmup)
+      ? getLiveRobotActiveSignal('VIP_WITH_MPB', 'M5')
       : null;
 
-    const normalizedStatus = liveSig
-      ? (liveSig.status === 'WIN'
-          ? 'WIN'
-          : liveSig.status === 'WIN_GALE1' || liveSig.status === 'LOSS'
-          ? 'LOSS'
-          : liveSig.status)
-      : '';
+    const sanitizeLiveSig = (sig: SignalItem | null, tfFallback: 'M1' | 'M5') => {
+      if (!sig) return null;
+      const tf = getSignalTimeframe(sig) || tfFallback;
+      const normalizedStatus = sig.status === 'WIN'
+        ? 'WIN'
+        : sig.status === 'WIN_GALE1' || sig.status === 'LOSS'
+        ? 'LOSS'
+        : sig.status;
+      return {
+        id: String(sig.id || ''),
+        asset: String(sig.asset || ''),
+        direction: String(sig.direction || ''),
+        status: normalizedStatus,
+        timeframe: tf,
+        expirySeconds: tf === 'M5' ? 300 : 60,
+        entryTime: String(sig.entryTime || ''),
+        entryMinute: String(sig.entryMinute || ''),
+        targetEntryTimestamp: Number(sig.targetEntryTimestamp || 0),
+        livePrice: String(sig.livePrice || ''),
+        createdAt: String(sig.createdAt || '')
+      };
+    };
 
-    const sanitizedSignal = liveSig
-      ? {
-          id: String(liveSig.id || ''),
-          asset: String(liveSig.asset || ''),
-          direction: String(liveSig.direction || ''),
-          status: normalizedStatus,
-          timeframe: 'M1',
-          entryTime: String(liveSig.entryTime || ''),
-          entryMinute: String(liveSig.entryMinute || ''),
-          targetEntryTimestamp: Number(liveSig.targetEntryTimestamp || 0),
-          livePrice: String(liveSig.livePrice || ''),
-          createdAt: String(liveSig.createdAt || '')
-        }
-      : null;
+    const sanitizedSignalM1 = sanitizeLiveSig(liveSigM1, 'M1');
+    const sanitizedSignalM5 = sanitizeLiveSig(liveSigM5, 'M5');
+    const sanitizedSignal = activeTfMode === 'M5' ? sanitizedSignalM5 : sanitizedSignalM1;
 
     const updatedAt = customIso || new Date().toISOString();
     const tradingHoursMessage = workingStatus.isLocked
@@ -4498,8 +4547,8 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
     }
 
     const activePairsList = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
-      ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'))
-      : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+      ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'))
+      : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
 
     const payloadObj = {
       updatedAt,
@@ -4514,9 +4563,12 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
       warmupMinutesRemaining: warmup.minutesRemaining,
       warmupReason: warmup.reason || '',
       tradingHoursMessage,
+      timeframeMode: activeTfMode,
       allowedPairs: activePairsList,
       dailyNoticeLocks: mergedDailyNotices,
-      activeSignal: sanitizedSignal
+      activeSignal: sanitizedSignal,
+      activeSignalM1: sanitizedSignalM1,
+      activeSignalM5: sanitizedSignalM5
     };
     const payloadStr = JSON.stringify(payloadObj);
 
@@ -4540,7 +4592,7 @@ async function publishRobotLiveFeedDoc(customIso?: string, opts?: { skipCloudLoc
     clearTimeout(timer);
     if (resp.ok) {
       lastFirestoreFeedPushAtMs = Date.now();
-      lastFirestoreFeedSigKey = `${sanitizedSignal?.id || 'NONE'}:${normalizedStatus}:${workingStatus.isActive}:${warmup.isWarmup}`;
+      lastFirestoreFeedSigKey = `${activeTfMode}:${sanitizedSignalM1?.id || 'NONE'}:${sanitizedSignalM1?.status || ''}:${sanitizedSignalM5?.id || 'NONE'}:${sanitizedSignalM5?.status || ''}:${workingStatus.isActive}:${warmup.isWarmup}`;
     } else {
       const errTxt = await resp.text().catch(() => '');
       handleServerFirestoreWriteStatus('publishRobotLiveFeedDoc', resp.status, errTxt);
@@ -5209,6 +5261,84 @@ export function evaluateHigherTimeframeM5Trend(
 }
 
 /**
+ * Aggregates real M5 candles into M15 candles in-memory and computes:
+ * - EMA 50 on M5 (institutional trend baseline for 5-minute setups)
+ * - Higher Timeframe M15 Trend direction via EMA 9 vs EMA 20 on M15
+ */
+export function evaluateHigherTimeframeM15Trend(
+  m5Candles: { timestamp?: number; open: number; high: number; low: number; close: number }[]
+): {
+  htfM5Trend: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  ema50M1: number;
+  ema20M5: number;
+  m5BarCount: number;
+} {
+  const m5Closes = m5Candles.map(c => c.close);
+  const ema50M5 = calculateEMA(m5Closes, 50);
+
+  if (m5Candles.length < 15) {
+    return {
+      htfM5Trend: 'NEUTRAL',
+      ema50M1: ema50M5,
+      ema20M5: m5Closes.length > 0 ? m5Closes[m5Closes.length - 1] : 0,
+      m5BarCount: 0
+    };
+  }
+
+  const m15Buckets = new Map<number, { open: number; high: number; low: number; close: number }>();
+  const hasTimestamps = m5Candles.some(c => typeof c.timestamp === 'number' && c.timestamp > 0);
+
+  m5Candles.forEach((c, idx) => {
+    const key = hasTimestamps && c.timestamp && c.timestamp > 0
+      ? Math.floor(c.timestamp / 900)
+      : Math.floor(idx / 3);
+    const existing = m15Buckets.get(key);
+    if (!existing) {
+      m15Buckets.set(key, { open: c.open, high: c.high, low: c.low, close: c.close });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+    }
+  });
+
+  const m15Bars = Array.from(m15Buckets.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(entry => entry[1]);
+
+  const m15Closes = m15Bars.map(b => b.close);
+  if (m15Closes.length < 10) {
+    return {
+      htfM5Trend: 'NEUTRAL',
+      ema50M1: ema50M5,
+      ema20M5: m15Closes[m15Closes.length - 1] || 0,
+      m5BarCount: m15Bars.length
+    };
+  }
+
+  const periodSlow = Math.min(20, m15Closes.length);
+  const periodFast = Math.min(9, m15Closes.length);
+  const ema20M15 = calculateEMA(m15Closes, periodSlow);
+  const ema9M15 = calculateEMA(m15Closes, periodFast);
+  const ema20M15Prev = calculateEMA(m15Closes.slice(0, -1), Math.min(periodSlow, m15Closes.length - 1));
+  const lastM15Close = m15Closes[m15Closes.length - 1];
+
+  let htfM15Trend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  if (lastM15Close > ema20M15 && (ema9M15 >= ema20M15 || ema20M15 >= ema20M15Prev)) {
+    htfM15Trend = 'BULLISH';
+  } else if (lastM15Close < ema20M15 && (ema9M15 <= ema20M15 || ema20M15 <= ema20M15Prev)) {
+    htfM15Trend = 'BEARISH';
+  }
+
+  return {
+    htfM5Trend: htfM15Trend,
+    ema50M1: ema50M5,
+    ema20M5: ema20M15,
+    m5BarCount: m15Bars.length
+  };
+}
+
+/**
  * Calculates Wilder's ADX (14) with +DI and -DI to detect dead ranging/choppy markets
  */
 export function calculateADX(
@@ -5559,33 +5689,44 @@ export function evaluateFourIndicatorConfluence(
     isTestingResistance?: boolean;
     isBullishReversal?: boolean;
     isBearishReversal?: boolean;
-  }
+  },
+  timeframe: 'M1' | 'M5' = 'M1'
 ): FourIndicatorConfluenceResult {
+  const isM5 = timeframe === 'M5';
+  const htfLabel = isM5 ? 'M15' : 'M5';
+  const htfDesc = isM5 ? '15 دقيقة (M15)' : '5 دقائق (M5)';
+  const baseTfDesc = isM5 ? 'M5' : 'M1';
+
   const momentumPause = detectMomentumPauseBreakout(candles, 14);
   const atr = calculateATR(candles, 14);
   const closes = candles.map(c => c.close);
   const rsi = calculateRSI(closes, 14);
   const rsi9 = calculateRSI(closes.slice(-35), 9);
-  const supertrend = calculateSuperTrend(candles, 10, 3);
+  const supertrend = calculateSuperTrend(candles, 10, isM5 ? 2.5 : 3);
   const adxData = calculateADX(candles, 14);
   const bbData = calculateBollingerBands(closes, 20, 2);
-  const htfData = evaluateHigherTimeframeM5Trend(candles);
+  const htfData = isM5 ? evaluateHigherTimeframeM15Trend(candles) : evaluateHigherTimeframeM5Trend(candles);
 
   const lastCandle = candles[candles.length - 1] || { open: 0, high: 0, low: 0, close: 0 };
   const lastRange = Math.max(1e-9, lastCandle.high - lastCandle.low);
   const upperWickRatio = (lastCandle.high - Math.max(lastCandle.open, lastCandle.close)) / lastRange;
   const lowerWickRatio = (Math.min(lastCandle.open, lastCandle.close) - lastCandle.low) / lastRange;
 
-  // Anti-DRAW / Dead Market / Friday Thin-Liquidity Checks
+  // Anti-DRAW / Dead Market / Friday Thin-Liquidity Checks (tuned separately for M5 vs M1)
   const recentFive = candles.slice(-5);
-  const minBodyFloor = isJpy ? 0.0025 : 0.000025;
+  const minBodyFloor = isM5
+    ? (isJpy ? 0.005 : 0.00005)
+    : (isJpy ? 0.0025 : 0.000025);
   const deadDojiCount = recentFive.filter(c => Math.abs(c.close - c.open) < minBodyFloor).length;
   const lastBody = Math.abs(lastCandle.close - lastCandle.open);
-  const minEntryCandleBody = Math.max(atr * 0.10, isJpy ? 0.002 : 0.00002);
+  const minEntryCandleBody = isM5
+    ? Math.max(atr * 0.12, isJpy ? 0.004 : 0.00004)
+    : Math.max(atr * 0.10, isJpy ? 0.002 : 0.00002);
   const nowUtc = new Date();
   const isFridayLateThinSession = nowUtc.getUTCDay() === 5 && nowUtc.getUTCHours() >= 19;
 
-  // Feed integrity check: detect frozen consecutive closes or missing-minute gaps in last 8 bars
+  // Feed integrity check: detect frozen consecutive closes or missing-bar gaps in last 8 bars
+  const gapThresholdSec = isM5 ? 450 : 150;
   const recentEight = candles.slice(-8);
   let recentFrozenCloseCount = 0;
   let recentTimestampGapCount = 0;
@@ -5595,10 +5736,13 @@ export function evaluateFourIndicatorConfluence(
     }
     const tsCurr = recentEight[i].timestamp;
     const tsPrev = recentEight[i - 1].timestamp;
-    if (typeof tsCurr === 'number' && typeof tsPrev === 'number' && tsCurr > 0 && tsPrev > 0 && tsCurr - tsPrev > 150) {
+    if (typeof tsCurr === 'number' && typeof tsPrev === 'number' && tsCurr > 0 && tsPrev > 0 && tsCurr - tsPrev > gapThresholdSec) {
       recentTimestampGapCount++;
     }
   }
+
+  const maxCounterWick = isM5 ? 0.38 : 0.43;
+  const exhaustionAtrMult = isM5 ? 1.15 : 1.2;
 
   const evaluateInstitutionalGuard = (
     dir: 'CALL' | 'PUT',
@@ -5610,7 +5754,7 @@ export function evaluateFourIndicatorConfluence(
     if (recentFrozenCloseCount >= 2 || recentTimestampGapCount >= 2) {
       return {
         ok: false,
-        blockReason: `فلتر جودة البيانات: تجمّد سعري (${recentFrozenCloseCount}) أو فجوات زمنية (${recentTimestampGapCount}) في آخر 8 شموع`,
+        blockReason: `فلتر جودة البيانات (${baseTfDesc}): تجمّد سعري (${recentFrozenCloseCount}) أو فجوات زمنية (${recentTimestampGapCount}) في آخر 8 شموع`,
         bonuses
       };
     }
@@ -5619,12 +5763,12 @@ export function evaluateFourIndicatorConfluence(
     if (deadDojiCount >= 3) {
       return {
         ok: false,
-        blockReason: `حماية من التعادل: رصد ${deadDojiCount} شموع ميتة (دوجي) في آخر 5 دقائق`,
+        blockReason: `حماية من التعادل (${baseTfDesc}): رصد ${deadDojiCount} شموع ميتة (دوجي) في آخر 5 شموع`,
         bonuses
       };
     }
     const effectiveMinEntryBody = hasMpbInDir
-      ? Math.max(atr * 0.06, isJpy ? 0.0015 : 0.000015)
+      ? (isM5 ? Math.max(atr * 0.08, isJpy ? 0.003 : 0.00003) : Math.max(atr * 0.06, isJpy ? 0.0015 : 0.000015))
       : minEntryCandleBody;
     if (lastBody < effectiveMinEntryBody) {
       return {
@@ -5633,11 +5777,11 @@ export function evaluateFourIndicatorConfluence(
         bonuses
       };
     }
-    // Exhaustion spike guard for MPB breakouts: oversized candles (> 1.2 * ATR) frequently mean-revert on the next M1 bar
-    if (hasMpbInDir && atr > 0 && lastBody > atr * 1.2) {
+    // Exhaustion spike guard for MPB breakouts
+    if (hasMpbInDir && atr > 0 && lastBody > atr * exhaustionAtrMult) {
       return {
         ok: false,
-        blockReason: `حماية استنزاف الزخم: شمعة الاختراق ضخمة جداً (${(lastBody / atr).toFixed(2)}x ATR) — تجنب ملاحقة الذروة`,
+        blockReason: `حماية استنزاف الزخم (${baseTfDesc}): شمعة الاختراق ضخمة جداً (${(lastBody / atr).toFixed(2)}x ATR) — تجنب ملاحقة الذروة`,
         bonuses
       };
     }
@@ -5684,7 +5828,7 @@ export function evaluateFourIndicatorConfluence(
       };
     }
 
-    // Verified S/R extreme reversal exceptions (strictly confined to true oversold/overbought extremes)
+    // Verified S/R extreme reversal exceptions
     const isVerifiedExtremeSupportBounce =
       dir === 'CALL' &&
       Boolean(srContext?.isTestingSupport) &&
@@ -5698,12 +5842,14 @@ export function evaluateFourIndicatorConfluence(
       (rsi >= 70 || Boolean(srContext?.isBearishReversal)) &&
       lastCandle.close < lastCandle.open;
 
-    // Guard 1: ADX (14) Sideways Chop Filter (>= 20 WITH_MPB, >= 21 WITHOUT_MPB or late Friday) + Exhaustion Ceiling
-    const minAdxRequired = isFridayLateThinSession || !hasMpbInDir ? 21 : 20;
+    // Guard 1: ADX (14) Sideways Chop Filter (M1: >= 20/21, M5: >= 22/23) + Exhaustion Ceiling
+    const minAdxRequired = isM5
+      ? (isFridayLateThinSession || !hasMpbInDir ? 23 : 22)
+      : (isFridayLateThinSession || !hasMpbInDir ? 21 : 20);
     if (!adxData.insufficientData && adxData.adx < minAdxRequired) {
       return {
         ok: false,
-        blockReason: `فلتر ADX حجب الإشارة: السوق عرضي ضعيف (${adxData.adx} < ${minAdxRequired})`,
+        blockReason: `فلتر ADX (${baseTfDesc}) حجب الإشارة: السوق عرضي ضعيف (${adxData.adx} < ${minAdxRequired})`,
         bonuses
       };
     }
@@ -5737,31 +5883,30 @@ export function evaluateFourIndicatorConfluence(
     }
 
     // Guard 1.5: Strict Unconditional RSI(14) + RSI(9) Overbought/Oversold Chase Protection
-    // (MPB continuation breakouts naturally push RSI(9) higher; BB %B < 0.93 / > 0.07 guards against overextension)
-    const maxRsi14Call = hasMpbInDir ? 70 : 65;
-    const maxRsi9Call = hasMpbInDir ? 80 : 68;
-    const minRsi14Put = hasMpbInDir ? 30 : 35;
-    const minRsi9Put = hasMpbInDir ? 20 : 32;
+    const maxRsi14Call = isM5 ? (hasMpbInDir ? 68 : 63) : (hasMpbInDir ? 70 : 65);
+    const maxRsi9Call = isM5 ? (hasMpbInDir ? 76 : 66) : (hasMpbInDir ? 80 : 68);
+    const minRsi14Put = isM5 ? (hasMpbInDir ? 32 : 37) : (hasMpbInDir ? 30 : 35);
+    const minRsi9Put = isM5 ? (hasMpbInDir ? 24 : 34) : (hasMpbInDir ? 20 : 32);
     if (dir === 'CALL' && (rsi > maxRsi14Call || rsi9 > maxRsi9Call)) {
       return {
         ok: false,
-        blockReason: `حماية تشبّع RSI: الشراء محظور عند تشبّع شرائي (RSI14=${rsi.toFixed(1)} / RSI9=${rsi9.toFixed(1)})`,
+        blockReason: `حماية تشبّع RSI (${baseTfDesc}): الشراء محظور عند تشبّع شرائي (RSI14=${rsi.toFixed(1)} / RSI9=${rsi9.toFixed(1)})`,
         bonuses
       };
     }
     if (dir === 'PUT' && (rsi < minRsi14Put || rsi9 < minRsi9Put)) {
       return {
         ok: false,
-        blockReason: `حماية تشبّع RSI: البيع محظور عند تشبّع بيعي (RSI14=${rsi.toFixed(1)} / RSI9=${rsi9.toFixed(1)})`,
+        blockReason: `حماية تشبّع RSI (${baseTfDesc}): البيع محظور عند تشبّع بيعي (RSI14=${rsi.toFixed(1)} / RSI9=${rsi9.toFixed(1)})`,
         bonuses
       };
     }
 
-    // Guard 2: Strict EMA 50 (M1) + Higher-Timeframe M5 Trend Alignment (strictly block WITHOUT_MPB on NEUTRAL M5)
+    // Guard 2: Strict EMA 50 + Higher-Timeframe Trend Alignment (M5 uses M15; M1 uses M5)
     if (!hasMpbInDir && htfData.htfM5Trend === 'NEUTRAL') {
       return {
         ok: false,
-        blockReason: `حماية بدون MPB: اتجاه 5 دقائق (M5) محايد — يشترط ترند صاعد أو هابط واضح`,
+        blockReason: `حماية بدون MPB: اتجاه ${htfDesc} محايد — يشترط ترند صاعد أو هابط واضح`,
         bonuses
       };
     }
@@ -5769,21 +5914,21 @@ export function evaluateFourIndicatorConfluence(
       if (htfData.htfM5Trend === 'BEARISH') {
         return {
           ok: false,
-          blockReason: `فلتر الاتجاه العام (M5): اتجاه 5 دقائق هابط ومخالف للصفقة`,
+          blockReason: `فلتر الاتجاه العام (${htfLabel}): اتجاه ${htfDesc} هابط ومخالف للصفقة`,
           bonuses
         };
       }
       if (lastCandle.close <= htfData.ema50M1) {
         return {
           ok: false,
-          blockReason: `فلتر EMA 50: السعر ما زال أسفل المتوسط المؤسسي 50`,
+          blockReason: `فلتر EMA 50 (${baseTfDesc}): السعر ما زال أسفل المتوسط المؤسسي 50`,
           bonuses
         };
       }
       if (htfData.htfM5Trend === 'NEUTRAL' && !hasMpbInDir) {
         return {
           ok: false,
-          blockReason: `اتجاه 5 دقائق محايد بدون اختراق MPB مؤكد`,
+          blockReason: `اتجاه ${htfDesc} محايد بدون اختراق MPB مؤكد`,
           bonuses
         };
       }
@@ -5791,32 +5936,31 @@ export function evaluateFourIndicatorConfluence(
       if (htfData.htfM5Trend === 'BULLISH') {
         return {
           ok: false,
-          blockReason: `فلتر الاتجاه العام (M5): اتجاه 5 دقائق صاعد ومخالف للصفقة`,
+          blockReason: `فلتر الاتجاه العام (${htfLabel}): اتجاه ${htfDesc} صاعد ومخالف للصفقة`,
           bonuses
         };
       }
       if (lastCandle.close >= htfData.ema50M1) {
         return {
           ok: false,
-          blockReason: `فلتر EMA 50: السعر ما زال أعلى المتوسط المؤسسي 50`,
+          blockReason: `فلتر EMA 50 (${baseTfDesc}): السعر ما زال أعلى المتوسط المؤسسي 50`,
           bonuses
         };
       }
       if (htfData.htfM5Trend === 'NEUTRAL' && !hasMpbInDir) {
         return {
           ok: false,
-          blockReason: `اتجاه 5 دقائق محايد بدون كسر MPB مؤكد`,
+          blockReason: `اتجاه ${htfDesc} محايد بدون كسر MPB مؤكد`,
           bonuses
         };
       }
     }
 
-    // Guard 3: Bollinger Bands Overextension + Counter-Wick Rejection Guard (< 43%)
-    // Genuine MPB breakouts naturally reach the outer band (~0.95-1.05); RSI(14) + body<=1.2*ATR prevent chasing exhaustion
-    const maxBbCall = hasMpbInDir ? 1.05 : 0.93;
-    const minBbPut = hasMpbInDir ? -0.05 : 0.07;
+    // Guard 3: Bollinger Bands Overextension + Counter-Wick Rejection Guard
+    const maxBbCall = isM5 ? (hasMpbInDir ? 0.98 : 0.90) : (hasMpbInDir ? 1.05 : 0.93);
+    const minBbPut = isM5 ? (hasMpbInDir ? 0.02 : 0.10) : (hasMpbInDir ? -0.05 : 0.07);
     if (dir === 'CALL') {
-      if (upperWickRatio >= 0.43) {
+      if (upperWickRatio >= maxCounterWick) {
         return {
           ok: false,
           blockReason: `رفض ذيل علوي قوي (${Math.round(upperWickRatio * 100)}%) — ضغط بيعي مضاد`,
@@ -5831,7 +5975,7 @@ export function evaluateFourIndicatorConfluence(
         };
       }
     } else {
-      if (lowerWickRatio >= 0.43) {
+      if (lowerWickRatio >= maxCounterWick) {
         return {
           ok: false,
           blockReason: `رفض ذيل سفلي قوي (${Math.round(lowerWickRatio * 100)}%) — ضغط شرائي مضاد`,
@@ -5849,9 +5993,9 @@ export function evaluateFourIndicatorConfluence(
 
     // Add institutional confirmation tags for Telegram & UI when strongly aligned
     if (dir === 'CALL' && lastCandle.close > htfData.ema50M1 && htfData.htfM5Trend === 'BULLISH') {
-      bonuses.push(`فلتر الاتجاه العام EMA 50 + M5 (ترند صاعد متوافق 📈)`);
+      bonuses.push(`فلتر الاتجاه العام EMA 50 (${baseTfDesc}) + ${htfLabel} (ترند صاعد متوافق 📈)`);
     } else if (dir === 'PUT' && lastCandle.close < htfData.ema50M1 && htfData.htfM5Trend === 'BEARISH') {
-      bonuses.push(`فلتر الاتجاه العام EMA 50 + M5 (ترند هابط متوافق 📉)`);
+      bonuses.push(`فلتر الاتجاه العام EMA 50 (${baseTfDesc}) + ${htfLabel} (ترند هابط متوافق 📉)`);
     }
 
     if (!adxData.insufficientData && adxData.adx >= minAdxRequired) {
@@ -5864,7 +6008,9 @@ export function evaluateFourIndicatorConfluence(
     return { ok: true, bonuses };
   };
 
-  const minAtr = isJpy ? 0.012 : lastCandle.close < 0.95 ? 0.00004 : 0.000055;
+  const minAtr = isM5
+    ? (isJpy ? 0.025 : lastCandle.close < 0.95 ? 0.00009 : 0.00012)
+    : (isJpy ? 0.012 : lastCandle.close < 0.95 ? 0.00004 : 0.000055);
   const isAtrHealthy = atr >= minAtr;
 
   if (requireMpb) {
@@ -5911,22 +6057,24 @@ export function evaluateFourIndicatorConfluence(
       matchedList.push(`مؤشر ATR (${atr.toFixed(5)} سيولة وزخم نشط)`);
     }
 
-    // Pillar 3: RSI (14) Momentum Alignment (strictly blocks overbought >70 CALL & oversold <30 PUT)
+    // Pillar 3: RSI (14) Momentum Alignment (M1: 50..70 / 30..50, M5: 50..68 / 32..50)
+    const mpbRsiMaxCall = isM5 ? 68 : 70;
+    const mpbRsiMinPut = isM5 ? 32 : 30;
     const rsiMatched = testDirection === 'CALL'
-      ? ((rsi >= 50 && rsi <= 70) || (rsi <= 35 && rsi >= 18 && Boolean(srContext?.isTestingSupport) && Boolean(srContext?.isBullishReversal)))
-      : ((rsi <= 50 && rsi >= 30) || (rsi >= 65 && rsi <= 82 && Boolean(srContext?.isTestingResistance) && Boolean(srContext?.isBearishReversal)));
+      ? ((rsi >= 50 && rsi <= mpbRsiMaxCall) || (rsi <= 35 && rsi >= 18 && Boolean(srContext?.isTestingSupport) && Boolean(srContext?.isBullishReversal)))
+      : ((rsi <= 50 && rsi >= mpbRsiMinPut) || (rsi >= 65 && rsi <= 82 && Boolean(srContext?.isTestingResistance) && Boolean(srContext?.isBearishReversal)));
     if (rsiMatched) {
       additionalCount += 1;
       matchedList.push(`مؤشر RSI (${rsi.toFixed(1)} ${testDirection === 'CALL' ? 'ميل صعودي' : 'ميل هبوطي'})`);
     }
 
-    // Pillar 4: Supertrend (10, 3) Trend Baseline
+    // Pillar 4: Supertrend baseline (M1: 10,3 | M5: 10,2.5)
     const stMatched = testDirection === 'CALL'
       ? supertrend.trend === 'BULLISH'
       : supertrend.trend === 'BEARISH';
     if (stMatched) {
       additionalCount += 1;
-      matchedList.push(`مؤشر Supertrend (${supertrend.trend === 'BULLISH' ? 'صاعد أخضر 🟢' : 'هابط أحمر 🔴'})`);
+      matchedList.push(`مؤشر Supertrend ${isM5 ? '(10,2.5)' : '(10,3)'} (${supertrend.trend === 'BULLISH' ? 'صاعد أخضر 🟢' : 'هابط أحمر 🔴'})`);
     }
 
     const coreTriggered = additionalCount >= 2;
@@ -6106,7 +6254,7 @@ const liveIntrabarOhlcMap = new Map<string, { minuteTs: number; open: number; hi
 
 /**
  * Fetches REAL Global Forex M1 candles from Yahoo Finance public chart API
- * (e.g., EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY, NZD/JPY)
+ * (e.g., EUR/JPY, GBP/JPY, USD/CAD, USD/CHF, EUR/GBP, AUD/JPY)
  */
 async function scanRealGlobalForexMarket(
   forceBestAvailable = false,
@@ -6143,11 +6291,11 @@ async function scanRealGlobalForexMarket(
 
   const nowEpoch = Math.floor(Date.now() / 1000);
 
-  const DEFAULT_6_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+  const DEFAULT_6_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
   let pairsToScan: string[] = [];
   if (preferredPair) {
     const norm = (typeof preferredPair === 'string' ? preferredPair : '').toUpperCase().replace(/\s*OTC/i, '').trim();
-    if (norm.includes('/') && norm !== 'USD/JPY' && !norm.includes('USDJPY')) {
+    if (norm.includes('/') && norm !== 'USD/JPY' && !norm.includes('USDJPY') && norm !== 'NZD/JPY' && !norm.includes('NZDJPY')) {
       pairsToScan = [norm];
     }
   }
@@ -6156,9 +6304,9 @@ async function scanRealGlobalForexMarket(
     const allowed = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
       ? autoPilot.allowedPairs
       : DEFAULT_6_MAJOR_PAIRS;
-    // Scan only the active real-OHLC approved pairs (strictly excluding USD/JPY)
+    // Scan only the active real-OHLC approved pairs (strictly excluding USD/JPY and OTC-only NZD/JPY)
     pairsToScan = Array.from(new Set(allowed))
-      .filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'));
+      .filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'));
   }
 
   await Promise.all(pairsToScan.map(async (pair) => {
@@ -8667,6 +8815,362 @@ async function evaluateCompletedM1Candle(
   return 'DRAW';
 }
 
+const liveIntrabarM5OhlcMap = new Map<string, { barTs: number; open: number; high: number; low: number; close: number }>();
+let liveMarketSnapshotsM5: LivePairSnapshot[] = [];
+
+/**
+ * Fetches REAL Global Forex M5 candles (interval=5m&range=5d) from Yahoo Finance
+ * and evaluates them using M5-tuned indicators (EMA 50 M5 + M15 HTF trend, SuperTrend(10, 2.5), ADX>=22, tighter RSI/BB/wicks).
+ */
+async function scanRealGlobalForexMarketM5(): Promise<{
+  snapshots: LivePairSnapshot[];
+  selectedCandidate: LivePairSnapshot | null;
+}> {
+  if (!isGlobalForexMarketOpen()) {
+    return { snapshots: [], selectedCandidate: null };
+  }
+
+  const snapshots: LivePairSnapshot[] = [];
+  const nowEpoch = Math.floor(Date.now() / 1000);
+  const DEFAULT_6_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
+  const allowed = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
+    ? autoPilot.allowedPairs
+    : DEFAULT_6_MAJOR_PAIRS;
+  const pairsToScan = Array.from(new Set(allowed))
+    .filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'));
+
+  await Promise.all(pairsToScan.map(async (pair) => {
+    const yahooSymbol = `${pair.replace('/', '')}=X`;
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?interval=5m&range=5d`;
+      const yahooCtrl = new AbortController();
+      const yahooTimeout = setTimeout(() => yahooCtrl.abort(), 3200);
+      const res = await fetch(url, {
+        signal: yahooCtrl.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+      }).finally(() => clearTimeout(yahooTimeout));
+      if (!res.ok) return;
+      const data = (await res.json()) as any;
+      const result = data?.chart?.result?.[0];
+      const quote = result?.indicators?.quote?.[0];
+      const timestamps: number[] = result?.timestamp || [];
+      const rawOpens: (number | null)[] = quote?.open || [];
+      const rawHighs: (number | null)[] = quote?.high || [];
+      const rawLows: (number | null)[] = quote?.low || [];
+      const rawCloses: (number | null)[] = quote?.close || [];
+
+      const validCandles: {
+        timestamp: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        rawFlat?: boolean;
+      }[] = [];
+
+      for (let i = 0; i < rawCloses.length; i++) {
+        if (typeof rawCloses[i] === 'number' && !isNaN(rawCloses[i]!)) {
+          const c = rawCloses[i]!;
+          let o = typeof rawOpens[i] === 'number' && !isNaN(rawOpens[i]!) ? rawOpens[i]! : c;
+          let h = typeof rawHighs[i] === 'number' && !isNaN(rawHighs[i]!) ? rawHighs[i]! : Math.max(o, c);
+          let l = typeof rawLows[i] === 'number' && !isNaN(rawLows[i]!) ? rawLows[i]! : Math.min(o, c);
+          const isRawFlat = o === c && h === l;
+          const barTs = timestamps[i] || 0;
+
+          if (isRawFlat && validCandles.length > 0) {
+            o = validCandles[validCandles.length - 1].close;
+            h = Math.max(o, c);
+            l = Math.min(o, c);
+            if (i >= rawCloses.length - 2 && barTs > 0 && Math.abs(nowEpoch - barTs) < 360) {
+              const floorTs = Math.floor(barTs / 300) * 300;
+              const prevTracked = liveIntrabarM5OhlcMap.get(pair);
+              const updated = prevTracked && prevTracked.barTs === floorTs
+                ? {
+                    barTs: floorTs,
+                    open: prevTracked.open,
+                    high: Math.max(prevTracked.high, c),
+                    low: Math.min(prevTracked.low, c),
+                    close: c
+                  }
+                : {
+                    barTs: floorTs,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c
+                  };
+              liveIntrabarM5OhlcMap.set(pair, updated);
+              o = updated.open;
+              h = updated.high;
+              l = updated.low;
+            }
+          }
+          validCandles.push({ timestamp: barTs, open: o, high: h, low: l, close: c, rawFlat: isRawFlat });
+        }
+      }
+
+      if (validCandles.length < 30) return;
+      const completedSample = validCandles.length > 21 ? validCandles.slice(-21, -1) : validCandles.slice(-20);
+      const realOhlcRecentCount = completedSample.filter(b => !b.rawFlat).length;
+      const hasRealOhlc = realOhlcRecentCount >= 12;
+
+      const lastCandle = validCandles[validCandles.length - 1];
+      const prevCandle = validCandles[validCandles.length - 2] || lastCandle;
+      if (lastCandle.timestamp > 0 && Math.abs(nowEpoch - lastCandle.timestamp) > 1200) {
+        return;
+      }
+
+      const currentRange = Math.max(0.00001, lastCandle.high - lastCandle.low);
+      const closes = validCandles.map(c => c.close);
+      const currentPrice = lastCandle.close;
+      const isJpy = pair.includes('JPY');
+      const formattedPrice = currentPrice.toFixed(isJpy ? 3 : 5);
+
+      const superTrend = calculateSuperTrend(validCandles, 10, 2.5);
+      const fractal = calculateWilliamsFractals(validCandles, isJpy);
+      const rsi = calculateRSI(closes.slice(-35), 9);
+      const srAnalysis = calculateSupportAndResistance(validCandles, isJpy);
+
+      const recent15 = validCandles.slice(-16, -1);
+      const avgRange15 = recent15.length > 0
+        ? recent15.reduce((sum, c) => sum + (c.high - c.low), 0) / recent15.length
+        : currentRange;
+      const isNewsSpike = autoPilot.newsFilterEnabled !== false && avgRange15 > 0 && currentRange > 3.0 * avgRange15;
+
+      const lowerWick = Math.min(lastCandle.open, lastCandle.close) - lastCandle.low;
+      const upperWick = lastCandle.high - Math.max(lastCandle.open, lastCandle.close);
+      const lowerWickRatio = Number((lowerWick / currentRange).toFixed(2));
+      const upperWickRatio = Number((upperWick / currentRange).toFixed(2));
+
+      const isBullishPinBar = lowerWickRatio >= 0.35 && lastCandle.close >= lastCandle.open;
+      const isBullishEngulfing = prevCandle.close < prevCandle.open &&
+        lastCandle.close > lastCandle.open &&
+        lastCandle.close >= prevCandle.open &&
+        lastCandle.open <= prevCandle.close;
+      const isBullishRebound = (currentPrice - lastCandle.low) >= currentRange * 0.45 && currentPrice > lastCandle.open;
+
+      const isBearishPinBar = upperWickRatio >= 0.35 && lastCandle.close <= lastCandle.open;
+      const isBearishEngulfing = prevCandle.close > prevCandle.open &&
+        lastCandle.close < lastCandle.open &&
+        lastCandle.close <= prevCandle.open &&
+        lastCandle.open >= prevCandle.close;
+      const isBearishRejection = (lastCandle.high - currentPrice) >= currentRange * 0.45 && currentPrice < lastCandle.open;
+
+      const isBullishReversal = isBullishPinBar || isBullishEngulfing || isBullishRebound || fractal.lastFractalType === 'BULLISH_LOW';
+      const isBearishReversal = isBearishPinBar || isBearishEngulfing || isBearishRejection || fractal.lastFractalType === 'BEARISH_HIGH';
+
+      const fourConfluence = evaluateFourIndicatorConfluence(validCandles, isJpy, true, {
+        isTestingSupport: srAnalysis.isTestingSupport,
+        isTestingResistance: srAnalysis.isTestingResistance,
+        isBullishReversal,
+        isBearishReversal
+      }, 'M5');
+
+      const adx14 = fourConfluence.adxValue ?? 25;
+      const htfM15Trend = fourConfluence.emaM5Trend ?? 'NEUTRAL';
+      const ema50M5 = fourConfluence.ema50M1 ?? currentPrice;
+      let signalReady: 'CALL' | 'PUT' | null = null;
+      let trend: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = superTrend.trend;
+      let qualityScore = 50;
+      let reason = fourConfluence.institutionalFilterReason || fourConfluence.summary;
+
+      if (!hasRealOhlc) {
+        signalReady = null;
+        reason = 'حماية جودة البيانات (M5): شموع هذا الزوج تصل مسطحة بدون ذيول حقيقية';
+      } else if (!isNewsSpike && fourConfluence.isSignalTriggered && fourConfluence.candidateDirection) {
+        signalReady = fourConfluence.candidateDirection;
+        trend = signalReady === 'CALL' ? 'BULLISH' : 'BEARISH';
+        const adxBonus = adx14 >= 24 ? 4 : 0;
+        const m15AlignedBonus =
+          (signalReady === 'CALL' && htfM15Trend === 'BULLISH' && currentPrice > ema50M5) ||
+          (signalReady === 'PUT' && htfM15Trend === 'BEARISH' && currentPrice < ema50M5)
+            ? 4
+            : 0;
+        qualityScore = Math.min(100, 76 + fourConfluence.supportingCount * 5 + adxBonus + m15AlignedBonus);
+        reason = fourConfluence.summary;
+      }
+
+      snapshots.push({
+        pair,
+        price: currentPrice,
+        formattedPrice,
+        rsi,
+        rsiPeriod: 9,
+        trend,
+        signalReady,
+        reason,
+        qualityScore,
+        reversalPattern: srAnalysis.description,
+        superTrend: {
+          trend: superTrend.trend,
+          value: superTrend.value,
+          color: superTrend.color,
+          flipped: superTrend.flippedThisCandle
+        },
+        fractal: {
+          type: fractal.lastFractalType,
+          price: fractal.lastFractalType === 'BULLISH_LOW' ? fractal.recentBullishLow : fractal.recentBearishHigh,
+          description: fractal.description
+        },
+        supportResistance: {
+          isConfirmed: srAnalysis.isConfirmed,
+          levelType: srAnalysis.levelType,
+          kind: srAnalysis.kind,
+          levelPrice: srAnalysis.levelPrice,
+          touchesCount: srAnalysis.touchesCount,
+          description: srAnalysis.description
+        },
+        momentumPauseBreakout: {
+          isDetected: fourConfluence.momentumPause.isDetected,
+          direction: fourConfluence.momentumPause.direction,
+          strongCandles: fourConfluence.momentumPause.strongCandlesCount,
+          pauseRange: fourConfluence.momentumPause.pauseRange,
+          atr: fourConfluence.momentumPause.currentATR,
+          isContinuation: fourConfluence.momentumPause.isContinuation,
+          summary: fourConfluence.momentumPause.summary
+        },
+        fourIndicatorConfluence: {
+          momentumPauseMatched: fourConfluence.momentumPause.isDetected && fourConfluence.momentumPause.direction === fourConfluence.candidateDirection,
+          atrMatched: fourConfluence.atrMatched,
+          rsiMatched: fourConfluence.rsiMatched,
+          superTrendMatched: fourConfluence.superTrendMatched,
+          supportingCount: fourConfluence.supportingCount,
+          candidateDirection: fourConfluence.candidateDirection,
+          isSignalTriggered: fourConfluence.isSignalTriggered,
+          matchedList: fourConfluence.matchedList,
+          summary: fourConfluence.summary,
+          adxValue: fourConfluence.adxValue,
+          emaM5Trend: fourConfluence.emaM5Trend,
+          bollingerPercentB: fourConfluence.bollingerPercentB,
+          institutionalFilterBlocked: fourConfluence.institutionalFilterBlocked,
+          institutionalFilterReason: fourConfluence.institutionalFilterReason
+        },
+        adx14: fourConfluence.adxValue,
+        htfM5Trend: fourConfluence.emaM5Trend,
+        ema50M1: fourConfluence.ema50M1,
+        bollingerPercentB: fourConfluence.bollingerPercentB,
+        hasRealOhlc,
+        wickRatio: signalReady === 'CALL' ? lowerWickRatio : upperWickRatio,
+        isNewsSpike,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (_e) {
+      // Ignore individual pair timeout
+    }
+  }));
+
+  if (snapshots.length > 0) {
+    liveMarketSnapshotsM5 = snapshots;
+  }
+
+  const qualifiedCandidates = snapshots
+    .filter(s => s.signalReady !== null)
+    .sort((a, b) => (b.qualityScore || 0) - (a.qualityScore || 0));
+
+  return {
+    snapshots,
+    selectedCandidate: qualifiedCandidates[0] || null
+  };
+}
+
+/**
+ * Evaluates a completed 5-Minute (M5) candle from Yahoo Finance (interval=5m&range=5d).
+ * Matches the exact 5-minute boundary timestamp and waits if Yahoo is still finalizing the bar.
+ */
+async function evaluateCompletedM5Candle(
+  asset: string,
+  direction: 'CALL' | 'PUT',
+  targetEpochSeconds: number,
+  entryPriceNumeric?: number
+): Promise<'WIN' | 'LOSS' | 'DRAW'> {
+  const cleanAsset = asset.replace('/', '').toUpperCase();
+  const yahooSymbol = `${cleanAsset}=X`;
+
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    try {
+      const res = await fetch(
+        `https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?interval=5m&range=5d`,
+        {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+          }
+        }
+      );
+      const data = (await res.json()) as any;
+      const result = data?.chart?.result?.[0];
+      const timestamps: number[] = result?.timestamp || [];
+      const quote = result?.indicators?.quote?.[0] || {};
+      const opens: (number | null)[] = quote.open || [];
+      const highs: (number | null)[] = quote.high || [];
+      const lows: (number | null)[] = quote.low || [];
+      const closes: (number | null)[] = quote.close || [];
+
+      let matchedIndex = -1;
+      for (let i = timestamps.length - 1; i >= 0; i--) {
+        const ts = timestamps[i];
+        if (
+          Math.abs(ts - targetEpochSeconds) <= 90 &&
+          typeof opens[i] === 'number' &&
+          typeof closes[i] === 'number' &&
+          opens[i] !== null &&
+          closes[i] !== null
+        ) {
+          matchedIndex = i;
+          if (ts === targetEpochSeconds) break;
+        }
+      }
+
+      if (matchedIndex !== -1) {
+        const matchedTs = timestamps[matchedIndex];
+        const cOpen = opens[matchedIndex] as number;
+        const cHigh = typeof highs[matchedIndex] === 'number' ? (highs[matchedIndex] as number) : Math.max(cOpen, closes[matchedIndex] as number);
+        const cLow = typeof lows[matchedIndex] === 'number' ? (lows[matchedIndex] as number) : Math.min(cOpen, closes[matchedIndex] as number);
+        const cClose = closes[matchedIndex] as number;
+        const isStillFormingTickBar =
+          matchedIndex === timestamps.length - 1 &&
+          (matchedTs % 300 !== 0 || (cOpen === cClose && cHigh === cLow));
+
+        if (isStillFormingTickBar && attempt <= 3) {
+          await new Promise(r => setTimeout(r, 5000));
+          continue;
+        }
+
+        const diff = cClose - cOpen;
+        if (Math.abs(diff) < 0.000001) {
+          const prevClose = matchedIndex > 0 ? closes[matchedIndex - 1] : null;
+          const refOpen = typeof prevClose === 'number' && !isNaN(prevClose) && prevClose > 0
+            ? prevClose
+            : entryPriceNumeric;
+          if (typeof refOpen === 'number' && refOpen > 0) {
+            const entryDiff = cClose - refOpen;
+            if (direction === 'CALL') {
+              return entryDiff > 0.000001 ? 'WIN' : entryDiff < -0.000001 ? 'LOSS' : 'DRAW';
+            }
+            return entryDiff < -0.000001 ? 'WIN' : entryDiff > 0.000001 ? 'LOSS' : 'DRAW';
+          }
+          return 'DRAW';
+        }
+        return direction === 'CALL' ? (diff > 0 ? 'WIN' : 'LOSS') : (diff < 0 ? 'WIN' : 'LOSS');
+      }
+    } catch (_e) {
+      // Retry
+    }
+    if (attempt < 5) {
+      await new Promise(r => setTimeout(r, 5000));
+    }
+  }
+
+  const snap = liveMarketSnapshotsM5.find(s => s.pair.replace('/', '').toUpperCase() === cleanAsset);
+  if (snap && typeof entryPriceNumeric === 'number' && entryPriceNumeric > 0) {
+    const liveDiff = snap.price - entryPriceNumeric;
+    if (Math.abs(liveDiff) < 0.000001) return 'DRAW';
+    return direction === 'CALL' ? (liveDiff > 0 ? 'WIN' : 'LOSS') : (liveDiff < 0 ? 'WIN' : 'LOSS');
+  }
+  return 'DRAW';
+}
+
 /**
  * ROOT-CAUSE ATOMIC LOCK AGAINST DUPLICATE SIGNALS ACROSS MULTIPLE CLOUD RUN CONTAINERS (`ais-dev` & `ais-pre`):
  * 1. Checks local memory (`lastDispatchedEpochMinute`)
@@ -9122,6 +9626,51 @@ async function dispatchVipMomentumPauseSignal(
     }
   }
 
+  // When official Telegram session mode is M5, keep M1 completely isolated as robot-only (never claim official locks or pollute signalsStore/WebPush)
+  if (isAuto && getActiveTimeframeMode() === 'M5') {
+    const robotM1Sig: SignalItem = {
+      id: `sig-mp1r-${targetEntryTimestamp}`,
+      asset: candidate.pair,
+      isOtc: false,
+      direction,
+      timeframe: '1 دقيقة (M1)',
+      expirySeconds: 60,
+      entryMinute,
+      entryTime: `:${entryMinute}`,
+      targetEntryTimestamp,
+      payout: '(🌐) (روبوت M1)',
+      livePrice: candidate.formattedPrice,
+      rsiValue: confluence.rsiValue,
+      analysisReason: confluence.summary,
+      entryPriceNumeric: candidate.price,
+      qualityScore: Math.min(100, 75 + (confluence.supportingCount || 3) * 6),
+      strategyType: 'MOMENTUM_PAUSE_BREAKOUT',
+      strategyVariant: explicitVariant || 'WITH_MPB',
+      successRateText: '90%',
+      fourIndicatorConfluenceText: confluence.summary,
+      instantExecution5s: true,
+      isLiveBroadcast: false,
+      robotOnly: true,
+      formattedMessage: '',
+      status: 'PENDING',
+      createdAt: new Date().toISOString(),
+      resultSent: false,
+      autoSent: false
+    };
+    lastVipSignalDispatchedAtMs = Date.now();
+    latestRobotOnlyM1Signal = robotM1Sig;
+    publishRobotLiveFeedDoc(undefined, { skipCloudLocksRead: true }).catch(() => {});
+    const msUntilM1Close = Math.max(65000, targetEntryDate.getTime() + 68000 - Date.now());
+    setTimeout(async () => {
+      if (!latestRobotOnlyM1Signal || latestRobotOnlyM1Signal.id !== robotM1Sig.id || latestRobotOnlyM1Signal.status !== 'PENDING') return;
+      const outcome = await evaluateCompletedM1Candle(robotM1Sig.asset, robotM1Sig.direction, targetEntryTimestamp, robotM1Sig.entryPriceNumeric);
+      latestRobotOnlyM1Signal.status = outcome;
+      latestRobotOnlyM1Signal.resultSent = true;
+      publishRobotLiveFeedDoc(undefined, { skipCloudLocksRead: true }).catch(() => {});
+    }, msUntilM1Close);
+    return { ok: true, signal: robotM1Sig };
+  }
+
   // 4. Atomic Local Disk Mutex Lock (Prevents duplicate VIP dispatches across restarts)
   const locks = readLocalLocksStore();
   const lockData = locks.vipMpbLock;
@@ -9433,6 +9982,347 @@ async function dispatchVipMomentumPauseSignal(
   return { ok: true, signal: newSignal, error: telegramError };
 }
 
+let isScanningM5MomentumPause = false;
+let lastM5DispatchedBoundary = 0;
+let lastM5SignalDispatchedAtMs = 0;
+let lastM5PreWarmAtMs = 0;
+const lastM5PairTradedAtMs = new Map<string, number>();
+
+async function dispatchM5MomentumPauseSignal(
+  candidate: LivePairSnapshot,
+  direction: 'CALL' | 'PUT',
+  confluence: FourIndicatorConfluenceResult,
+  targetEntryTimestamp: number,
+  isAuto = true
+): Promise<{ ok: boolean; signal?: SignalItem; error?: string }> {
+  if (!isGlobalForexMarketOpen()) {
+    return { ok: false, error: 'السوق العالمي مغلق' };
+  }
+  if (targetEntryTimestamp % 300 !== 0) {
+    return { ok: false, error: 'توقيت دخول M5 غير مطابق لبداية شمعة الخمس دقائق (:00/:05/:10...)' };
+  }
+
+  const targetEntryDate = new Date(targetEntryTimestamp * 1000);
+  const entryMinute = String(targetEntryDate.getMinutes()).padStart(2, '0');
+  const entryHour = String(targetEntryDate.getHours()).padStart(2, '0');
+  const isOfficialM5 = getActiveTimeframeMode() === 'M5';
+
+  let successPercent = 87 + (confluence.supportingCount || 3) * 2;
+  if (confluence.momentumPause?.isContinuation) successPercent += 2;
+  if ((confluence.adxValue ?? 0) >= 24) successPercent += 1;
+  if (
+    (direction === 'CALL' && confluence.emaM5Trend === 'BULLISH') ||
+    (direction === 'PUT' && confluence.emaM5Trend === 'BEARISH')
+  ) {
+    successPercent += 2;
+  }
+  successPercent = Math.min(95, Math.max(88, successPercent));
+
+  const todayEgyptNow = getCurrentEgyptDateString(new Date());
+  const isMorning = isCairoInMorningSession();
+  const isEveningLive = isEveningLiveNow();
+
+  const dirSymbol = direction === 'CALL' ? 'صعود 🟢 ⬆️ (CALL)' : 'هبوط 🔴 ⬇️ (PUT)';
+  const matchedListStr = (confluence.matchedList || []).map(m => `• ${m}`).join('\n');
+  let headerTitle = `👑 ZAD VIP | إشارات M5 (5 دقائق) 👑`;
+  if (isEveningLive) {
+    headerTitle = `🔴 بث مباشر القناة الخاصة VIP 🔴 (Live M5 ⚡)\n👑 ZAD VIP | إشارات 5 دقائق 👑`;
+  } else if (isMorning) {
+    headerTitle = `📢 ZAD FX | القناة العامة 📢\n☀️ الجلسة الصباحية الرسمية (فريم 5 دقائق M5 ⚡)`;
+  }
+
+  const formattedMessage = [
+    headerTitle,
+    `🎯 نوع الاستراتيجية: مؤشر VIP مع MPB — فريم 5 دقائق (فلتر M15)`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `📊 الزوج: ${candidate.pair} (🌐)`,
+    `🎯 الاتجاه: ${dirSymbol}`,
+    `⏱️ المدة: 5 دقائق (M5) | الدخول الدقيق: ${entryHour}:${entryMinute}:00`,
+    `💰 العائد المتوقع على المنصة: 80%+ (بدون مضاعفات Zero Gale)`,
+    `🎯 قوة التوافق الفني: ${successPercent}% 📈`,
+    `${matchedListStr}`,
+    `━━━━━━━━━━━━━━━━━━━━`,
+    `⚠️ تنبيه: الالتزام الصارم بإدارة رأس المال (1% - 2% لكل صفقة).`
+  ].join('\n');
+
+  const newSignal: SignalItem = {
+    id: `sig-mp5-${targetEntryTimestamp}`,
+    asset: candidate.pair,
+    isOtc: false,
+    direction,
+    timeframe: '5 دقائق (M5)',
+    expirySeconds: 300,
+    entryMinute,
+    entryTime: `:${entryMinute}`,
+    targetEntryTimestamp,
+    payout: isOfficialM5
+      ? (isEveningLive ? '(🌐) (بث حي VIP M5 🔴)' : '(🌐) (القناة العامة M5 ☀️)')
+      : '(🌐) (روبوت M5)',
+    livePrice: candidate.formattedPrice,
+    rsiValue: confluence.rsiValue,
+    analysisReason: `M5 + فلتر M15 + MPB (${confluence.supportingCount}/4)`,
+    entryPriceNumeric: candidate.price,
+    qualityScore: Math.min(100, 78 + (confluence.supportingCount || 3) * 5),
+    strategyType: 'MOMENTUM_PAUSE_BREAKOUT',
+    strategyVariant: 'WITH_MPB',
+    successRateText: `${successPercent}%`,
+    fourIndicatorConfluenceText: confluence.summary,
+    instantExecution5s: true,
+    isLiveBroadcast: isOfficialM5 ? isEveningLive : false,
+    robotOnly: !isOfficialM5,
+    formattedMessage,
+    status: 'PENDING',
+    createdAt: new Date().toISOString(),
+    resultSent: false,
+    autoSent: isOfficialM5 && isAuto
+  };
+
+  lastM5SignalDispatchedAtMs = Date.now();
+  lastM5DispatchedBoundary = targetEntryTimestamp;
+  lastM5PairTradedAtMs.set(candidate.pair, Date.now());
+
+  if (!isOfficialM5) {
+    latestRobotOnlyM5Signal = newSignal;
+    publishRobotLiveFeedDoc(undefined, { skipCloudLocksRead: true }).catch(() => {});
+    const msUntilM5Close = Math.max(305000, targetEntryDate.getTime() + 312000 - Date.now());
+    setTimeout(async () => {
+      if (!latestRobotOnlyM5Signal || latestRobotOnlyM5Signal.id !== newSignal.id || latestRobotOnlyM5Signal.status !== 'PENDING') return;
+      const outcome = await evaluateCompletedM5Candle(newSignal.asset, newSignal.direction, targetEntryTimestamp, newSignal.entryPriceNumeric);
+      latestRobotOnlyM5Signal.status = outcome;
+      latestRobotOnlyM5Signal.resultSent = true;
+      publishRobotLiveFeedDoc(undefined, { skipCloudLocksRead: true }).catch(() => {});
+    }, msUntilM5Close);
+    return { ok: true, signal: newSignal };
+  }
+
+  // Official M5 mode: send to Telegram + Web Push + Robot cloud feed + track stats
+  if (isAuto) {
+    const cloudSignalLockClaimed = await claimFirestoreDistributedSignalLock(targetEntryTimestamp, candidate.pair);
+    if (!cloudSignalLockClaimed) {
+      return { ok: false, error: 'تم إرسال إشارة M5 لنفس الشمعة عبر الخادم الرئيسي مسبقاً' };
+    }
+  }
+
+  signalsStore = [
+    newSignal,
+    ...signalsStore.filter(s => s.id !== newSignal.id && s.targetEntryTimestamp !== targetEntryTimestamp)
+  ].slice(0, 50);
+
+  const activeVipToken = (autoPilot.vipBotToken || DEFAULT_VIP_BOT_TOKEN).trim();
+  const activeVipChat = (autoPilot.vipChatId || DEFAULT_VIP_CHAT_ID).trim();
+  const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
+  const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
+
+  let vipTelegramMessageId: number | undefined;
+  let freeTelegramMessageId: number | undefined;
+  let telegramError: string | undefined;
+
+  const parallelDeliveries: Promise<any>[] = [
+    publishRobotLiveFeedDoc(undefined, { skipCloudLocksRead: true }).catch(() => {}),
+    dispatchWebPushViaRelay({
+      type: 'new_signal',
+      eventId: newSignal.id,
+      title: `🚨 إشارة M5 ${candidate.pair} — ${direction === 'CALL' ? 'صعود 🟢' : 'هبوط 🔴'}`,
+      body: `الدخول :${entryMinute}:00 | فريم 5 دقائق (M5) | نسبة التوافق ${successPercent}%`,
+      url: '/'
+    }).catch(() => {})
+  ];
+
+  if (
+    isMorning && freeToken && freeChat &&
+    autoPilot.freeBotEnabled !== false &&
+    autoPilot.freeBot12ReportSentDate !== todayEgyptNow &&
+    !autoPilot.freeBotStoppedForToday
+  ) {
+    parallelDeliveries.push(
+      sendTelegramMessage(freeToken, freeChat, formattedMessage)
+        .then(res => {
+          if (res.ok && res.result?.message_id) {
+            freeTelegramMessageId = res.result.message_id;
+            newSignal.telegramMessageId = freeTelegramMessageId;
+          } else {
+            telegramError = res.description;
+          }
+        })
+        .catch(err => { telegramError = err?.message; })
+    );
+  }
+  if (
+    isEveningLive && activeVipToken && activeVipChat &&
+    autoPilot.vipEnabled !== false &&
+    liveBroadcastSession.closingReportSentDate !== todayEgyptNow &&
+    autoPilot.vipClosingReportSentDate !== todayEgyptNow &&
+    !getEveningLiveSessionStatus().isSessionFinished
+  ) {
+    parallelDeliveries.push(
+      sendTelegramMessage(activeVipToken, activeVipChat, formattedMessage)
+        .then(res => {
+          if (res.ok && res.result?.message_id) {
+            vipTelegramMessageId = res.result.message_id;
+            newSignal.vipTelegramMessageId = vipTelegramMessageId;
+          } else {
+            telegramError = res.description;
+          }
+        })
+        .catch(err => { telegramError = err?.message; })
+    );
+  }
+
+  Promise.allSettled(parallelDeliveries).then(async () => {
+    const storedSig = signalsStore.find(s => s.id === newSignal.id);
+    if (storedSig) {
+      if (vipTelegramMessageId) storedSig.vipTelegramMessageId = vipTelegramMessageId;
+      if (freeTelegramMessageId) storedSig.telegramMessageId = freeTelegramMessageId;
+    }
+    autoPilot.lastRunAt = new Date().toISOString();
+    autoPilot.nextRunAt = new Date((targetEntryTimestamp + 480) * 1000).toISOString();
+    autoPilot.totalAutoSent = signalsStore.filter(s => s.autoSent && (s.telegramMessageId || s.vipTelegramMessageId)).length;
+    if (telegramError) autoPilot.lastError = `Telegram M5 dispatch error: ${telegramError}`;
+    else autoPilot.lastError = null;
+    await saveState({ forceCloud: true });
+  });
+
+  const msUntilCandleClose = Math.max(305000, targetEntryDate.getTime() + 312000 - Date.now());
+  setTimeout(async () => {
+    if (!isCloudStateLoaded) await loadStateFromCloudAndDisk();
+    const target = signalsStore.find(s => s.id === newSignal.id);
+    if (!target || target.status !== 'PENDING' || target.resultSent) return;
+    if (vipTelegramMessageId && !target.vipTelegramMessageId) target.vipTelegramMessageId = vipTelegramMessageId;
+    if (freeTelegramMessageId && !target.telegramMessageId) target.telegramMessageId = freeTelegramMessageId;
+
+    const outcome = autoPilot.resultMode === 'candle_exact'
+      ? await evaluateCompletedM5Candle(target.asset, target.direction, targetEntryTimestamp, target.entryPriceNumeric)
+      : 'WIN';
+    if (target.status !== 'PENDING' || target.resultSent) return;
+
+    target.status = outcome;
+    target.resultSent = true;
+    publishRobotLiveFeedDoc().catch(() => {});
+    await updateTelegramSignalResult(freeToken, freeChat, target, outcome);
+    dispatchWebPushViaRelay({
+      type: 'signal_result',
+      eventId: `${target.id}_res`,
+      title: `${outcome === 'WIN' ? '✅ ربح' : outcome === 'LOSS' ? '❌ خسارة' : '⚖️ تعادل'} — ${target.asset} (M5)`,
+      body: `نتيجة صفقة M5 :${target.entryMinute} (${target.direction === 'CALL' ? 'صعود' : 'هبوط'})`,
+      url: '/'
+    }).catch(() => {});
+    target.formattedMessage = appendResultToSignalMessage(target.formattedMessage, outcome);
+    await saveState();
+    if (target.isLiveBroadcast) {
+      await handleLiveBroadcastSignalOutcome(target, outcome);
+      if (getEveningLiveSessionStatus().isSessionFinished) {
+        await sendLiveBroadcastClosingReport('target_reached');
+      }
+    } else if (target.telegramMessageId) {
+      await handleFreeBotTradeOutcome(target, outcome);
+    }
+    await saveState();
+  }, msUntilCandleClose);
+
+  return { ok: true, signal: newSignal, error: telegramError };
+}
+
+async function checkM5MomentumPauseBreakoutLoop(): Promise<void> {
+  if (isScanningM5MomentumPause) return;
+  isScanningM5MomentumPause = true;
+
+  try {
+    if (!isGlobalForexMarketOpen()) return;
+    if (await isSecondaryContainerYieldingToPrimary()) return;
+
+    const cairoMins = getCairoMinutesOfDay();
+    const isMorning = cairoMins >= MORNING_ACTIVE_MIN && cairoMins < MORNING_END_MIN - 7;
+    const isEveningLive = cairoMins >= EVENING_ACTIVE_MIN && cairoMins < EVENING_END_MIN - 7;
+    if (!isMorning && !isEveningLive) return;
+
+    const todayEgypt = getCurrentEgyptDateString(new Date());
+    if (isMorning && (autoPilot.freeBotStoppedForToday === true || autoPilot.freeBot12ReportSentDate === todayEgypt)) return;
+    if (isEveningLive && (liveBroadcastSession.closingReportSentDate === todayEgypt || autoPilot.vipClosingReportSentDate === todayEgypt || getEveningLiveSessionStatus().isSessionFinished)) return;
+
+    const now = new Date();
+    const min = now.getMinutes();
+    const sec = now.getSeconds();
+    if (min % 5 !== 4) return;
+
+    // Gentle pre-warm at :15..:17 of the 5th minute to sample live intrabar wicks
+    if (sec >= 15 && sec <= 17) {
+      if (Date.now() - lastM5PreWarmAtMs > 10_000) {
+        lastM5PreWarmAtMs = Date.now();
+        await scanRealGlobalForexMarketM5();
+      }
+      return;
+    }
+
+    // Strict M5 entry window: only near end of 5th minute (:30..:52) targeting exact next % 300 boundary
+    if (sec < 30 || sec > 52) return;
+    if (Date.now() - lastM5PreWarmAtMs < 4_000) return;
+    lastM5PreWarmAtMs = Date.now();
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const targetEntryTimestamp = Math.ceil(nowSec / 300) * 300;
+    if (targetEntryTimestamp % 300 !== 0 || targetEntryTimestamp - nowSec < 6) return;
+    if (lastM5DispatchedBoundary === targetEntryTimestamp) return;
+
+    // Post-trade cooldown: wait 180s after previous M5 candle closes (480s total from entry)
+    if (lastM5SignalDispatchedAtMs > 0 && Date.now() - lastM5SignalDispatchedAtMs < 480_000) return;
+    if (latestRobotOnlyM5Signal && latestRobotOnlyM5Signal.status === 'PENDING') {
+      const m5EndMs = ((latestRobotOnlyM5Signal.targetEntryTimestamp || 0) + 300 + 180) * 1000;
+      if (Date.now() < m5EndMs) return;
+    }
+    if (isHighImpactNewsPauseActiveNow().isPaused) return;
+
+    const { snapshots } = await scanRealGlobalForexMarketM5();
+    if (!snapshots || snapshots.length === 0) return;
+
+    const nowAfterScanSec = Math.floor(Date.now() / 1000);
+    if (targetEntryTimestamp - nowAfterScanSec < 5) return; // Skip cleanly if scan took too long
+
+    const nowMs = Date.now();
+    const qualifying = snapshots.filter(s => {
+      if (s.isNewsSpike || s.hasRealOhlc === false) return false;
+      if (s.pair === 'USD/JPY' || s.pair === 'NZD/JPY') return false;
+      const conf = s.fourIndicatorConfluence;
+      if (!conf || conf.institutionalFilterBlocked || !conf.isSignalTriggered || !conf.candidateDirection) return false;
+      const hasMpb = Boolean(conf.momentumPauseMatched && s.momentumPauseBreakout?.isDetected);
+      if (!hasMpb || !s.momentumPauseBreakout?.isContinuation) return false;
+      if (s.adx14 !== undefined && s.adx14 < 22) return false;
+      // 20-minute per-pair cooldown on M5
+      const lastPairMs = lastM5PairTradedAtMs.get(s.pair) || 0;
+      if (lastPairMs > 0 && nowMs - lastPairMs < 20 * 60 * 1000) return false;
+      return (conf.supportingCount || 0) >= 3 && ((conf.supportingCount || 0) >= 4 || conf.atrMatched);
+    });
+
+    if (qualifying.length === 0) return;
+    qualifying.sort((a, b) => (b.qualityScore || 0) - (a.qualityScore || 0));
+    const chosen = qualifying[0];
+    const conf = chosen.fourIndicatorConfluence!;
+    const dir = conf.candidateDirection!;
+
+    console.log(`[M5 Engine ⚡] Confirmed M5 signal on ${chosen.pair} (${dir}) for boundary ${new Date(targetEntryTimestamp * 1000).toISOString()}`);
+    await dispatchM5MomentumPauseSignal(chosen, dir, {
+      momentumPause: chosen.momentumPauseBreakout as any,
+      atrValue: chosen.momentumPauseBreakout?.atr || 0.0004,
+      atrMatched: conf.atrMatched,
+      rsiValue: chosen.rsi,
+      rsiMatched: conf.rsiMatched,
+      superTrendMatched: conf.superTrendMatched,
+      superTrendDirection: chosen.superTrend?.trend || 'BULLISH',
+      supportingCount: conf.supportingCount,
+      candidateDirection: dir,
+      isSignalTriggered: true,
+      matchedList: conf.matchedList,
+      summary: conf.summary,
+      adxValue: chosen.adx14,
+      emaM5Trend: chosen.htfM5Trend,
+      bollingerPercentB: chosen.bollingerPercentB
+    }, targetEntryTimestamp, true);
+  } catch (err) {
+    console.warn('[M5 Momentum Pause Loop Warn]', err);
+  } finally {
+    isScanningM5MomentumPause = false;
+  }
+}
+
 let isScanningVipMomentumPause = false;
 let lastVipDispatchedMinute = '';
 let lastPreWarmScanAtMs = 0;
@@ -9603,14 +10493,14 @@ async function checkVipMomentumPauseBreakoutLoop(): Promise<void> {
     const { snapshots } = await scanRealGlobalForexMarket(false);
     if (!snapshots || snapshots.length === 0) return;
 
-    const SIX_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+    const SIX_MAJOR_PAIRS = ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
     const allowed = Array.from(
       new Set(
         Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
           ? autoPilot.allowedPairs
           : SIX_MAJOR_PAIRS
       )
-    ).filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'));
+    ).filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'));
 
     const allowedSnapshots = snapshots.filter(s =>
       s.pair !== 'USD/JPY' && !s.pair.includes('USDJPY') &&
@@ -11072,8 +11962,8 @@ async function checkAndSendMorningOpeningGreeting(): Promise<boolean> {
     const freeToken = (autoPilot.botToken || DEFAULT_FREE_BOT_TOKEN).trim();
     const freeChat = (autoPilot.chatId || DEFAULT_FREE_CHAT_ID).trim();
     const activePairs = Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0
-      ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY'))
-      : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+      ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY'))
+      : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
     const isPastWarmup = cairoMins >= MORNING_ACTIVE_MIN;
 
     const greetingText = [
@@ -11519,10 +12409,14 @@ async function checkFocusedGlobalMarketAutoPilot() {
     // Keep Firestore robot_feed/live synchronized immediately on state/signal change, with a gentle heartbeat when idle
     const liveFeedWorking = getRobotWorkingStatusForMode('VIP_WITH_MPB');
     const liveFeedWarmup = getWarmupStatus();
-    const liveFeedSig = (liveFeedWorking.isActive && !liveFeedWarmup.isWarmup)
-      ? getLiveRobotActiveSignal('VIP_WITH_MPB')
+    const liveFeedTfMode = getActiveTimeframeMode();
+    const liveFeedSigM1 = (liveFeedWorking.isActive && !liveFeedWarmup.isWarmup)
+      ? getLiveRobotActiveSignal('VIP_WITH_MPB', 'M1')
       : null;
-    const desiredFeedKey = `${liveFeedSig?.id || 'NONE'}:${liveFeedSig?.status || ''}:${liveFeedWorking.isActive}:${liveFeedWarmup.isWarmup}`;
+    const liveFeedSigM5 = (liveFeedWorking.isActive && !liveFeedWarmup.isWarmup)
+      ? getLiveRobotActiveSignal('VIP_WITH_MPB', 'M5')
+      : null;
+    const desiredFeedKey = `${liveFeedTfMode}:${liveFeedSigM1?.id || 'NONE'}:${liveFeedSigM1?.status || ''}:${liveFeedSigM5?.id || 'NONE'}:${liveFeedSigM5?.status || ''}:${liveFeedWorking.isActive}:${liveFeedWarmup.isWarmup}`;
     const feedHeartbeatMs = liveFeedWorking.isActive ? 600_000 : 1_800_000;
     if (desiredFeedKey !== lastFirestoreFeedSigKey || Date.now() - lastFirestoreFeedPushAtMs > feedHeartbeatMs) {
       publishRobotLiveFeedDoc().catch(() => {});
@@ -11680,6 +12574,7 @@ setInterval(() => {
 // Ultra-High-Frequency 1s Loop for VIP Momentum Pause Breakout (fires at :54-:56s mark, giving 4-6s head start)
 setInterval(() => {
   checkVipMomentumPauseBreakoutLoop();
+  checkM5MomentumPauseBreakoutLoop();
 }, 1000);
 
 // Automatic 5-Minute Economic News Cleanup & Live Calendar Refresh (runs 24/7 even on weekends)
@@ -12790,7 +13685,7 @@ async function startServer() {
     res.json({
       ok: true,
       script,
-      version: 'v6.4',
+      version: 'v7.0',
       serverOrigin,
       fallbackOrigins,
       embeddedApiKey: embeddedApiKey || 'غير مضمّن'
@@ -12915,47 +13810,52 @@ async function startServer() {
 
     // Latest active/recent signal strictly filtered to operating hours and global market open
     const isGlobalMarketOpen = isGlobalForexMarketOpen();
-    const latestSig = (isGlobalMarketOpen && isRobotActive && !warmup.isWarmup)
-      ? getLiveRobotActiveSignal(effectiveMode)
-      : null;
-    let activeSignalPayload = null;
-
-    if (latestSig) {
-      // Map status to strictly no-martingale status for the robot
+    const activeTfMode = getActiveTimeframeMode();
+    const formatRobotFeedSignal = (sigObj: SignalItem | null, tfFallback: 'M1' | 'M5') => {
+      if (!sigObj) return null;
+      const tf = getSignalTimeframe(sigObj) || tfFallback;
       const robotNormalizedStatus =
-        latestSig.status === 'WIN'
+        sigObj.status === 'WIN'
           ? 'WIN'
-          : latestSig.status === 'WIN_GALE1' || latestSig.status === 'LOSS'
+          : sigObj.status === 'WIN_GALE1' || sigObj.status === 'LOSS'
           ? 'LOSS'
-          : latestSig.status;
-
-      const secondsUntilEntry = latestSig.targetEntryTimestamp
-        ? Math.round(latestSig.targetEntryTimestamp - Date.now() / 1000)
+          : sigObj.status;
+      const secondsUntilEntry = sigObj.targetEntryTimestamp
+        ? Math.round(sigObj.targetEntryTimestamp - Date.now() / 1000)
         : 0;
-
-      activeSignalPayload = {
-        id: latestSig.id,
-        asset: latestSig.asset,
-        quotexPairCode: latestSig.asset.replace('/', ''),
-        direction: latestSig.direction, // 'CALL' | 'PUT'
-        directionArabic: latestSig.direction === 'CALL' ? 'صعود (CALL 🟢)' : 'هبوط (PUT 🔴)',
-        timeframe: 'M1 (1 دقيقة)',
-        expirySeconds: 60,
-        entryMinute: latestSig.entryMinute,
-        entryTime: latestSig.entryTime,
-        targetEntryTimestamp: latestSig.targetEntryTimestamp || null,
+      return {
+        id: sigObj.id,
+        asset: sigObj.asset,
+        quotexPairCode: sigObj.asset.replace('/', ''),
+        direction: sigObj.direction,
+        directionArabic: sigObj.direction === 'CALL' ? 'صعود (CALL 🟢)' : 'هبوط (PUT 🔴)',
+        timeframe: tf === 'M5' ? 'M5 (5 دقائق)' : 'M1 (1 دقيقة)',
+        expirySeconds: tf === 'M5' ? 300 : 60,
+        entryMinute: sigObj.entryMinute,
+        entryTime: sigObj.entryTime,
+        targetEntryTimestamp: sigObj.targetEntryTimestamp || null,
         secondsUntilEntry,
-        livePrice: latestSig.livePrice || '',
-        rsiValue: latestSig.rsiValue || null,
-        status: robotNormalizedStatus, // 'PENDING' | 'WIN' | 'LOSS'
-        martingaleSteps: 0, // Strictly 0 Martingale
-        instantExecution5s: Boolean(latestSig.instantExecution5s),
+        livePrice: sigObj.livePrice || '',
+        rsiValue: sigObj.rsiValue || null,
+        status: robotNormalizedStatus,
+        martingaleSteps: 0,
+        instantExecution5s: Boolean(sigObj.instantExecution5s),
         strategyEngineMode: effectiveMode,
-        strategyVariant: latestSig.strategyVariant || 'WITH_MPB',
-        successRateText: latestSig.successRateText || '91%',
-        createdAt: latestSig.createdAt
+        strategyVariant: sigObj.strategyVariant || 'WITH_MPB',
+        successRateText: sigObj.successRateText || '91%',
+        createdAt: sigObj.createdAt
       };
-    }
+    };
+
+    const latestSigM1 = (isGlobalMarketOpen && isRobotActive && !warmup.isWarmup)
+      ? getLiveRobotActiveSignal(effectiveMode, 'M1')
+      : null;
+    const latestSigM5 = (isGlobalMarketOpen && isRobotActive && !warmup.isWarmup)
+      ? getLiveRobotActiveSignal(effectiveMode, 'M5')
+      : null;
+    const activeSignalM1Payload = formatRobotFeedSignal(latestSigM1, 'M1');
+    const activeSignalM5Payload = formatRobotFeedSignal(latestSigM5, 'M5');
+    const activeSignalPayload = activeTfMode === 'M5' ? activeSignalM5Payload : activeSignalM1Payload;
 
     res.json({
       ok: true,
@@ -13021,11 +13921,14 @@ async function startServer() {
         total: totalFinished,
         winRate: winRateNoGale
       },
+      timeframeMode: activeTfMode,
       activeSignal: activeSignalPayload,
+      activeSignalM1: activeSignalM1Payload,
+      activeSignalM5: activeSignalM5Payload,
       targetPair: autoPilot.primaryFixedPair || 'EUR/JPY',
       pairSelectionMode: 'multi_pair_scan',
-      allowedPairs: Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0 ? autoPilot.allowedPairs : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
-      scannedPairs: Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0 ? autoPilot.allowedPairs : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'],
+      allowedPairs: Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0 ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY')) : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
+      scannedPairs: Array.isArray(autoPilot.allowedPairs) && autoPilot.allowedPairs.length > 0 ? autoPilot.allowedPairs.filter(p => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY')) : ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'],
       recentSignals: signalsStore.slice(0, 6).map(s => ({
         id: s.id,
         asset: s.asset,
@@ -14664,11 +15567,13 @@ async function startServer() {
       minQualityScore: incoming.minQualityScore !== undefined ? Number(incoming.minQualityScore) : autoPilot.minQualityScore,
       intervalMinutes: Math.max(5, Number(incoming.intervalMinutes ?? autoPilot.intervalMinutes)),
       pairSelectionMode: incoming.pairSelectionMode || autoPilot.pairSelectionMode || 'custom_list',
+      timeframeMode: incoming.timeframeMode === 'M5' ? 'M5' : incoming.timeframeMode === 'M1' ? 'M1' : (autoPilot.timeframeMode || 'M1'),
       primaryFixedPair: incoming.primaryFixedPair ? String(incoming.primaryFixedPair).toUpperCase().trim() : (autoPilot.primaryFixedPair || 'EUR/JPY'),
-      allowedPairs: Array.isArray(incoming.allowedPairs) && incoming.allowedPairs.length > 0 ? incoming.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY')) : (autoPilot.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']),
-      customPairsList: Array.isArray(incoming.customPairsList) && incoming.customPairsList.length > 0 ? incoming.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY')) : (autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY']),
+      allowedPairs: Array.isArray(incoming.allowedPairs) && incoming.allowedPairs.length > 0 ? incoming.allowedPairs.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY')) : (autoPilot.allowedPairs || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY']),
+      customPairsList: Array.isArray(incoming.customPairsList) && incoming.customPairsList.length > 0 ? incoming.customPairsList.filter((p: string) => p !== 'USD/JPY' && !p.includes('USDJPY') && p !== 'NZD/JPY' && !p.includes('NZDJPY')) : (autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY']),
       realOhlcPairsMigratedV1: true,
-      realOhlcPairsMigratedV2: true
+      realOhlcPairsMigratedV2: true,
+      realOhlcPairsMigratedV3: true
     };
 
     autoPilot.currentEgyptHour = getCurrentEgyptHour();
@@ -14682,6 +15587,7 @@ async function startServer() {
     }
 
     const cloudSaved = await saveState();
+    publishRobotLiveFeedDoc().catch(() => {});
     res.json({ ok: true, autopilot: autoPilot, cloudSaved });
   });
 
@@ -14700,8 +15606,11 @@ async function startServer() {
     if (rawPair === 'USD/JPY' || rawPair.includes('USDJPY')) {
       return res.status(400).json({ ok: false, error: 'تم إلغاء وحظر زوج USD/JPY نهائياً لعدم توفر شارت متوافق في المنصة' });
     }
+    if (rawPair === 'NZD/JPY' || rawPair.includes('NZDJPY')) {
+      return res.status(400).json({ ok: false, error: 'تم إلغاء وحظر زوج NZD/JPY لأن المتوفر على المنصة هو OTC فقط' });
+    }
 
-    const currentList = autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY', 'NZD/JPY'];
+    const currentList = autoPilot.customPairsList || ['EUR/JPY', 'GBP/JPY', 'USD/CAD', 'USD/CHF', 'EUR/GBP', 'AUD/JPY'];
     if (!currentList.includes(rawPair)) {
       currentList.push(rawPair);
       autoPilot.customPairsList = [...currentList];
